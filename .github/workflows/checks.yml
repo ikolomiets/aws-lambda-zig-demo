@@ -16,6 +16,8 @@ jobs:
     name: Offline and runtime checks
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
+    env:
+      ZIG_VERSION: '0.17.1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -45,22 +47,33 @@ jobs:
           fi
           bash scripts/check_aws_privacy.sh --base "$base" --head HEAD
 
-      - name: Provision Zig 0.17.1
+      - name: Provision Zig
         env:
           # https://ziglang.org/download/index.json, 0.17.1 / aarch64-linux
           ZIG_SHA256: a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795
         run: |
           curl --fail --location --retry 3 \
-            https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz \
+            "https://ziglang.org/download/$ZIG_VERSION/zig-aarch64-linux-$ZIG_VERSION.tar.xz" \
             --output "$RUNNER_TEMP/zig.tar.xz"
           printf '%s  %s\n' "$ZIG_SHA256" "$RUNNER_TEMP/zig.tar.xz" | sha256sum --check -
           mkdir "$RUNNER_TEMP/zig"
           tar -xJf "$RUNNER_TEMP/zig.tar.xz" --strip-components=1 -C "$RUNNER_TEMP/zig"
           echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
 
+      - name: Cache Zig build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        env:
+          ZIG_CACHE_PREFIX: zig-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.ZIG_VERSION }}-${{ hashFiles('build.zig.zon') }}-
+        with:
+          path: |
+            .zig-cache
+            ~/.cache/zig
+          key: ${{ env.ZIG_CACHE_PREFIX }}${{ hashFiles('build.zig', 'src/**', 'tests/**') }}
+          restore-keys: ${{ env.ZIG_CACHE_PREFIX }}
+
       - name: Provision pinned packages
         run: |
-          test "$(zig version)" = 0.17.1
+          test "$(zig version)" = "$ZIG_VERSION"
           zig build --fetch
 
       - name: Run offline and loopback runtime checks

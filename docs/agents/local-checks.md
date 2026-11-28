@@ -43,6 +43,14 @@ and do not run through `check.sh` or CI. The workflow independently runs the
 [AWS privacy scanner](#aws-privacy-check). This workflow needs no AWS credentials
 or deployment permissions.
 
+The workflow restores Zig's local and global build caches from GitHub Actions.
+Exact cache keys include the runner OS and architecture, Zig version, dependency
+pins, and build and test sources. A fallback cache with the same platform,
+compiler, and dependency pins lets Zig reuse artifacts that still match their
+inputs after a source change. The workflow saves updated caches after successful
+runs. It provisions pinned packages separately and runs the checks on every run,
+including the loopback tests when their binaries are cached.
+
 After publishing the workflow, configure the GitHub branch rules to require
 **Offline and runtime checks** before merging. A workflow file alone does not
 make its result a required merge check.
