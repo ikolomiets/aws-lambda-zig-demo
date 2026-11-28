@@ -8,7 +8,7 @@ contains_line() { grep -Fxq "$2" <<<"$1" || fail_test "missing line: $2"; }
 
 route_definition() {
     awk -v route="          $2:" '
-        $0 == route { found = 1; next }
+        $0 == route || $0 == route " !If" { found = 1; next }
         found && $0 !~ /^           / && $0 !~ /^ *$/ { exit }
         found { print }
     ' <<<"$1"
@@ -38,6 +38,7 @@ contains "$api" 'Type: AWS::Serverless::HttpApi'
 contains "$api" 'StageName: $default'
 contains "$api" 'DisableExecuteApiEndpoint: false'
 assert_route_integrations "$api"
+contains_line "$(route_definition "$api" /auth/github/device/start)" '            - post:'
 # Negative fixtures must fail the same assertions used for the real template.
 swapped="${api//IntakeFunction.Arn/TemporaryFunction.Arn}"
 swapped="${swapped//QueryFunction.Arn/IntakeFunction.Arn}"
@@ -53,17 +54,149 @@ wrong_method="${api/            post:/            put:}"
 if (assert_route_integrations "$wrong_method") >/dev/null 2>&1; then
     fail_test 'incorrect route method passed route checks'
 fi
-[ "$(printf '%s\n' "$api" | grep -c 'payloadFormatVersion: "2.0"')" -eq 2 ] || fail_test 'expected two payload 2.0 integrations'
-[ "$(printf '%s\n' "$api" | grep -c '^          /')" -eq 2 ] || fail_test 'expected exactly two route paths'
-[ "$(printf '%s\n' "$api" | grep -c 'type: aws_proxy')" -eq 2 ] || fail_test 'expected two proxy integrations'
+[ "$(printf '%s\n' "$api" | grep -c 'payloadFormatVersion: "2.0"')" -eq 8 ] || fail_test 'expected eight payload 2.0 integrations'
+[ "$(printf '%s\n' "$api" | grep -c '^          /')" -eq 8 ] || fail_test 'expected two base paths and six conditional paths'
+[ "$(printf '%s\n' "$api" | grep -c 'type: aws_proxy')" -eq 8 ] || fail_test 'expected eight proxy integrations'
 [ "$(printf '%s\n' "$api" | grep -Ec '^            [a-z-]+:')" -eq 2 ] || fail_test 'expected exactly two route methods'
-absent "$api" 'Cors'
-absent "$api" 'cors'
 absent "$api" '$default:'
 absent "$api" 'x-amazon-apigateway-any-method'
 absent "$api" 'Auth:'
 absent "$api" 'security:'
 absent "$api" 'DefaultRouteSettings:'
+
+template="$REPOSITORY_ROOT/template.yaml"
+template_section() {
+    sed -n "/^  $1:/,/^  [A-Za-z]/p" "$template" | sed '$d'
+}
+contains_line "$(template_section EnableGitHubExchange)" '    Default: "false"'
+contains_line "$(cat "$template")" '  GitHubExchangeEnabled: !Equals [!Ref EnableGitHubExchange, "true"]'
+required="$(template_section GitHubExchangeInputsRequired)"
+contains_line "$required" '    RuleCondition: !Equals [!Ref EnableGitHubExchange, "true"]'
+for parameter in GitHubClientId GitHubClientSecretArn PasetoSigningKeySecretArn; do
+    contains_line "$(template_section "$parameter")" '    Default: ""'
+    contains_line "$required" "      - Assert: !Not [!Equals [!Ref $parameter, \"\"]]"
+done
+auth_routes=(
+    'post /auth/github/exchange AuthenticationApiPermission'
+    'post /auth/github/device/start AuthenticationDeviceStartApiPermission'
+    'post /auth/github/device/poll AuthenticationDevicePollApiPermission'
+    'get /auth/github/authorize AuthenticationAuthorizeApiPermission'
+    'get /auth/github/callback AuthenticationCallbackApiPermission'
+    'post /auth/github/redeem AuthenticationRedeemApiPermission'
+)
+expected_auth_route="$(cat <<'YAML'
+            - GitHubExchangeEnabled
+            - post:
+                responses: {}
+                x-amazon-apigateway-integration:
+                  type: aws_proxy
+                  httpMethod: POST
+                  payloadFormatVersion: "2.0"
+                  uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${AuthenticationFunction.Arn}/invocations
+            - !Ref AWS::NoValue
+YAML
+)"
+source_arn='arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${OperationsApi}/$default'
+for auth_route in "${auth_routes[@]}"; do
+    read -r method path permission <<<"$auth_route"
+    contains_line "$api" "          $path: !If"
+    [ "$(route_definition "$api" "$path" | sed '/^$/d')" = "${expected_auth_route/- post:/- $method:}" ] ||
+        fail_test "$path must add only $method when enabled and omit the path when disabled"
+    grant="$(template_section "$permission")"
+    contains_line "$grant" '    Type: AWS::Lambda::Permission'
+    contains_line "$grant" '    Condition: GitHubExchangeEnabled'
+    contains_line "$grant" '      FunctionName: !Ref AuthenticationFunction'
+    contains_line "$grant" '      Action: lambda:InvokeFunction'
+    contains_line "$grant" '      Principal: apigateway.amazonaws.com'
+    contains_line "$grant" '      SourceAccount: !Ref AWS::AccountId'
+    case "$method" in get) method=GET ;; post) method=POST ;; esac
+    contains_line "$grant" "      SourceArn: !Sub $source_arn/$method$path"
+done
+[ "$(grep -Fc 'FunctionName: !Ref AuthenticationFunction' "$template")" -eq 6 ] ||
+    fail_test 'expected exactly six invocation grants for authentication'
+
+cors_condition="$(sed -n '/^  OperationsBrowserCorsEnabled:/,/^  [A-Za-z]/p' "$template" | sed '$d')"
+expected_cors_condition="$(cat <<'YAML'
+  OperationsBrowserCorsEnabled: !And
+    - !Condition GitHubExchangeEnabled
+    - !Not [!Equals [!Ref OperationsBrowserOrigins, ""]]
+YAML
+)"
+[ "$cors_condition" = "$expected_cors_condition" ] ||
+    fail_test 'CORS must require enabled GitHub sign-in and configured origins'
+contains_line "$(template_section OperationsBrowserOrigins)" '    Default: ""'
+expected_cors="$(cat <<'YAML'
+        x-amazon-apigateway-cors: !If
+          - OperationsBrowserCorsEnabled
+          - allowOrigins: !Split [",", !Ref OperationsBrowserOrigins]
+            allowMethods: [GET, POST, OPTIONS]
+            allowHeaders: [Authorization, Content-Type]
+            exposeHeaders: [Retry-After]
+          - !Ref AWS::NoValue
+YAML
+)"
+cors="$(sed -n '/^        x-amazon-apigateway-cors:/,/^        paths:/p' <<<"$api" | sed '$d')"
+[ "$cors" = "$expected_cors" ] || fail_test 'gateway CORS policy differs'
+
+contains_line "$(template_section PendingSignInTable)" '    Type: AWS::DynamoDB::Table'
+contains_line "$(template_section PendingSignInTable)" '    Condition: GitHubExchangeEnabled'
+contains_line "$(template_section PendingSignInTable)" '    DeletionPolicy: Delete'
+expected_table="$(cat <<'YAML'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+YAML
+)"
+[ "$(template_section PendingSignInTable | sed -n '/^    Properties:/,$p' | sed '1d;/^$/d')" = "$expected_table" ] ||
+    fail_test 'Pending Sign-in table key or TTL differs from the adapter'
+
+auth_function="$(template_section AuthenticationFunction)"
+contains_line "$auth_function" '    Type: AWS::Serverless::Function'
+contains_line "$auth_function" '    Condition: GitHubExchangeEnabled'
+contains_line "$auth_function" '      CodeUri: zig-out/packages/authentication-lambda.zip'
+contains_line "$auth_function" '      Handler: bootstrap'
+expected_auth_permissions="$(cat <<'YAML'
+        - AWSLambdaBasicExecutionRole
+        - Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource:
+                - !Ref GitHubClientSecretArn
+                - !Ref PasetoSigningKeySecretArn
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt PendingSignInTable.Arn
+YAML
+)"
+auth_permissions="$(sed -n '/^      Policies:/,/^      Environment:/p' <<<"$auth_function" | sed '1d;$d')"
+[ "$auth_permissions" = "$expected_auth_permissions" ] || fail_test 'authentication role scope differs'
+[ "$(grep -c 'secretsmanager:' "$template")" -eq 3 ] ||
+    fail_test 'expected only the two ARN parameter patterns and the authentication role action'
+expected_auth_environment="$(cat <<'YAML'
+          GITHUB_CLIENT_ID: !Ref GitHubClientId
+          GITHUB_CLIENT_SECRET_ARN: !Ref GitHubClientSecretArn
+          GITHUB_OAUTH_CALLBACK_URL: !Ref GitHubOAuthCallbackUrl
+          GITHUB_BROWSER_REDIRECT_URIS: !Ref GitHubBrowserRedirectUris
+          PASETO_SIGNING_KEY_SECRET_ARN: !Ref PasetoSigningKeySecretArn
+          PASETO_PUBLIC_KEY: !Ref PasetoPublicKey
+          PENDING_SIGN_IN_TABLE_NAME: !Ref PendingSignInTable
+YAML
+)"
+[ "$(sed -n '/^        Variables:/,$p' <<<"$auth_function" | sed '1d;/^$/d')" = "$expected_auth_environment" ] ||
+    fail_test 'authentication environment must contain only the public configuration and secret references'
+contains_line "$(template_section AuthenticationFunctionName)" '    Condition: GitHubExchangeEnabled'
+contains_line "$(template_section AuthenticationFunctionName)" '    Value: !Ref AuthenticationFunction'
 for setting in \
     'SubmissionThrottlingRateLimit 10' 'SubmissionThrottlingBurstLimit 20' \
     'QueryThrottlingRateLimit 50' 'QueryThrottlingBurstLimit 100'
@@ -82,13 +215,15 @@ contains "$submission" 'ThrottlingRateLimit: !Ref SubmissionThrottlingRateLimit'
 contains "$submission" 'ThrottlingBurstLimit: !Ref SubmissionThrottlingBurstLimit'
 contains "$query" 'ThrottlingRateLimit: !Ref QueryThrottlingRateLimit'
 contains "$query" 'ThrottlingBurstLimit: !Ref QueryThrottlingBurstLimit'
-for pair in 'IntakeApiPermission IntakeFunction POST/operations' 'QueryApiPermission QueryFunction GET/operations/*'; do
+for pair in 'IntakeApiPermission IntakeFunction POST/operations' \
+    'QueryApiPermission QueryFunction GET/operations/*'
+do
     read -r permission function route <<<"$pair"
     grant="$(sed -n "/^  $permission:/,/^  [A-Za-z]/p" "$REPOSITORY_ROOT/template.yaml" | sed '$d')"
     contains "$grant" 'Action: lambda:InvokeFunction'
     contains "$grant" 'Principal: apigateway.amazonaws.com'
     contains "$grant" "FunctionName: !Ref $function"
-    contains "$grant" "\${OperationsApi}/\$default/$route"
+    contains_line "$grant" "      SourceArn: !Sub $source_arn/$route"
 done
 output="$(sed -n '/^Outputs:/,$p' "$REPOSITORY_ROOT/template.yaml")"
 contains "$output" 'OperationsApiUrl:'
@@ -183,6 +318,7 @@ deployment_parameters() (
     parse_deployment_options --stack-name throttle-fixture --profile throttle-profile \
         --region us-west-2 "$@"
     validate_route_throttles
+    validate_github_exchange_configuration
     DEPLOYMENT_PARAMETER_OVERRIDES=("EnableWireGuardGateway=true" "VpcId=vpc-00000001")
     build_sam_parameter_overrides
     printf '%s\n' "${SAM_PARAMETER_OVERRIDES[@]}"
@@ -247,6 +383,110 @@ overrides="$(deployment_parameters --submission-throttling-rate-limit 0 --submis
     --query-throttling-rate-limit 0 --query-throttling-burst-limit 0)"
 contains "$overrides" 'SubmissionThrottlingRateLimit=0'
 contains "$overrides" 'QueryThrottlingBurstLimit=0'
+
+printf -v fixture_account '%012d' 0
+fixture_secret_prefix="arn:aws:secretsmanager:us-west-2:$fixture_account:secret"
+app_secret_arn="$fixture_secret_prefix:fixture-app-AbCd12"
+signing_key_arn="$fixture_secret_prefix:fixture-key-DeFg34"
+absent "$defaults" 'EnableGitHubExchange='
+absent "$defaults" 'GitHubClientId='
+overrides="$(GITHUB_CLIENT_ID=FixtureClient GITHUB_CLIENT_SECRET_ARN="$app_secret_arn" \
+    PASETO_SIGNING_KEY_SECRET_ARN="$signing_key_arn" deployment_parameters --enable-github-exchange)"
+contains_line "$overrides" 'EnableGitHubExchange=true'
+contains_line "$overrides" 'GitHubClientId=FixtureClient'
+contains_line "$overrides" "GitHubClientSecretArn=$app_secret_arn"
+contains_line "$overrides" "PasetoSigningKeySecretArn=$signing_key_arn"
+absent "$overrides" 'OperationsBrowserOrigins='
+absent "$overrides" 'GitHubOAuthCallbackUrl='
+absent "$overrides" 'GitHubBrowserRedirectUris'
+
+managed_deployment_parameters() (
+    export GITHUB_CLIENT_ID=FixtureClient GITHUB_CLIENT_SECRET_ARN="$app_secret_arn"
+    export PASETO_SIGNING_KEY_SECRET_ARN="$signing_key_arn"
+    deployment_parameters "$@"
+)
+callback='https://operations.example.test/auth/github/callback'
+origins='https://app.example.test,https://other.example.test:8443'
+registrations="$(cat <<'JSON'
+["https://app.example.test/sign-in?next=ParameterKey=fixture,ParameterValue=one&label='demo'",
+ "https://registered.example.test/return"]
+JSON
+)"
+overrides="$(GITHUB_OAUTH_CALLBACK_URL="$callback" GITHUB_BROWSER_REDIRECT_URIS="$registrations" \
+    OPERATIONS_BROWSER_ORIGINS="$origins" managed_deployment_parameters --enable-github-exchange)"
+contains_line "$overrides" "GitHubOAuthCallbackUrl=$callback"
+IFS= read -r registrations_argument <<'ARGUMENT'
+ParameterKey=GitHubBrowserRedirectUris,ParameterValue='["https://app.example.test/sign-in?next=ParameterKey=fixture,ParameterValue=one&label=\'demo\'","https://registered.example.test/return"]'
+ARGUMENT
+contains_line "$overrides" "$registrations_argument"
+contains_line "$overrides" "OperationsBrowserOrigins=$origins"
+
+for invalid_callback in 'https://user:pass@app.example.test/return' \
+    'https://@app.example.test/return' 'https://app.example.test/return#' \
+    'https://app.example.test/return?static=one#section' 'https://app.example.test/return?code=value' \
+    'https://app.example.test/return?static=one&state' 'https://app.example.test/return?%65rr%6Fr=denied' \
+    'https://app.example.test/return?sta%74e=value' 'https://app.example.test/return?broken%2=value' \
+    'https:///return' 'https://app.example.test:65536/return' $'https://app.example.test/return\n'
+do
+    invalid_registrations="$(jq -cn --arg url "$invalid_callback" '["https://app.example.test/return", $url]')"
+    if output="$(GITHUB_OAUTH_CALLBACK_URL="$callback" GITHUB_BROWSER_REDIRECT_URIS="$invalid_registrations" \
+        managed_deployment_parameters --enable-github-exchange 2>&1)"; then
+        fail_test "accepted invalid app callback: $invalid_callback"
+    fi
+    contains "$output" 'GITHUB_BROWSER_REDIRECT_URIS must be'
+done
+punctuation_registrations='["https://app.example.test/@return?&next=code=one?state=two&&State=three&note=%23&","https://[::1]:8443/return"]'
+overrides="$(GITHUB_OAUTH_CALLBACK_URL="$callback" GITHUB_BROWSER_REDIRECT_URIS="$punctuation_registrations" \
+    managed_deployment_parameters --enable-github-exchange)"
+contains_line "$overrides" "ParameterKey=GitHubBrowserRedirectUris,ParameterValue='$punctuation_registrations'"
+
+# The CloudFormation parameter also excludes broad or path-based matches when
+# the operator uses SAM without the deploy helper.
+origin_pattern="$(sed -n "s/^    AllowedPattern: '\\(.*\\)'$/\\1/p" \
+    <<<"$(template_section OperationsBrowserOrigins)")"
+[[ "$origins" =~ $origin_pattern ]] || fail_test 'template rejects the configured origin list'
+for invalid in '*' 'https://*' 'https://*.example.test' 'http://app.example.test' \
+    'https://app.example.test/' 'https://app.example.test/path' \
+    'https://app.example.test, https://other.example.test' 'https://app.example.test,'
+do
+    if [[ "$invalid" =~ $origin_pattern ]]; then fail_test 'template permits an invalid origin'; fi
+    if output="$(OPERATIONS_BROWSER_ORIGINS="$invalid" \
+        managed_deployment_parameters --enable-github-exchange 2>&1)"; then
+        fail_test 'deploy helper permits an invalid origin'
+    fi
+    contains "$output" 'OPERATIONS_BROWSER_ORIGINS must be comma-separated HTTPS origins'
+done
+if output="$(GITHUB_BROWSER_REDIRECT_URIS="$registrations" \
+    managed_deployment_parameters --enable-github-exchange 2>&1)"; then
+    fail_test 'accepted app callback registration without the Operations callback'
+fi
+contains "$output" 'GITHUB_OAUTH_CALLBACK_URL must be'
+if output="$(GITHUB_OAUTH_CALLBACK_URL="$callback" \
+    managed_deployment_parameters --enable-github-exchange 2>&1)"; then
+    fail_test 'accepted the Operations callback without app callback registration'
+fi
+contains "$output" 'GITHUB_BROWSER_REDIRECT_URIS must be'
+overrides="$(GITHUB_OAUTH_CALLBACK_URL="$callback" GITHUB_BROWSER_REDIRECT_URIS="$registrations" \
+    OPERATIONS_BROWSER_ORIGINS="$origins" managed_deployment_parameters --disable-github-exchange)"
+contains_line "$overrides" 'EnableGitHubExchange=false'
+absent "$overrides" 'GitHubClientId='
+absent "$overrides" 'SecretArn='
+absent "$overrides" 'GitHubOAuthCallbackUrl='
+absent "$overrides" 'GitHubBrowserRedirectUris'
+absent "$overrides" 'OperationsBrowserOrigins='
+if output="$(GITHUB_CLIENT_ID=FixtureClient GITHUB_CLIENT_SECRET_ARN="$app_secret_arn" \
+    PASETO_SIGNING_KEY_SECRET_ARN='fixture-invalid-reference' \
+    deployment_parameters --enable-github-exchange 2>&1)"; then
+    fail_test 'enabled GitHub exchange accepted an invalid signing-key reference'
+fi
+contains "$output" 'PASETO_SIGNING_KEY_SECRET_ARN must be a complete Secrets Manager ARN'
+absent "$output" 'fixture-invalid-reference'
+for option in --enable-github-exchange --disable-github-exchange; do
+    if output="$(deployment_parameters --dev "$option" 2>&1)"; then
+        fail_test "accepted $option during code-only sync"
+    fi
+    contains "$output" 'requires a full deployment'
+done
 printf 'Operations API deployment parameter tests passed.\n'
 TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/operations-api-test.XXXXXX")"
 trap 'rm -rf -- "$TEST_DIR"' EXIT
@@ -296,3 +536,115 @@ contains "$probes" 'POST https://operations.invalid/operations/00000000-0000-400
 curl() { printf 404; }
 if (cd "$TEST_DIR"; check_operations_api) >/dev/null 2>&1; then fail_test 'accepted unmatched-route response as authentication evidence'; fi
 printf 'Operations API discovery and probe tests passed.\n'
+
+cat >"$TEST_DIR/processed-template.json" <<'JSON'
+{
+  "TemplateBody": {
+    "Conditions": {
+      "OwnLedgerCounterTable": {"Fn::Equals": [{"Ref":"ExistingLedgerCounterTableName"}, ""]},
+      "GitHubExchangeEnabled": {"Fn::Equals": [{"Ref":"EnableGitHubExchange"}, "true"]}
+    },
+    "Resources": {
+      "OperationsTable": {"Type":"AWS::DynamoDB::Table", "Properties":{
+        "AttributeDefinitions":[{"AttributeName":"id","AttributeType":"S"}],
+        "KeySchema":[{"AttributeName":"id","KeyType":"HASH"}],
+        "TimeToLiveSpecification":{"AttributeName":"expires_at","Enabled":true}}},
+      "SeatEventsTable": {"Type":"AWS::DynamoDB::Table", "Properties":{
+        "AttributeDefinitions":[{"AttributeName":"tenant","AttributeType":"S"},{"AttributeName":"event_id","AttributeType":"S"}],
+        "KeySchema":[{"AttributeName":"tenant","KeyType":"HASH"},{"AttributeName":"event_id","KeyType":"RANGE"}]}},
+      "LedgerCounterTable": {"Type":"AWS::DynamoDB::Table", "Condition":"OwnLedgerCounterTable", "Properties":{
+        "AttributeDefinitions":[{"AttributeName":"counter_id","AttributeType":"S"}],
+        "KeySchema":[{"AttributeName":"counter_id","KeyType":"HASH"}]}},
+      "PendingSignInTable": {"Type":"AWS::DynamoDB::Table", "Condition":"GitHubExchangeEnabled",
+        "DeletionPolicy":"Delete", "Properties":{
+        "AttributeDefinitions":[{"AttributeName":"id","AttributeType":"S"}],
+        "KeySchema":[{"AttributeName":"id","KeyType":"HASH"}],
+        "TimeToLiveSpecification":{"AttributeName":"expires_at","Enabled":true}}},
+      "SeatReservationProcessor": {"Properties":{"Environment":{"Variables":{
+        "LEDGER_COUNTER_TABLE_NAME":{"Fn::If":["OwnLedgerCounterTable",{"Ref":"LedgerCounterTable"},{"Ref":"ExistingLedgerCounterTableName"}]},
+        "LEDGER_COUNTER_ID":{"Ref":"LedgerCounterId"},
+        "EVENTS_TABLE_NAME":{"Ref":"SeatEventsTable"}}}}},
+      "SeatReservationCompletionProcessor": {"Properties":{"Environment":{"Variables":{
+        "EVENTS_TABLE_NAME":{"Ref":"SeatEventsTable"}, "OPERATIONS_TABLE_NAME":{"Ref":"OperationsTable"}}}}}
+    },
+    "Outputs": {
+      "LedgerCounterTableName":{"Value":{"Fn::If":["OwnLedgerCounterTable",{"Ref":"LedgerCounterTable"},{"Ref":"ExistingLedgerCounterTableName"}]}},
+      "LedgerCounterId":{"Value":{"Ref":"LedgerCounterId"}}
+    }
+  }
+}
+JSON
+printf '#!/bin/bash\n[ "${!#}" = read ]\n' >"$TEST_DIR/ledger-counter.sh"
+chmod +x "$TEST_DIR/ledger-counter.sh"
+
+mock_table_removal() (
+    local table="$1" proposed_setting="$2" fixture_changeset_arn
+    shift 2
+    fixture_changeset_arn="arn:aws:cloudformation:ca-central-1:$fixture_account:changeSet/fixture/fixture-id"
+    parse_deployment_options --stack-name fixture "$@"
+    sam() {
+        contains "$*" 'deploy '
+        contains "$*" ' --no-execute-changeset '
+        if [ "$GITHUB_EXCHANGE_SETTING" = false ]; then
+            contains "$*" 'EnableGitHubExchange=false'
+        fi
+        printf 'Changeset created successfully. %s\n' "$fixture_changeset_arn"
+    }
+    aws() {
+        case "$1 $2" in
+            'cloudformation describe-stacks')
+                cat <<'JSON'
+{"Stacks":[{"StackStatus":"UPDATE_COMPLETE","Outputs":[
+  {"OutputKey":"LedgerCounterTableName","OutputValue":"fixture-counter"},
+  {"OutputKey":"LedgerCounterId","OutputValue":"global"}],
+  "Parameters":[{"ParameterKey":"EnableGitHubExchange","ParameterValue":"true"}]}]}
+JSON
+                ;;
+            'cloudformation describe-stack-resource') printf 'fixture-counter\n' ;;
+            'cloudformation describe-change-set')
+                contains "$*" "--change-set-name $fixture_changeset_arn"
+                jq -n --arg id "$fixture_changeset_arn" --arg table "$table" --arg enabled "$proposed_setting" '{
+                    ChangeSetId:$id, StackName:"fixture", Status:"CREATE_COMPLETE", ExecutionStatus:"AVAILABLE",
+                    Parameters:[{ParameterKey:"LedgerCounterId",ParameterValue:"global"},
+                        {ParameterKey:"ExistingLedgerCounterTableName",ParameterValue:""},
+                        {ParameterKey:"EnableGitHubExchange",ParameterValue:$enabled}],
+                    Changes:[{Type:"Resource", ResourceChange:{
+                        ResourceType:"AWS::DynamoDB::Table", LogicalResourceId:$table, Action:"Remove"}}]
+                }'
+                ;;
+            'cloudformation get-template')
+                contains "$*" "--change-set-name $fixture_changeset_arn"
+                cat processed-template.json
+                ;;
+            'cloudformation execute-change-set')
+                contains "$*" "--change-set-name $fixture_changeset_arn"
+                printf 'execute\n' >>change-set-calls
+                ;;
+            'cloudformation wait')
+                [ "$3" = stack-update-complete ] || fail_test 'expected stack update waiter'
+                printf 'wait\n' >>change-set-calls
+                ;;
+            *) fail_test "unexpected AWS call: $*" ;;
+        esac
+    }
+    cd "$TEST_DIR"
+    deploy_stack_phase 'Deploying stack'
+)
+
+mock_table_removal PendingSignInTable false --disable-github-exchange >/dev/null
+[ "$(<"$TEST_DIR/change-set-calls")" = $'execute\nwait' ] || fail_test 'disablement did not execute and wait'
+: >"$TEST_DIR/change-set-calls"
+assert_table_removal_blocked() {
+    local output
+    if output="$(mock_table_removal "$@" 2>&1)"; then
+        fail_test "permitted unexpected table removal: $*"
+    fi
+    contains "$output" 'refusing unsafe or ambiguous change set'
+    [ ! -s "$TEST_DIR/change-set-calls" ] || fail_test 'unsafe change set executed'
+}
+for table in OperationsTable SeatEventsTable LedgerCounterTable; do
+    assert_table_removal_blocked "$table" false --disable-github-exchange
+done
+assert_table_removal_blocked PendingSignInTable false
+assert_table_removal_blocked PendingSignInTable true --disable-github-exchange
+printf 'GitHub disablement change-set tests passed.\n'

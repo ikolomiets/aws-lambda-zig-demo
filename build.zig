@@ -293,6 +293,49 @@ pub fn build(b: *std.Build) void {
     });
     b.getInstallStep().dependOn(&install_query_lambda.step);
 
+    const lambda_github_identity = b.createModule(.{
+        .target = lambda_target,
+        .root_source_file = b.path("src/github_identity.zig"),
+        .imports = &.{.{ .name = "http", .module = lambda_http }},
+    });
+    const lambda_pending_sign_in = b.createModule(.{
+        .target = lambda_target,
+        .root_source_file = b.path("src/pending_sign_in.zig"),
+        .imports = &.{
+            .{ .name = "aws", .module = lambda_aws },
+            .{ .name = "dynamodb", .module = lambda_dynamodb },
+            .{ .name = "github_identity", .module = lambda_github_identity },
+        },
+    });
+    const authentication_lambda_mod = b.createModule(.{
+        .target = lambda_target,
+        .optimize = optimize,
+        .root_source_file = b.path("src/authentication_lambda.zig"),
+        .strip = true,
+        // A cancellable worker bounds sign-in requests before the invocation deadline.
+        .single_threaded = false,
+        .imports = &.{
+            .{ .name = "http", .module = lambda_http },
+            .{ .name = "aws_http", .module = lambda_aws_http },
+            .{ .name = "aws-lambda", .module = lambda_runtime },
+            .{ .name = "lambda_auth", .module = lambda_auth },
+            .{ .name = "paseto", .module = lambda_paseto },
+            .{ .name = "aws", .module = lambda_aws },
+            .{ .name = "secretsmanager", .module = lambda_aws_sdk.module("secretsmanager") },
+            .{ .name = "github_identity", .module = lambda_github_identity },
+            .{ .name = "pending_sign_in", .module = lambda_pending_sign_in },
+        },
+    });
+    const authentication_lambda_exe = b.addExecutable(.{
+        .name = "authentication-bootstrap",
+        .root_module = authentication_lambda_mod,
+    });
+    const install_authentication_lambda = b.addInstallArtifact(authentication_lambda_exe, .{
+        .dest_dir = .{ .override = .{ .custom = "bin/authentication" } },
+        .dest_sub_path = "bootstrap",
+    });
+    b.getInstallStep().dependOn(&install_authentication_lambda.step);
+
     const tiger_beetle_completion_processor_mod = b.createModule(.{
         .target = lambda_target,
         .optimize = optimize,
@@ -430,11 +473,12 @@ pub fn build(b: *std.Build) void {
     });
     b.getInstallStep().dependOn(&install_tiger_beetle_processor.step);
 
-    const package = b.step("package", "Install executables and package all six Lambda archives");
+    const package = b.step("package", "Install executables and package all seven Lambda archives");
     package.dependOn(b.getInstallStep());
     const lambda_packages = .{
         .{ intake_lambda_exe, "intake-lambda.zip" },
         .{ query_lambda_exe, "query-lambda.zip" },
+        .{ authentication_lambda_exe, "authentication-lambda.zip" },
         .{ tiger_beetle_processor_exe, "tiger-beetle-processor.zip" },
         .{ tiger_beetle_completion_processor_exe, "tiger-beetle-completion-processor.zip" },
         .{ seat_submission_lambda, "seat-reservation-processor.zip" },
@@ -652,7 +696,9 @@ pub fn build(b: *std.Build) void {
         .root_module = cli_mod,
     });
 
-    b.installArtifact(cli_exe);
+    const install_paseto = b.addInstallArtifact(cli_exe, .{});
+    b.getInstallStep().dependOn(&install_paseto.step);
+    b.step("build-paseto", "Build the host PASETO utility").dependOn(&install_paseto.step);
 
     const persistence_cli_mod = b.createModule(.{
         .target = b.graph.host,
@@ -694,6 +740,42 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/http_test_support.zig"),
         .imports = &.{.{ .name = "http", .module = host_http }},
     });
+    host_aws_http.addImport("http_test_support", http_test_support);
+    const aws_http_tests = b.addTest(.{ .root_module = host_aws_http });
+    const run_aws_http_tests = b.addRunArtifact(aws_http_tests);
+
+    const host_github_identity = b.createModule(.{
+        .target = b.graph.host,
+        .root_source_file = b.path("src/github_identity.zig"),
+        .imports = &.{.{ .name = "http", .module = host_http }},
+    });
+    const host_pending_sign_in = b.createModule(.{
+        .target = b.graph.host,
+        .root_source_file = b.path("src/pending_sign_in.zig"),
+        .imports = &.{
+            .{ .name = "aws", .module = host_aws },
+            .{ .name = "dynamodb", .module = host_dynamodb },
+            .{ .name = "github_identity", .module = host_github_identity },
+        },
+    });
+    const authentication_test_mod = b.createModule(.{
+        .target = b.graph.host,
+        .optimize = .debug,
+        .root_source_file = b.path("src/authentication_lambda.zig"),
+        .imports = &.{
+            .{ .name = "http", .module = host_http },
+            .{ .name = "aws_http", .module = host_aws_http },
+            .{ .name = "aws-lambda", .module = test_runtime },
+            .{ .name = "lambda_auth", .module = host_lambda_auth },
+            .{ .name = "paseto", .module = host_paseto },
+            .{ .name = "aws", .module = host_aws },
+            .{ .name = "secretsmanager", .module = host_aws_sdk.module("secretsmanager") },
+            .{ .name = "github_identity", .module = host_github_identity },
+            .{ .name = "pending_sign_in", .module = host_pending_sign_in },
+        },
+    });
+    const authentication_tests = b.addTest(.{ .root_module = authentication_test_mod });
+    const run_authentication_tests = b.addRunArtifact(authentication_tests);
     const lambda_test_mod = b.createModule(.{
         .target = b.graph.host,
         .optimize = .debug,
@@ -882,6 +964,9 @@ pub fn build(b: *std.Build) void {
         .root_module = cli_test_mod,
     });
     const run_cli_tests = b.addRunArtifact(cli_tests);
+    const cli_test_step = b.step("test-paseto-cli", "Compile the host PASETO CLI and run its tests");
+    cli_test_step.dependOn(&cli_exe.step);
+    cli_test_step.dependOn(&run_cli_tests.step);
 
     const persistence_cli_tests = b.addTest(.{
         .root_module = persistence_cli_mod,
@@ -1056,6 +1141,8 @@ pub fn build(b: *std.Build) void {
     const runtime_test_modules = [_]*std.Build.Module{
         lambda_test_mod,
         query_test_mod,
+        authentication_test_mod,
+        host_pending_sign_in,
         tiger_beetle_processor_test_mod,
         tiger_beetle_completion_processor_test_mod,
         seat_submission_mod,
@@ -1076,8 +1163,24 @@ pub fn build(b: *std.Build) void {
     });
     const runtime_test_step = b.step(
         "test-runtime",
-        "Run loopback Lambda runtime integration tests",
+        "Run loopback Lambda and PASETO CLI integration tests",
     );
+    const login_http_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .target = b.graph.host,
+        .optimize = .safe,
+        .root_source_file = b.path("tests/paseto_device_login_http.zig"),
+        .imports = &.{
+            .{ .name = "device_login", .module = b.createModule(.{
+                .target = b.graph.host,
+                .optimize = .safe,
+                .root_source_file = b.path("src/paseto_device_login.zig"),
+                .imports = &.{.{ .name = "paseto", .module = host_paseto }},
+            }) },
+        },
+    }) });
+    const run_login_http_tests = b.addRunArtifact(login_http_tests);
+    run_login_http_tests.has_side_effects = true;
+    runtime_test_step.dependOn(&run_login_http_tests.step);
     const seat_test_support = b.createModule(.{
         .target = b.graph.host,
         .root_source_file = b.path("tests/seat_test_support.zig"),
@@ -1126,7 +1229,9 @@ pub fn build(b: *std.Build) void {
     );
     http_test_step.dependOn(&run_lambda_tests.step);
     http_test_step.dependOn(&run_query_tests.step);
+    http_test_step.dependOn(&run_aws_http_tests.step);
     http_test_step.dependOn(&run_lambda_auth_tests.step);
+    http_test_step.dependOn(&run_authentication_tests.step);
     const test_step = b.step("test", "Run offline Zig unit and integration tests");
     test_step.dependOn(&run_log_tests.step);
     test_step.dependOn(&run_seat_reservation_tests.step);
@@ -1135,7 +1240,9 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_events_cli_tests.step);
     test_step.dependOn(&run_ledger_counter_tests.step);
     test_step.dependOn(&run_ledger_counter_cli_tests.step);
+    test_step.dependOn(&run_aws_http_tests.step);
     test_step.dependOn(&run_lambda_auth_tests.step);
+    test_step.dependOn(&run_authentication_tests.step);
     test_step.dependOn(&run_query_tests.step);
     test_step.dependOn(&run_tiger_beetle_processor_tests.step);
     test_step.dependOn(&run_tiger_beetle_completion_processor_tests.step);
@@ -1145,7 +1252,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_operation_persistence_tests.step);
     test_step.dependOn(&run_sqs_queue_tests.step);
     test_step.dependOn(&run_paseto_tests.step);
-    test_step.dependOn(&run_cli_tests.step);
+    test_step.dependOn(cli_test_step);
     test_step.dependOn(&run_persistence_cli_tests.step);
     test_step.dependOn(&run_queue_cli_tests.step);
     test_step.dependOn(&run_tigerbeetle_tests.step);
