@@ -629,8 +629,10 @@ aws cloudformation describe-stacks \
   --region ca-central-1
 ```
 
+GitHub is the first external identity provider supported by the Operations API.
 Deployments can enable GitHub token exchange and managed sign-in on the same
 API origin. New stacks leave them disabled.
+[External identity provider specification](docs/EXTERNAL_IDENTITY_PROVIDERS.md) ·
 [GitHub OAuth and deployment setup](docs/DEPLOY_AWS_LAMBDA_WITH_SAM.md#direct-github-token-exchange)
 
 ### Connect to External TigerBeetle with an EC2 WireGuard Gateway
