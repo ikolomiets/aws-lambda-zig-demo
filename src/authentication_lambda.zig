@@ -754,11 +754,11 @@ test "runtime integration: GitHub exchange posts a verifiable tenant PASETO" {
         std.testing.allocator,
         fields.access_token,
         services.key_pair.public_key,
-        test_now_seconds,
+        paseto.testing.timestamp(test_now_seconds),
     );
     defer claims.deinit();
     try std.testing.expectEqualStrings("github:42", claims.sub);
-    try std.testing.expectEqual(test_now_seconds + 28800, claims.exp);
+    try std.testing.expectEqualStrings("2023-11-15T06:13:20Z", claims.exp);
 }
 
 test "runtime integration: GitHub authentication fallback is no-store" {
@@ -913,16 +913,22 @@ test "direct GitHub exchange issues exactly eight hours of access for github:42"
         std.testing.allocator,
         fields.value.access_token,
         fixture.key_pair.public_key,
-        test_now_seconds + 28799,
+        paseto.testing.timestamp(test_now_seconds + 28799),
     );
     defer claims.deinit();
     try std.testing.expectEqualStrings("github:42", claims.sub);
-    try std.testing.expectEqual(test_now_seconds + 28800, claims.exp);
+    var buffer: [paseto.payload_size_max + 1]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try paseto.writeClaims(&writer, &claims);
+    try std.testing.expectEqualStrings(
+        "{\"sub\":\"github:42\",\"exp\":\"2023-11-15T06:13:20Z\"}\n",
+        writer.buffered(),
+    );
     try std.testing.expectError(error.InvalidToken, paseto.verify(
         std.testing.allocator,
         fields.value.access_token,
         fixture.key_pair.public_key,
-        test_now_seconds + 28800,
+        paseto.testing.timestamp(test_now_seconds + 28800),
     ));
 }
 
@@ -965,7 +971,7 @@ test "direct GitHub exchange keeps the precise account ID across login and grant
             std.testing.allocator,
             fields.value.access_token,
             fixture.key_pair.public_key,
-            test_now_seconds,
+            paseto.testing.timestamp(test_now_seconds),
         );
         defer claims.deinit();
         try std.testing.expectEqualStrings("github:18446744073709551615", claims.sub);
@@ -1164,11 +1170,11 @@ test "warm direct exchanges check GitHub again and leave issued PASETO expiry fi
         std.testing.allocator,
         second_fields.value.access_token,
         fixture.key_pair.public_key,
-        fixture.now_seconds,
+        paseto.testing.timestamp(fixture.now_seconds),
     );
     defer second_claims.deinit();
     try std.testing.expectEqualStrings("github:42", second_claims.sub);
-    try std.testing.expectEqual(test_now_seconds + 60 + 28800, second_claims.exp);
+    try std.testing.expectEqualStrings("2023-11-15T06:14:20Z", second_claims.exp);
 
     fixture.github_result = .{ .status = .not_found, .body = "github-private-error" };
     try expect_exchange_error(&fixture, &test_exchange, .unauthorized);
@@ -1178,10 +1184,10 @@ test "warm direct exchanges check GitHub again and leave issued PASETO expiry fi
         std.testing.allocator,
         first_fields.value.access_token,
         fixture.key_pair.public_key,
-        test_now_seconds + 28799,
+        paseto.testing.timestamp(test_now_seconds + 28799),
     );
     defer first_claims.deinit();
-    try std.testing.expectEqual(test_now_seconds + 28800, first_claims.exp);
+    try std.testing.expectEqualStrings("2023-11-15T06:13:20Z", first_claims.exp);
 }
 
 test "a valid or expired Operations PASETO cannot authorize another exchange" {

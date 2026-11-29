@@ -59,7 +59,7 @@ fn handler(ctx: lambda.Context, event: []const u8) ![]const u8 {
     const query = runtime_query_adapter orelse {
         return error.PersistenceNotInitialized;
     };
-    const authentication_now = std.Io.Clock.real.now(ctx.io).toSeconds();
+    const authentication_now = std.Io.Clock.real.now(ctx.io);
     const monotonic_now_ns = std.Io.Clock.awake.now(ctx.io).toNanoseconds();
     return handleInvocation(
         ctx.arena,
@@ -280,7 +280,7 @@ fn handleInvocation(
     event: []const u8,
     environment: *const std.process.Environ.Map,
     query: QueryAdapter,
-    authentication_now: i64,
+    authentication_now: std.Io.Timestamp,
     monotonic_now_ns: i96,
 ) []const u8 {
     var transport = aws_http.Request.parse(allocator, event) catch {
@@ -306,7 +306,7 @@ pub fn handle_http(
     request: *const http.HttpRequest,
     environment: *const std.process.Environ.Map,
     query: QueryAdapter,
-    authentication_now: i64,
+    authentication_now: std.Io.Timestamp,
     monotonic_now_ns: i96,
 ) http.HttpResponse {
     return response_from_outcome(allocator, invocationOutcome(
@@ -334,7 +334,7 @@ fn invocationOutcome(
     request: *const http.HttpRequest,
     environment: *const std.process.Environ.Map,
     query: QueryAdapter,
-    authentication_now: i64,
+    authentication_now: std.Io.Timestamp,
     monotonic_now_ns: i96,
 ) InvocationOutcome {
     var identity = lambda_auth.authenticate(
@@ -508,7 +508,14 @@ fn handle_http_for_test(
     var cache: OperationCache = undefined;
     OperationCache.init(&cache, std.testing.allocator);
     defer cache.deinit();
-    return handle_http(allocator, request, environment, QueryAdapter.init(fake, &cache), now, 0);
+    return handle_http(
+        allocator,
+        request,
+        environment,
+        QueryAdapter.init(fake, &cache),
+        lambda_auth.testing.timestamp(now),
+        0,
+    );
 }
 
 fn handleInvocationForTest(
@@ -547,7 +554,7 @@ fn handleInvocationWithCacheForTest(
         event,
         environment,
         QueryAdapter.init(fake, cache),
-        authentication_now,
+        lambda_auth.testing.timestamp(authentication_now),
         monotonic_now_ns,
     );
 }
@@ -621,7 +628,14 @@ test "HTTP querying ignores bodies and checks tenant and expiry on warm cache re
     OperationCache.init(&cache, std.testing.allocator);
     defer cache.deinit();
     const query = QueryAdapter.init(&fake, &cache);
-    var unauthorized = handle_http(std.testing.allocator, &request, &environment, query, 1000, 0);
+    var unauthorized = handle_http(
+        std.testing.allocator,
+        &request,
+        &environment,
+        query,
+        lambda_auth.testing.timestamp(1000),
+        0,
+    );
     defer unauthorized.deinit();
     try std.testing.expectEqual(.unauthorized, unauthorized.status);
     const cases = [_]struct {
@@ -654,7 +668,7 @@ test "HTTP querying ignores bodies and checks tenant and expiry on warm cache re
             &request,
             &environment,
             query,
-            case.now,
+            lambda_auth.testing.timestamp(case.now),
             0,
         );
         defer response.deinit();
@@ -681,7 +695,10 @@ test "HTTP querying ignores bodies and checks tenant and expiry on warm cache re
 }
 
 test "authenticated GET returns exact SUBMITTED operation JSON and canonicalizes UUID" {
-    const token = try testToken(0x71);
+    const token = try lambda_auth.testing.sign_token(
+        0x71,
+        "{\"sub\":\"lambda-test-user\",\"exp\":\"1969-12-31T23:46:40.125-00:30\"}",
+    );
     defer std.testing.allocator.free(token);
     var environment = try testEnvironment(0x71);
     defer environment.deinit();
@@ -798,7 +815,7 @@ test "second lookup before one second uses cached response" {
         &fixture.request,
         &environment,
         QueryAdapter.init(&fake, &cache),
-        1000,
+        lambda_auth.testing.timestamp(1000),
         10,
     );
     defer first.deinit();
@@ -808,7 +825,7 @@ test "second lookup before one second uses cached response" {
         &fixture.request,
         &environment,
         QueryAdapter.init(&fake, &cache),
-        1000,
+        lambda_auth.testing.timestamp(1000),
         10 + cache_ttl_ns - 1,
     );
     defer second.deinit();
@@ -840,7 +857,7 @@ test "cache entry expires and is replaced at exactly one second" {
         &fixture.request,
         &environment,
         QueryAdapter.init(&fake, &cache),
-        1000,
+        lambda_auth.testing.timestamp(1000),
         0,
     );
     defer first.deinit();
@@ -850,7 +867,7 @@ test "cache entry expires and is replaced at exactly one second" {
         &fixture.request,
         &environment,
         QueryAdapter.init(&fake, &cache),
-        1000,
+        lambda_auth.testing.timestamp(1000),
         cache_ttl_ns,
     );
     defer second.deinit();
@@ -890,7 +907,7 @@ test "foreign request populates ID-only cache for owning tenant" {
         &foreign_fixture.request,
         &environment,
         QueryAdapter.init(&fake, &cache),
-        1000,
+        lambda_auth.testing.timestamp(1000),
         0,
     );
     defer foreign_response.deinit();
@@ -900,7 +917,7 @@ test "foreign request populates ID-only cache for owning tenant" {
         &owner_fixture.request,
         &environment,
         QueryAdapter.init(&fake, &cache),
-        1000,
+        lambda_auth.testing.timestamp(1000),
         cache_ttl_ns - 1,
     );
     defer owner_response.deinit();
@@ -935,7 +952,7 @@ test "missing operations are fetched on every request" {
             &fixture.request,
             &environment,
             QueryAdapter.init(&fake, &cache),
-            1000,
+            lambda_auth.testing.timestamp(1000),
             @intCast(monotonic_now_ns),
         );
         defer response.deinit();
@@ -970,7 +987,7 @@ test "full fresh cache serves fetched record without caching it" {
             &fixture.request,
             &environment,
             QueryAdapter.init(&fake, &cache),
-            1000,
+            lambda_auth.testing.timestamp(1000),
             cache_ttl_ns - 1,
         );
         defer response.deinit();
@@ -1008,7 +1025,7 @@ test "full cache removes all expired entries before admitting fetched record" {
         &fixture.request,
         &environment,
         QueryAdapter.init(&fake, &cache),
-        1000,
+        lambda_auth.testing.timestamp(1000),
         cache_ttl_ns,
     );
     defer first.deinit();
@@ -1017,7 +1034,7 @@ test "full cache removes all expired entries before admitting fetched record" {
         &fixture.request,
         &environment,
         QueryAdapter.init(&fake, &cache),
-        1000,
+        lambda_auth.testing.timestamp(1000),
         cache_ttl_ns,
     );
     defer second.deinit();
@@ -1055,7 +1072,7 @@ test "cache allocation failures serve fetched response without caching" {
             &fixture.request,
             &environment,
             QueryAdapter.init(&fake, &cache),
-            1000,
+            lambda_auth.testing.timestamp(1000),
             0,
         );
         defer response.deinit();
@@ -1198,25 +1215,34 @@ test "authentication and method checks happen before persistence" {
     var environment = try testEnvironment(0x76);
     defer environment.deinit();
     var fake: FakeQuery = .{};
-    const unauthorized_event = try testRequestEvent(.{
-        .method = .GET,
-        .raw_path = "/operations/00112233-4455-6677-8899-aabbccddeeff",
-    });
-    defer std.testing.allocator.free(unauthorized_event);
-    const unauthorized_response = handleInvocationForTest(
-        std.testing.allocator,
-        unauthorized_event,
-        &environment,
-        &fake,
-        1000,
+    const legacy_token = try lambda_auth.testing.sign_token(
+        0x76,
+        "{\"sub\":\"lambda-test-user\",\"exp\":1100}",
     );
-    defer std.testing.allocator.free(unauthorized_response);
-    try std.testing.expectEqualStrings(
-        "{\"statusCode\":401,\"headers\":{\"Content-Type\":\"" ++
-            content_type_text ++
-            "\",\"WWW-Authenticate\":\"Bearer\"},\"body\":\"Unauthorized\\n\"}",
-        unauthorized_response,
-    );
+    defer std.testing.allocator.free(legacy_token);
+    const unauthorized_tokens = [_]?[]const u8{ null, legacy_token };
+    for (unauthorized_tokens) |unauthorized_token| {
+        const unauthorized_event = try testRequestEvent(.{
+            .method = .GET,
+            .token = unauthorized_token,
+            .raw_path = "/operations/00112233-4455-6677-8899-aabbccddeeff",
+        });
+        defer std.testing.allocator.free(unauthorized_event);
+        const unauthorized_response = handleInvocationForTest(
+            std.testing.allocator,
+            unauthorized_event,
+            &environment,
+            &fake,
+            1000,
+        );
+        defer std.testing.allocator.free(unauthorized_response);
+        try std.testing.expectEqualStrings(
+            "{\"statusCode\":401,\"headers\":{\"Content-Type\":\"" ++
+                content_type_text ++
+                "\",\"WWW-Authenticate\":\"Bearer\"},\"body\":\"Unauthorized\\n\"}",
+            unauthorized_response,
+        );
+    }
 
     const post_event = try testRequestEvent(.{
         .method = .POST,
@@ -1393,7 +1419,14 @@ pub const test_support = if (@import("builtin").is_test) struct {
         var cache: OperationCache = undefined;
         OperationCache.init(&cache, allocator);
         defer cache.deinit();
-        return handleInvocation(allocator, event, &environment, QueryAdapter.init(backend, &cache), 1000, 0);
+        return handleInvocation(
+            allocator,
+            event,
+            &environment,
+            QueryAdapter.init(backend, &cache),
+            lambda_auth.testing.timestamp(1000),
+            0,
+        );
     }
 
     pub fn query(allocator: Allocator, stored: *const operation.Operation) ![]const u8 {

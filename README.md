@@ -195,8 +195,9 @@ export PASETO_PUBLIC_KEY='<public-key-from-keygen>'
 printf '%s\n' "$token" | zig-out/bin/paseto verify
 ```
 
-`issue` signs `sub`, integer `exp`, and an optional inline `processor_grants`
-JSON value. For example, with `PASETO_PRIVATE_KEY` configured:
+`issue` signs `sub`, an RFC 3339 `exp` string in UTC such as
+`"2030-01-01T00:00:00Z"`, and an optional inline `processor_grants` JSON value.
+With `PASETO_PRIVATE_KEY` configured, issue a token with Processor Grants:
 
 ```sh
 zig-out/bin/paseto issue --subject 'example-user' --ttl-seconds 300 \
@@ -207,10 +208,16 @@ The complete signed JSON payload is limited to 512 bytes. Intake forwards the
 claim's JSON value as Processor Grants. Seat Reservation uses its existing
 tenant and Event admission rules.
 
-`verify` prints the verified claims, including `processor_grants` when present.
-It requires the explicit public key, authenticates the PASERK identifier in the footer, accepts
-one token of at most 16 KiB from standard input, and enforces `now < exp`
-without clock-skew allowance.
+`verify` prints the verified claims, preserving the signed `exp` string and
+including `processor_grants` when present. It requires the explicit public key,
+authenticates the PASERK identifier in the footer, and accepts one token of at
+most 16 KiB from standard input. The expiration must be an
+[RFC 3339 string](https://www.rfc-editor.org/rfc/rfc3339.html#section-5.6) with
+a Gregorian date, uppercase `T`, and either uppercase `Z` or a numeric
+`±HH:MM` offset. Fractional seconds are allowed within the payload limit.
+Leap seconds are rejected. The verifier samples the wall clock after reading
+standard input and rejects the token at the first clock tick at or after
+expiration, with zero clock-skew allowance.
 
 Treat `PASETO_PRIVATE_KEY` as a secret. Do not put it in the Lambda environment
 or logs, source it from untrusted shell output, commit it, or pass it on a

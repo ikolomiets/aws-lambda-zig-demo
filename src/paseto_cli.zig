@@ -29,7 +29,7 @@ const IssueOptions = struct {
 
 const CommandInput = struct {
     stdin: []const u8,
-    now: i64,
+    now: std.Io.Timestamp,
 };
 
 const InputSource = union(enum) {
@@ -190,8 +190,7 @@ fn readCommandInput(
     return buffer[0..size];
 }
 
-fn unixSeconds(io: std.Io) i64 {
-    const timestamp = std.Io.Clock.real.now(io);
+fn unixSeconds(timestamp: std.Io.Timestamp) i64 {
     const seconds = @divFloor(timestamp.nanoseconds, std.time.ns_per_s);
     const result = std.math.cast(i64, seconds) orelse {
         return if (seconds < 0) std.math.minInt(i64) else std.math.maxInt(i64);
@@ -319,7 +318,7 @@ fn runArguments(arguments: []const []const u8, context: Context) u8 {
                 writeDiagnostic(context.stderr, failure);
                 return failure.code();
             };
-            break :process CommandInput{ .stdin = stdin, .now = unixSeconds(io) };
+            break :process CommandInput{ .stdin = stdin, .now = std.Io.Clock.real.now(io) };
         },
         .provided => |input| input,
     };
@@ -330,7 +329,7 @@ fn executeCommand(command: Command, context: Context, input: *const CommandInput
     switch (command) {
         .help => try context.stdout.writeAll(usage),
         .keygen => try keygen(context),
-        .issue => |options| try issue(options, context, input.now),
+        .issue => |options| try issue(options, context, unixSeconds(input.now)),
         .verify => try verify(context, input),
         .login_github => {
             const origin = context.environment.get("OPERATIONS_API_URL") orelse {
@@ -514,7 +513,7 @@ test "issue uses only the private key and verify uses only the public key" {
     );
     try std.testing.expectEqual(@as(u8, 0), verify_result.exit_code);
     try std.testing.expectEqualStrings(
-        "{\"sub\":\"alice\",\"exp\":1060}\n",
+        "{\"sub\":\"alice\",\"exp\":\"1970-01-01T00:17:40Z\"}\n",
         verify_result.stdout(),
     );
     try std.testing.expectEqualStrings("", verify_result.stderr());
@@ -533,39 +532,43 @@ test "issue uses only the private key and verify uses only the public key" {
     );
 }
 
-test "verify rejects a token that expires before stdin reaches EOF" {
+test "verify preserves the signed expiration and checks the wall clock after stdin reaches EOF" {
     var key_pair = testKeyPair(0x22);
     defer paseto.wipeSecretKey(&key_pair.secret_key);
     var environment = std.process.Environ.Map.init(std.testing.allocator);
     defer environment.deinit();
-    try putPrivateKey(&environment, &key_pair.secret_key);
     try putPublicKey(&environment, key_pair.public_key);
 
-    const started_seconds = 1000;
-    const issue_result = runForTest(
-        &.{ "paseto", "issue", "--subject", "alice", "--ttl-seconds", "1" },
-        "",
-        &environment,
-        started_seconds,
-    );
-    try std.testing.expectEqual(@as(u8, 0), issue_result.exit_code);
-
+    const payload = "{\"sub\":\"alice\",\"exp\":\"1969-12-31T23:46:40.1250000001-00:30\"}";
+    const token = try paseto.testing.sign_token(&key_pair, payload);
+    defer std.testing.allocator.free(token);
+    const deadline_ns = 1_000_125_000_001;
     var stdin = ExpiringStdin{
-        .remaining = issue_result.stdout(),
-        .now_seconds = started_seconds,
-        .eof_seconds = 1001,
+        .remaining = token,
+        .now_ns = deadline_ns - 2,
+        .eof_ns = deadline_ns - 1,
     };
+    const accepted = run_test(
+        &.{ "paseto", "verify" },
+        &environment,
+        .{ .process = stdin.io() },
+        .{},
+    );
+    try std.testing.expectEqual(@as(u8, 0), accepted.exit_code);
+    try std.testing.expectEqualStrings(payload ++ "\n", accepted.stdout());
+
+    stdin = .{ .remaining = token, .now_ns = deadline_ns - 1, .eof_ns = deadline_ns };
     const result = run_test(&.{ "paseto", "verify" }, &environment, .{ .process = stdin.io() }, .{});
     try std.testing.expectEqual(@as(u8, 1), result.exit_code);
     try std.testing.expectEqualStrings("", result.stdout());
     try std.testing.expectEqualStrings("paseto: token verification failed\n", result.stderr());
-    try std.testing.expectEqual(@as(i64, 1001), stdin.now_seconds);
+    try std.testing.expectEqual(@as(i96, deadline_ns), stdin.now_ns);
 }
 
 const ExpiringStdin = struct {
     remaining: []const u8,
-    now_seconds: i64,
-    eof_seconds: i64,
+    now_ns: i96,
+    eof_ns: i96,
 
     const vtable: std.Io.VTable = fixture: {
         var table = std.Io.failing.vtable.*;
@@ -584,7 +587,7 @@ const ExpiringStdin = struct {
         std.debug.assert(read.file.handle == std.Io.File.stdin().handle);
         if (stdin.remaining.len == 0) {
             // The token is valid before the read begins and expired when stdin closes.
-            stdin.now_seconds = stdin.eof_seconds;
+            stdin.now_ns = stdin.eof_ns;
             return .{ .file_read_streaming = error.EndOfStream };
         }
         const destination = read.data[0];
@@ -598,7 +601,7 @@ const ExpiringStdin = struct {
     fn now(context: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
         const stdin: *const ExpiringStdin = @ptrCast(@alignCast(context.?));
         std.debug.assert(clock == .real);
-        return .{ .nanoseconds = @as(i96, stdin.now_seconds) * std.time.ns_per_s };
+        return .fromNanoseconds(stdin.now_ns);
     }
 };
 
@@ -631,7 +634,7 @@ test "issue verifies inline Processor Grants with their original JSON type" {
         var expected_buffer: [paseto.payload_size_max]u8 = undefined;
         const expected = try std.fmt.bufPrint(
             &expected_buffer,
-            "{{\"sub\":\"a\",\"exp\":1100,\"processor_grants\":{s}}}\n",
+            "{{\"sub\":\"a\",\"exp\":\"1970-01-01T00:18:20Z\",\"processor_grants\":{s}}}\n",
             .{json},
         );
         try std.testing.expectEqualStrings(expected, verified.stdout());
@@ -689,7 +692,10 @@ test "verify accepts surrounding whitespace and writes canonical claims" {
         1000,
     );
     try std.testing.expectEqual(@as(u8, 0), result.exit_code);
-    try std.testing.expectEqualStrings("{\"sub\":\"a\",\"exp\":1100}\n", result.stdout());
+    try std.testing.expectEqualStrings(
+        "{\"sub\":\"a\",\"exp\":\"1970-01-01T00:18:20Z\"}\n",
+        result.stdout(),
+    );
     try std.testing.expectEqualStrings("", result.stderr());
 }
 
@@ -972,7 +978,7 @@ test "GitHub login waits through pending approval and Retry-After and prints one
     const verified = runForTest(&.{ "paseto", "verify" }, result.stdout(), &environment, 1020);
     try std.testing.expectEqual(@as(u8, 0), verified.exit_code);
     try std.testing.expectEqualStrings(
-        "{\"sub\":\"github:42\",\"exp\":29820}\n",
+        "{\"sub\":\"github:42\",\"exp\":\"1970-01-01T08:17:00Z\"}\n",
         verified.stdout(),
     );
     try std.testing.expectEqualStrings("", verified.stderr());
@@ -1119,7 +1125,7 @@ fn run_login_for_test(
     return run_test(
         &.{ "paseto", "login", "github" },
         environment,
-        .{ .provided = .{ .stdin = "", .now = 1000 } },
+        .{ .provided = .{ .stdin = "", .now = paseto.testing.timestamp(1000) } },
         .{ .login_services = &services },
     );
 }
@@ -1196,7 +1202,10 @@ fn runForTest(
     environment: *const std.process.Environ.Map,
     now: i64,
 ) TestResult {
-    return run_test(arguments, environment, .{ .provided = .{ .stdin = stdin, .now = now } }, .{});
+    return run_test(arguments, environment, .{ .provided = .{
+        .stdin = stdin,
+        .now = paseto.testing.timestamp(now),
+    } }, .{});
 }
 
 fn run_test(

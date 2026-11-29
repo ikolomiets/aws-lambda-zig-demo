@@ -3,6 +3,7 @@ const implementation = @import("zig-paseto");
 const opaque_json = @import("opaque_json");
 
 const Allocator = std.mem.Allocator;
+const epoch = std.time.epoch;
 
 pub const Ed25519 = implementation.Ed25519;
 pub const subject_size_max = 64;
@@ -24,6 +25,8 @@ const paserk_public_data_size = std.base64.url_safe_no_pad.Encoder.calcSize(
 const paserk_id_data_size = std.base64.url_safe_no_pad.Encoder.calcSize(33);
 pub const paserk_id_size = paserk_id_prefix.len + paserk_id_data_size;
 const ascii_whitespace = " \t\r\n\x0b\x0c";
+const expiration_utc_size = "0000-01-01T00:00:00Z".len;
+const days_at_unix_epoch = days_before_year(epoch.epoch_year);
 
 comptime {
     std.debug.assert(private_key_base64_size == 88);
@@ -53,7 +56,8 @@ pub const IssueOptions = struct {
 
 pub const Claims = struct {
     sub: []const u8,
-    exp: i64,
+    exp: []const u8,
+    deadline: std.Io.Timestamp,
     processor_grants: ?std.json.Value,
     parsed: std.json.Parsed(ParsedClaims),
 
@@ -67,40 +71,29 @@ pub const Claims = struct {
 
 const ClaimsJson = struct {
     sub: []const u8,
-    exp: i64,
+    exp: []const u8,
     processor_grants: ?std.json.Value,
 };
 
 const ParsedClaims = struct {
     sub: []const u8,
-    exp: NumericDate,
+    exp: Expiration,
     processor_grants: opaque_json.Field = .{},
 };
 
-const NumericDate = struct {
-    value: i64,
+const Expiration = struct {
+    text: []const u8,
+    deadline: std.Io.Timestamp,
 
     pub fn jsonParse(
-        _: Allocator,
+        allocator: Allocator,
         source: anytype,
-        _: std.json.ParseOptions,
-    ) !NumericDate {
-        const token = try source.next();
-        const number = switch (token) {
-            .number => |value| value,
-            else => return error.UnexpectedToken,
-        };
-        if (!std.json.isNumberFormattedLikeAnInteger(number)) {
-            return error.UnexpectedToken;
-        }
-
-        const value = std.fmt.parseInt(i64, number, 10) catch |err| {
-            return switch (err) {
-                error.InvalidCharacter => error.UnexpectedToken,
-                error.Overflow => error.Overflow,
-            };
-        };
-        return .{ .value = value };
+        options: std.json.ParseOptions,
+    ) !Expiration {
+        if (try source.peekNextTokenType() != .string) return error.UnexpectedToken;
+        const timestamp = try std.json.innerParse([]const u8, allocator, source, options);
+        const deadline = parse_expiration(timestamp) catch return error.UnexpectedToken;
+        return .{ .text = timestamp, .deadline = deadline };
     }
 };
 
@@ -151,6 +144,8 @@ pub fn issue(
         options.ttl_seconds,
     ) catch return error.InvalidTtl;
     if (expiration <= options.now) return error.InvalidTtl;
+    var expiration_buffer: [expiration_utc_size]u8 = undefined;
+    const expiration_text = try format_expiration(expiration, &expiration_buffer);
     if (options.processor_grants) |*grants| {
         // The claims object occupies one level of the serializer's nesting stack.
         if (!opaque_json.fits_depth(grants, opaque_json.stringify_depth_max - 1)) {
@@ -164,7 +159,7 @@ pub fn issue(
     var payload_buffer: [payload_size_max]u8 = undefined;
     const payload = encodeClaims(.{
         .sub = options.subject,
-        .exp = expiration,
+        .exp = expiration_text,
         .processor_grants = options.processor_grants,
     }, &payload_buffer) catch return error.PayloadTooLarge;
     var footer_buffer: [footer_size_max]u8 = undefined;
@@ -187,7 +182,7 @@ pub fn verify(
     allocator: Allocator,
     token_input: []const u8,
     public_key: Ed25519.PublicKey,
-    now: i64,
+    now: std.Io.Timestamp,
 ) Error!Claims {
     if (token_input.len > token_size_max) return error.InvalidToken;
     const token = std.mem.trim(u8, token_input, ascii_whitespace);
@@ -477,7 +472,7 @@ fn verifyFooter(
 fn verifyClaims(
     allocator: Allocator,
     payload_json: []const u8,
-    now: i64,
+    now: std.Io.Timestamp,
 ) Error!Claims {
     if (payload_json.len > payload_size_max) return error.InvalidToken;
     var parsed = std.json.parseFromSlice(ParsedClaims, allocator, payload_json, .{
@@ -489,13 +484,120 @@ fn verifyClaims(
     errdefer parsed.deinit();
 
     validateSubject(parsed.value.sub) catch return error.InvalidToken;
-    if (now >= parsed.value.exp.value) return error.InvalidToken;
+    const expiration = parsed.value.exp;
+    if (now.nanoseconds >= expiration.deadline.nanoseconds) return error.InvalidToken;
     return .{
         .sub = parsed.value.sub,
-        .exp = parsed.value.exp.value,
+        .exp = expiration.text,
+        .deadline = expiration.deadline,
         .processor_grants = parsed.value.processor_grants.value,
         .parsed = parsed,
     };
+}
+
+fn format_expiration(seconds: i64, buffer: *[expiration_utc_size]u8) error{InvalidTtl}![]const u8 {
+    const days = @divFloor(seconds, epoch.secs_per_day) + days_at_unix_epoch;
+    if (days < 0 or days >= days_before_year(10_000)) return error.InvalidTtl;
+
+    const years_per_cycle = 400;
+    const days_per_cycle = days_before_year(years_per_cycle);
+    const cycle_start_year: u16 = @intCast(@divTrunc(days, days_per_cycle) * years_per_cycle);
+    var day = @mod(days, days_per_cycle);
+    var year = cycle_start_year;
+    while (year < cycle_start_year + years_per_cycle) : (year += 1) {
+        const days_in_year = epoch.getDaysInYear(year);
+        if (day < days_in_year) break;
+        day -= days_in_year;
+    }
+    std.debug.assert(year < cycle_start_year + years_per_cycle);
+    std.debug.assert(day < epoch.getDaysInYear(year));
+    const year_day = epoch.YearAndDay{ .year = year, .day = @intCast(day) };
+    const date = year_day.calculateMonthDay();
+    const time = epoch.DaySeconds{ .secs = @intCast(@mod(seconds, epoch.secs_per_day)) };
+    const result = std.fmt.bufPrint(buffer, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
+        year,
+        date.month.numeric(),
+        date.day_index + 1,
+        time.getHoursIntoDay(),
+        time.getMinutesIntoHour(),
+        time.getSecondsIntoMinute(),
+    }) catch unreachable;
+    std.debug.assert(result.len == buffer.len);
+    return result;
+}
+
+fn parse_expiration(text: []const u8) error{InvalidToken}!std.Io.Timestamp {
+    if (text.len < expiration_utc_size) return error.InvalidToken;
+    if (text[4] != '-' or text[7] != '-' or text[10] != 'T' or
+        text[13] != ':' or text[16] != ':') return error.InvalidToken;
+
+    const year = try parse_decimal(text[0..4]);
+    const month = try parse_decimal(text[5..7]);
+    const day = try parse_decimal(text[8..10]);
+    const hour = try parse_decimal(text[11..13]);
+    const minute = try parse_decimal(text[14..16]);
+    const second = try parse_decimal(text[17..19]);
+    if (month == 0 or month > 12) return error.InvalidToken;
+    if (day == 0 or day > epoch.getDaysInMonth(year, @fromBackingInt(@as(u4, @intCast(month))))) {
+        return error.InvalidToken;
+    }
+    if (hour > 23 or minute > 59 or second > 59) return error.InvalidToken;
+
+    var offset_index: usize = 19;
+    var fraction_ns: i64 = 0;
+    if (text[offset_index] == '.') {
+        offset_index += 1;
+        var place: i64 = std.time.ns_per_s;
+        var round_up = false;
+        while (offset_index < text.len and std.ascii.isDigit(text[offset_index])) {
+            const digit = text[offset_index] - '0';
+            place = @divTrunc(place, 10);
+            fraction_ns += digit * place;
+            round_up = round_up or (place == 0 and digit != 0);
+            offset_index += 1;
+        }
+        if (offset_index == 20) return error.InvalidToken;
+        // The first clock tick at or after the signed instant may be in the next second.
+        fraction_ns += @intFromBool(round_up);
+    }
+    const offset_seconds = try parse_offset(text[offset_index..]);
+    var days = days_before_year(year) - days_at_unix_epoch + day - 1;
+    for (1..month) |earlier_month| {
+        days += epoch.getDaysInMonth(year, @fromBackingInt(@as(u4, @intCast(earlier_month))));
+    }
+    const seconds = days * epoch.secs_per_day + @as(i64, hour) * std.time.s_per_hour +
+        @as(i64, minute) * std.time.s_per_min + second - offset_seconds;
+    return .fromNanoseconds(@as(i96, seconds) * std.time.ns_per_s + fraction_ns);
+}
+
+fn parse_offset(text: []const u8) error{InvalidToken}!i64 {
+    if (std.mem.eql(u8, text, "Z")) return 0;
+    if (text.len != 6 or text[3] != ':') return error.InvalidToken;
+    if (text[0] != '+' and text[0] != '-') return error.InvalidToken;
+    const hour = try parse_decimal(text[1..3]);
+    const minute = try parse_decimal(text[4..6]);
+    if (hour > 23 or minute > 59) return error.InvalidToken;
+    const seconds = @as(i64, hour) * std.time.s_per_hour + @as(i64, minute) * std.time.s_per_min;
+    return if (text[0] == '+') seconds else -seconds;
+}
+
+fn parse_decimal(text: []const u8) error{InvalidToken}!u16 {
+    std.debug.assert(text.len == 2 or text.len == 4);
+    var value: u16 = 0;
+    for (text) |character| {
+        if (!std.ascii.isDigit(character)) return error.InvalidToken;
+        value = value * 10 + (character - '0');
+    }
+    return value;
+}
+
+fn days_before_year(year: i64) i64 {
+    std.debug.assert(year >= 0);
+    std.debug.assert(year <= 10_000);
+    // Count leap years in [0, year), including year zero in the Gregorian cycle.
+    const leap_days = @divTrunc(year + 3, 4) - @divTrunc(year + 99, 100) +
+        @divTrunc(year + 399, 400);
+    return year * 365 + leap_days;
 }
 
 fn operationError(err: anyerror) Error {
@@ -581,11 +683,12 @@ test "v4.public issuance and verification return validated claims" {
         std.testing.allocator,
         token,
         key_pair.public_key,
-        1000,
+        testing.timestamp(1000),
     );
     defer claims.deinit();
     try std.testing.expectEqualStrings("alice", claims.sub);
-    try std.testing.expectEqual(@as(i64, 1060), claims.exp);
+    try std.testing.expectEqualStrings("1970-01-01T00:17:40Z", claims.exp);
+    try std.testing.expectEqual(testing.timestamp(1060), claims.deadline);
 }
 
 test "v4.public verification accepts whitespace and rejects expired tokens" {
@@ -614,13 +717,122 @@ test "v4.public verification accepts whitespace and rejects expired tokens" {
         std.testing.allocator,
         whitespace_token,
         key_pair.public_key,
-        1099,
+        testing.timestamp(1099),
     );
     claims.deinit();
     try std.testing.expectError(
         error.InvalidToken,
-        verify(std.testing.allocator, token, key_pair.public_key, 1100),
+        verify(std.testing.allocator, token, key_pair.public_key, testing.timestamp(1100)),
     );
+}
+
+test "v4.public verification normalizes RFC 3339 offsets and expires on the first clock tick" {
+    var key_pair = testKeyPair(0x67);
+    defer wipeSecretKey(&key_pair.secret_key);
+    const cases = [_]struct { exp: []const u8, deadline_ns: i96 }{
+        .{ .exp = "2029-12-31T23:30:00-00:30", .deadline_ns = 1_893_456_000_000_000_000 },
+        .{ .exp = "2030-01-01T05:45:00+05:45", .deadline_ns = 1_893_456_000_000_000_000 },
+        .{ .exp = "2000-02-29T00:00:00-00:00", .deadline_ns = 951_782_400_000_000_000 },
+        .{ .exp = "1970-01-01T00:29:59.5+00:30", .deadline_ns = -500_000_000 },
+        .{ .exp = "1970-01-01T00:00:00.123456789Z", .deadline_ns = 123_456_789 },
+        .{ .exp = "1970-01-01T00:00:00.123456789000Z", .deadline_ns = 123_456_789 },
+        .{ .exp = "1970-01-01T00:00:00.123456789001Z", .deadline_ns = 123_456_790 },
+        .{ .exp = "1970-01-01T00:00:00.999999999001Z", .deadline_ns = 1_000_000_000 },
+    };
+    for (cases) |case| {
+        var buffer: [payload_size_max]u8 = undefined;
+        const payload = try std.fmt.bufPrint(
+            &buffer,
+            "{{\"sub\":\"a\",\"exp\":\"{s}\"}}",
+            .{case.exp},
+        );
+        const token = try testing.sign_token(&key_pair, payload);
+        defer std.testing.allocator.free(token);
+
+        const deadline: std.Io.Timestamp = .fromNanoseconds(case.deadline_ns);
+        var claims = try verify(
+            std.testing.allocator,
+            token,
+            key_pair.public_key,
+            .fromNanoseconds(case.deadline_ns - 1),
+        );
+        defer claims.deinit();
+        try std.testing.expectEqualStrings(case.exp, claims.exp);
+        try std.testing.expectEqual(deadline, claims.deadline);
+        try std.testing.expectError(
+            error.InvalidToken,
+            verify(std.testing.allocator, token, key_pair.public_key, deadline),
+        );
+    }
+}
+
+test "v4.public verification rejects malformed RFC 3339 dates and offsets" {
+    var key_pair = testKeyPair(0x68);
+    defer wipeSecretKey(&key_pair.secret_key);
+    const invalid = [_][]const u8{
+        "2030-00-01T00:00:00Z",
+        "2030-13-01T00:00:00Z",
+        "2030-01-00T00:00:00Z",
+        "2030-04-31T00:00:00Z",
+        "2030-02-29T00:00:00Z",
+        "2100-02-29T00:00:00Z",
+        "2030-01-01T24:00:00Z",
+        "2030-01-01T00:60:00Z",
+        "2030-06-30T23:59:60Z",
+        "2030-01-01t00:00:00Z",
+        "2030-01-01T00:00:00z",
+        "2030-01-01 00:00:00Z",
+        "2030-01-01T00:00:00",
+        "2030-01-01T00:00:00.Z",
+        "2030-01-01T00:00:00,5Z",
+        "2030-01-01T00:00:00.001",
+        "2030-01-01T00:00:00+24:00",
+        "2030-01-01T00:00:00-00:60",
+        "2030-01-01T00:00:00+05:5x",
+        "2030-01-01T00:00:00+05",
+        "2030-01-01T00:00:00+0545",
+        "2030-01-01T00:00:00+05:45Z",
+        "+030-01-01T00:00:00Z",
+        "10000-01-01T00:00:00Z",
+    };
+    for (invalid) |exp| {
+        var buffer: [payload_size_max]u8 = undefined;
+        const payload = try std.fmt.bufPrint(&buffer, "{{\"sub\":\"a\",\"exp\":\"{s}\"}}", .{exp});
+        const token = try testing.sign_token(&key_pair, payload);
+        defer std.testing.allocator.free(token);
+        try std.testing.expectError(
+            error.InvalidToken,
+            verify(std.testing.allocator, token, key_pair.public_key, .zero),
+        );
+    }
+}
+
+test "v4.public issuance represents four-digit UTC years and rejects dates outside them" {
+    var key_pair = testKeyPair(0x69);
+    defer wipeSecretKey(&key_pair.secret_key);
+    const cases = [_]struct { seconds: i64, exp: []const u8 }{
+        .{ .seconds = -62_167_219_200, .exp = "0000-01-01T00:00:00Z" },
+        .{ .seconds = -1, .exp = "1969-12-31T23:59:59Z" },
+        .{ .seconds = 951_782_400, .exp = "2000-02-29T00:00:00Z" },
+        .{ .seconds = 1_893_456_000, .exp = "2030-01-01T00:00:00Z" },
+        .{ .seconds = 253_402_300_799, .exp = "9999-12-31T23:59:59Z" },
+    };
+    for (cases) |case| {
+        const now = case.seconds - 1;
+        const token = try testIssue(&key_pair, "a", now, 1);
+        defer std.testing.allocator.free(token);
+        var claims = try verify(
+            std.testing.allocator,
+            token,
+            key_pair.public_key,
+            testing.timestamp(now),
+        );
+        defer claims.deinit();
+        try std.testing.expectEqualStrings(case.exp, claims.exp);
+        try std.testing.expectEqual(testing.timestamp(case.seconds), claims.deadline);
+    }
+    try std.testing.expectError(error.InvalidTtl, testIssue(&key_pair, "a", -62_167_219_202, 1));
+    try std.testing.expectError(error.InvalidTtl, testIssue(&key_pair, "a", 253_402_300_799, 1));
 }
 
 test "v4.public verification rejects wrong keys signatures and token structures" {
@@ -633,7 +845,7 @@ test "v4.public verification rejects wrong keys signatures and token structures"
 
     try std.testing.expectError(
         error.InvalidToken,
-        verify(std.testing.allocator, token, wrong_key_pair.public_key, 1000),
+        verify(std.testing.allocator, token, wrong_key_pair.public_key, testing.timestamp(1000)),
     );
     const mutated = try std.testing.allocator.dupe(u8, token);
     defer std.testing.allocator.free(mutated);
@@ -641,7 +853,7 @@ test "v4.public verification rejects wrong keys signatures and token structures"
     mutated[mutation_index] = if (mutated[mutation_index] == 'A') 'B' else 'A';
     try std.testing.expectError(
         error.InvalidToken,
-        verify(std.testing.allocator, mutated, key_pair.public_key, 1000),
+        verify(std.testing.allocator, mutated, key_pair.public_key, testing.timestamp(1000)),
     );
 
     const malformed = [_][]const u8{
@@ -659,7 +871,7 @@ test "v4.public verification rejects wrong keys signatures and token structures"
     for (malformed) |value| {
         try std.testing.expectError(
             error.InvalidToken,
-            verify(std.testing.allocator, value, key_pair.public_key, 1000),
+            verify(std.testing.allocator, value, key_pair.public_key, testing.timestamp(1000)),
         );
     }
 }
@@ -678,13 +890,13 @@ test "v4.public verification rejects invalid footers" {
     for (footers) |footer| {
         const token = try signTestToken(
             &key_pair,
-            "{\"sub\":\"a\",\"exp\":1100}",
+            "{\"sub\":\"a\",\"exp\":\"1970-01-01T00:18:20Z\"}",
             footer,
         );
         defer std.testing.allocator.free(token);
         try std.testing.expectError(
             error.InvalidToken,
-            verify(std.testing.allocator, token, key_pair.public_key, 1000),
+            verify(std.testing.allocator, token, key_pair.public_key, testing.timestamp(1000)),
         );
     }
 }
@@ -698,13 +910,18 @@ test "verified Processor Grants preserve signed JSON and explicit null" {
     for (values) |value| {
         const payload = try std.fmt.allocPrint(
             std.testing.allocator,
-            "{{\"sub\":\"a\",\"exp\":1100,\"processor_grants\":{s}}}",
+            "{{\"sub\":\"a\",\"exp\":\"1970-01-01T00:18:20Z\",\"processor_grants\":{s}}}",
             .{value},
         );
         defer std.testing.allocator.free(payload);
         const token = try signTestToken(&key_pair, payload, footer);
         defer std.testing.allocator.free(token);
-        var claims = try verify(std.testing.allocator, token, key_pair.public_key, 1000);
+        var claims = try verify(
+            std.testing.allocator,
+            token,
+            key_pair.public_key,
+            testing.timestamp(1000),
+        );
         defer claims.deinit();
         var buffer: [payload_size_max + 1]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&buffer);
@@ -712,7 +929,7 @@ test "verified Processor Grants preserve signed JSON and explicit null" {
         try std.testing.expectEqualStrings(payload, std.mem.trimEnd(u8, writer.buffered(), "\n"));
         try std.testing.expectError(
             error.InvalidToken,
-            verify(std.testing.allocator, token, key_pair.public_key, 1100),
+            verify(std.testing.allocator, token, key_pair.public_key, testing.timestamp(1100)),
         );
     }
 }
@@ -722,13 +939,18 @@ test "verification enforces the 512 byte signed payload boundary with Processor 
     defer wipeSecretKey(&key_pair.secret_key);
     var footer_buffer: [footer_size_max]u8 = undefined;
     const footer = testFooter(key_pair.public_key, &footer_buffer);
-    const prefix = "{\"sub\":\"a\",\"exp\":1100,\"processor_grants\":\"";
+    const prefix = "{\"sub\":\"a\",\"exp\":\"1970-01-01T00:18:20Z\",\"processor_grants\":\"";
     const suffix = "\"}";
     const size = payload_size_max - prefix.len - suffix.len;
     const grants = &@as([size]u8, @splat('x'));
     const token = try signTestToken(&key_pair, prefix ++ grants ++ suffix, footer);
     defer std.testing.allocator.free(token);
-    var claims = try verify(std.testing.allocator, token, key_pair.public_key, 1000);
+    var claims = try verify(
+        std.testing.allocator,
+        token,
+        key_pair.public_key,
+        testing.timestamp(1000),
+    );
     defer claims.deinit();
     try std.testing.expectEqualStrings(grants, claims.processor_grants.?.string);
 
@@ -736,7 +958,27 @@ test "verification enforces the 512 byte signed payload boundary with Processor 
     defer std.testing.allocator.free(oversized);
     try std.testing.expectError(
         error.InvalidToken,
-        verify(std.testing.allocator, oversized, key_pair.public_key, 1000),
+        verify(std.testing.allocator, oversized, key_pair.public_key, testing.timestamp(1000)),
+    );
+}
+
+test "verification accepts fractional digits through the signed payload limit" {
+    var key_pair = testKeyPair(0x6a);
+    defer wipeSecretKey(&key_pair.secret_key);
+    const prefix = "{\"sub\":\"a\",\"exp\":\"1970-01-01T00:00:00.";
+    const suffix = "1Z\"}";
+    const zeros = &@as([payload_size_max - prefix.len - suffix.len]u8, @splat('0'));
+    const token = try testing.sign_token(&key_pair, prefix ++ zeros ++ suffix);
+    defer std.testing.allocator.free(token);
+    var claims = try verify(std.testing.allocator, token, key_pair.public_key, .zero);
+    defer claims.deinit();
+    try std.testing.expectEqual(std.Io.Timestamp.fromNanoseconds(1), claims.deadline);
+
+    const oversized = try testing.sign_token(&key_pair, prefix ++ zeros ++ "0" ++ suffix);
+    defer std.testing.allocator.free(oversized);
+    try std.testing.expectError(
+        error.InvalidToken,
+        verify(std.testing.allocator, oversized, key_pair.public_key, .zero),
     );
 }
 
@@ -745,31 +987,39 @@ test "v4.public verification rejects invalid claims" {
     defer wipeSecretKey(&key_pair.secret_key);
     var footer_buffer: [footer_size_max]u8 = undefined;
     const footer = testFooter(key_pair.public_key, &footer_buffer);
+    const future_exp = "\"1970-01-01T00:18:20Z\"";
     const invalid_payloads = [_][]const u8{
         "{}",
-        "{\"exp\":1100}",
+        "{\"exp\":" ++ future_exp ++ "}",
         "{\"sub\":\"a\"}",
-        "{\"sub\":\"a\",\"sub\":\"b\",\"exp\":1100}",
-        "{\"sub\":\"a\",\"exp\":1100,\"exp\":1200}",
-        "{\"sub\":\"a\",\"exp\":1100,\"extra\":true}",
-        "{\"sub\":\"a\",\"exp\":1100,\"processor_grants\":true,\"processor_grants\":null}",
-        "{\"sub\":\"a\",\"exp\":1100,\"processor_grants\":[{\"x\":1,\"\\u0078\":2}]}",
-        "{\"sub\":1,\"exp\":1100}",
+        "{\"sub\":\"a\",\"sub\":\"b\",\"exp\":" ++ future_exp ++ "}",
+        "{\"sub\":\"a\",\"exp\":" ++ future_exp ++ ",\"exp\":" ++ future_exp ++ "}",
+        "{\"sub\":\"a\",\"exp\":" ++ future_exp ++ ",\"extra\":true}",
+        "{\"sub\":\"a\",\"exp\":" ++ future_exp ++
+            ",\"processor_grants\":true,\"processor_grants\":null}",
+        "{\"sub\":\"a\",\"exp\":" ++ future_exp ++
+            ",\"processor_grants\":[{\"x\":1,\"\\u0078\":2}]}",
+        "{\"sub\":1,\"exp\":" ++ future_exp ++ "}",
         "{\"sub\":\"a\",\"exp\":\"1100\"}",
+        "{\"sub\":\"a\",\"exp\":1100}",
         "{\"sub\":\"a\",\"exp\":1100.0}",
         "{\"sub\":\"a\",\"exp\":null}",
-        "{\"sub\":\"\",\"exp\":1100}",
-        "{\"sub\":\"a\",\"exp\":1000}",
-        "{\"sub\":\"a\",\"exp\":999}",
-        "{\"sub\":\"" ++ (&@as([65]u8, @splat('a'))) ++ "\",\"exp\":1100}",
-        "{\"sub\":\"" ++ ((std.mem.asBytes(&@as([32][2]u8, @splat("é".*)))) ++ "a") ++ "\",\"exp\":1100}",
+        "{\"sub\":\"a\",\"exp\":true}",
+        "{\"sub\":\"a\",\"exp\":[]}",
+        "{\"sub\":\"a\",\"exp\":{}}",
+        "{\"sub\":\"\",\"exp\":" ++ future_exp ++ "}",
+        "{\"sub\":\"a\",\"exp\":\"1970-01-01T00:16:40Z\"}",
+        "{\"sub\":\"a\",\"exp\":\"1970-01-01T00:16:39Z\"}",
+        "{\"sub\":\"" ++ (&@as([65]u8, @splat('a'))) ++ "\",\"exp\":" ++ future_exp ++ "}",
+        "{\"sub\":\"" ++ std.mem.asBytes(&@as([32][2]u8, @splat("é".*))) ++
+            "a\",\"exp\":" ++ future_exp ++ "}",
     };
     for (invalid_payloads) |payload| {
         const token = try signTestToken(&key_pair, payload, footer);
         defer std.testing.allocator.free(token);
         try std.testing.expectError(
             error.InvalidToken,
-            verify(std.testing.allocator, token, key_pair.public_key, 1000),
+            verify(std.testing.allocator, token, key_pair.public_key, testing.timestamp(1000)),
         );
     }
 }
@@ -821,7 +1071,7 @@ test "subject TTL and token bounds are enforced" {
             std.testing.allocator,
             &@as([token_size_max + 1]u8, @splat('a')),
             key_pair.public_key,
-            1000,
+            testing.timestamp(1000),
         ),
     );
 }
@@ -979,6 +1229,17 @@ fn testFooter(
     std.debug.assert(footer.len <= footer_size_max);
     return footer;
 }
+
+pub const testing = struct {
+    pub fn timestamp(seconds: i64) std.Io.Timestamp {
+        return .fromNanoseconds(@as(i96, seconds) * std.time.ns_per_s);
+    }
+
+    pub fn sign_token(key_pair: *const Ed25519.KeyPair, payload: []const u8) ![]u8 {
+        var footer_buffer: [footer_size_max]u8 = undefined;
+        return signTestToken(key_pair, payload, testFooter(key_pair.public_key, &footer_buffer));
+    }
+};
 
 fn signTestToken(
     key_pair: *const Ed25519.KeyPair,

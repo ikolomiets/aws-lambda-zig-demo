@@ -18,7 +18,7 @@ pub fn authenticate(
     allocator: std.mem.Allocator,
     headers: []const http.Header,
     environment: *const std.process.Environ.Map,
-    now: i64,
+    now: std.Io.Timestamp,
 ) Error!Identity {
     const token = bearer_token(headers) catch return error.Unauthorized;
     const public_key_encoded = environment.get("PASETO_PUBLIC_KEY") orelse {
@@ -35,7 +35,7 @@ pub fn authenticate(
     };
     std.debug.assert(claims.sub.len > 0);
     std.debug.assert(claims.sub.len <= subject_size_max);
-    std.debug.assert(claims.exp > now);
+    std.debug.assert(claims.deadline.nanoseconds > now.nanoseconds);
     return claims;
 }
 
@@ -93,7 +93,7 @@ test "valid bearer token authenticates its subject" {
         std.testing.allocator,
         headers,
         &environment,
-        1000,
+        testing.timestamp(1000),
     );
     defer identity.deinit();
     try std.testing.expectEqualStrings("lambda-test-user", identity.sub);
@@ -117,7 +117,7 @@ test "authorization header and bearer scheme are case insensitive" {
         std.testing.allocator,
         headers,
         &environment,
-        1000,
+        testing.timestamp(1000),
     );
     defer identity.deinit();
     try std.testing.expectEqualStrings("lambda-test-user", identity.sub);
@@ -139,20 +139,20 @@ test "missing malformed duplicate and oversized bearer credentials are unauthori
     };
     try std.testing.expectError(
         error.Unauthorized,
-        authenticate(std.testing.allocator, &.{}, &environment, 1000),
+        authenticate(std.testing.allocator, &.{}, &environment, testing.timestamp(1000)),
     );
     for (values) |value| {
         try std.testing.expectError(error.Unauthorized, authenticate(
             std.testing.allocator,
             &.{.{ .key = "Authorization", .value = value }},
             &environment,
-            1000,
+            testing.timestamp(1000),
         ));
     }
     try std.testing.expectError(error.Unauthorized, authenticate(std.testing.allocator, &.{
         .{ .key = "Authorization", .value = "Bearer one" },
         .{ .key = "authorization", .value = "Bearer two" },
-    }, &environment, 1000));
+    }, &environment, testing.timestamp(1000)));
 
     const oversized_token = try std.testing.allocator.alloc(
         u8,
@@ -166,7 +166,7 @@ test "missing malformed duplicate and oversized bearer credentials are unauthori
         std.testing.allocator,
         &.{.{ .key = "Authorization", .value = bearer }},
         &environment,
-        1000,
+        testing.timestamp(1000),
     ));
 }
 
@@ -194,7 +194,7 @@ test "expired and wrongly signed tokens are unauthorized" {
         const headers: []const http.Header = &.{.{ .key = "Authorization", .value = bearer }};
         try std.testing.expectError(
             error.Unauthorized,
-            authenticate(std.testing.allocator, headers, &environment, 1001),
+            authenticate(std.testing.allocator, headers, &environment, testing.timestamp(1001)),
         );
     }
 }
@@ -214,16 +214,24 @@ test "missing and invalid public key configuration are internal failures" {
     defer environment.deinit();
     try std.testing.expectError(
         error.InternalFailure,
-        authenticate(std.testing.allocator, headers, &environment, 1000),
+        authenticate(std.testing.allocator, headers, &environment, testing.timestamp(1000)),
     );
     try environment.put("PASETO_PUBLIC_KEY", "invalid-public-key-marker");
     try std.testing.expectError(
         error.InternalFailure,
-        authenticate(std.testing.allocator, headers, &environment, 1000),
+        authenticate(std.testing.allocator, headers, &environment, testing.timestamp(1000)),
     );
 }
 
 pub const testing = struct {
+    pub const timestamp = paseto.testing.timestamp;
+
+    pub fn sign_token(seed_byte: u8, payload: []const u8) ![]u8 {
+        var key_pair = test_key_pair(seed_byte);
+        defer paseto.wipeSecretKey(&key_pair.secret_key);
+        return paseto.testing.sign_token(&key_pair, payload);
+    }
+
     pub const TokenOptions = struct {
         seed_byte: u8,
         subject: []const u8 = "lambda-test-user",

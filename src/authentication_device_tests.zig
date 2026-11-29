@@ -93,7 +93,7 @@ fn check_runtime_device_poll(store: *DeviceStore, code: []const u8) !void {
         allocator,
         token.access_token,
         poll.shared.key_pair.public_key,
-        poll.shared.now_seconds,
+        paseto.testing.timestamp(poll.shared.now_seconds),
     );
     defer claims.deinit();
     try std.testing.expectEqualStrings("github:42", claims.sub);
@@ -329,16 +329,16 @@ fn expect_one_device_credential(
         std.testing.allocator,
         issued.value.access_token,
         flow.poll.shared.key_pair.public_key,
-        expires_at - 1,
+        paseto.testing.timestamp(expires_at - 1),
     );
     defer claims.deinit();
     try std.testing.expectEqualStrings("github:42", claims.sub);
-    try std.testing.expectEqual(expires_at, claims.exp);
+    try std.testing.expectEqual(paseto.testing.timestamp(expires_at), claims.deadline);
     try std.testing.expectError(error.InvalidToken, paseto.verify(
         std.testing.allocator,
         issued.value.access_token,
         flow.poll.shared.key_pair.public_key,
-        expires_at,
+        paseto.testing.timestamp(expires_at),
     ));
     try capture.expect_no_credentials(&.{
         flow.approval.value.device_code,

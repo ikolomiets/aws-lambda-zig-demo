@@ -375,7 +375,7 @@ fn expect_runtime_browser_token(
         std.testing.allocator,
         fields.access_token,
         services.shared.key_pair.public_key,
-        testing.now_seconds,
+        paseto.testing.timestamp(testing.now_seconds),
     );
     defer claims.deinit();
     try std.testing.expectEqualStrings("github:42", claims.sub);
@@ -745,16 +745,16 @@ fn expect_browser_paseto(
         std.testing.allocator,
         fields.value.access_token,
         services.shared.key_pair.public_key,
-        expires - 1,
+        paseto.testing.timestamp(expires - 1),
     );
     defer claims.deinit();
     try std.testing.expectEqualStrings("github:42", claims.sub);
-    try std.testing.expectEqual(expires, claims.exp);
+    try std.testing.expectEqual(paseto.testing.timestamp(expires), claims.deadline);
     try std.testing.expectError(error.InvalidToken, paseto.verify(
         std.testing.allocator,
         fields.value.access_token,
         services.shared.key_pair.public_key,
-        expires,
+        paseto.testing.timestamp(expires),
     ));
 }
 

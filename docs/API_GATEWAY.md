@@ -64,6 +64,15 @@ expired, or unverifiable credentials receive `401` with
 different-case spellings, and combined bearer values are rejected. The adapter
 preserves header ambiguity rather than choosing one credential.
 
+The signed `exp` claim must be an
+[RFC 3339 string](https://www.rfc-editor.org/rfc/rfc3339.html#section-5.6).
+Intake and Query accept Gregorian dates with uppercase `T` and either
+uppercase `Z` or a numeric `±HH:MM` offset. They accept fractional seconds within
+the 512-byte signed payload limit and reject leap seconds. They normalize
+offsets and reject the token with `401` at the first wall-clock tick at or
+after expiration. A numeric `exp` receives the same `401` Bearer challenge
+as other malformed credentials.
+
 The complete verified `sub` claim is the sole source of Operation Tenant.
 Intake and Query treat it as an opaque identifier. Public JSON cannot supply
 tenant, lifecycle metadata, hash, Result, Processor Context, Processor Grants, or internal routing.
@@ -105,8 +114,10 @@ The JSON body has three fields.
 ```
 
 Use that PASETO as the Bearer credential for submitting and querying Operations.
-It expires eight hours after issuance by default. To obtain another PASETO, make
-a fresh exchange with a currently valid GitHub token for the same OAuth App.
+Direct exchange, device sign-in, and browser sign-in all issue a signed `exp`
+string in UTC using `YYYY-MM-DDTHH:MM:SSZ`. The response's `expires_in` is a
+lifetime in seconds, with an eight-hour default. To obtain another PASETO,
+make a fresh exchange with a currently valid GitHub token for the same OAuth App.
 The response contains only the PASETO and its type and lifetime. Revoking a
 GitHub token prevents new exchanges with it, while already issued PASETOs
 continue to work until their signed expiration.

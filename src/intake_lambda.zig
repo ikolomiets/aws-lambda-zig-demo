@@ -69,7 +69,7 @@ fn handler(ctx: lambda.Context, event: []const u8) ![]const u8 {
     const intake = runtime_intake_adapter orelse {
         return error.PersistenceNotInitialized;
     };
-    const now = std.Io.Clock.real.now(ctx.io).toSeconds();
+    const now = std.Io.Clock.real.now(ctx.io);
     return handle_invocation_observed(
         ctx.arena,
         event,
@@ -227,7 +227,7 @@ fn handleInvocation(
     event: []const u8,
     env: *const std.process.Environ.Map,
     intake: IntakeAdapter,
-    now: i64,
+    now: std.Io.Timestamp,
 ) []const u8 {
     return handle_invocation_observed(allocator, event, env, intake, now, .{});
 }
@@ -237,7 +237,7 @@ fn handle_invocation_observed(
     event: []const u8,
     env: *const std.process.Environ.Map,
     intake: IntakeAdapter,
-    now: i64,
+    now: std.Io.Timestamp,
     logger: logging.Logger,
 ) []const u8 {
     var trace = logging.Context.init(logger, .intake);
@@ -272,7 +272,7 @@ pub fn handle_http(
     request: *const http.HttpRequest,
     env: *const std.process.Environ.Map,
     intake: IntakeAdapter,
-    now: i64,
+    now: std.Io.Timestamp,
     logger: logging.Logger,
 ) http.HttpResponse {
     var trace = logging.Context.init(logger, .intake);
@@ -285,7 +285,7 @@ fn handle_http_observed(
     request: *const http.HttpRequest,
     env: *const std.process.Environ.Map,
     intake: IntakeAdapter,
-    now: i64,
+    now: std.Io.Timestamp,
     trace: *logging.Context,
 ) http.HttpResponse {
     const outcome = invocationOutcome(allocator, request, env, intake, now, trace);
@@ -320,7 +320,7 @@ fn invocationOutcome(
     request: *const http.HttpRequest,
     env: *const std.process.Environ.Map,
     intake: IntakeAdapter,
-    now: i64,
+    now: std.Io.Timestamp,
     trace: *logging.Context,
 ) InvocationOutcome {
     trace.record.stage = "authenticate";
@@ -338,7 +338,8 @@ fn invocationOutcome(
         return .method_not_allowed;
     };
     if (method != .POST) return .method_not_allowed;
-    return post_invocation_outcome(allocator, &identity, request, env, intake, now, trace);
+    const now_seconds = now.toSeconds();
+    return post_invocation_outcome(allocator, &identity, request, env, intake, now_seconds, trace);
 }
 
 fn post_invocation_outcome(
@@ -640,7 +641,7 @@ fn handleInvocationForTest(
         event,
         env,
         IntakeAdapter.init(fake),
-        now,
+        lambda_auth.testing.timestamp(now),
     );
 }
 
@@ -680,7 +681,14 @@ pub const test_support = if (@import("builtin").is_test) struct {
             options.input,
         );
         defer allocator.free(event);
-        return handle_invocation_observed(allocator, event, &environment, IntakeAdapter.init(backend), 1000, options.logger);
+        return handle_invocation_observed(
+            allocator,
+            event,
+            &environment,
+            IntakeAdapter.init(backend),
+            lambda_auth.testing.timestamp(1000),
+            options.logger,
+        );
     }
 } else struct {};
 
@@ -830,7 +838,7 @@ test "POST rejects empty and oversized queue mappings before persistence" {
             &fixture.request,
             &environment,
             IntakeAdapter.init(&fake),
-            1000,
+            lambda_auth.testing.timestamp(1000),
             .{},
         );
         defer response.deinit();
@@ -871,7 +879,7 @@ test "generic HTTP submission authenticates before method and deferred body acce
         &request,
         &environment,
         IntakeAdapter.init(&fake),
-        1000,
+        lambda_auth.testing.timestamp(1000),
         .{},
     );
     defer unauthorized.deinit();
@@ -890,7 +898,7 @@ test "generic HTTP submission authenticates before method and deferred body acce
         &request,
         &environment,
         IntakeAdapter.init(&fake),
-        1000,
+        lambda_auth.testing.timestamp(1000),
         .{},
     );
     defer unsupported.deinit();
@@ -904,7 +912,7 @@ test "generic HTTP submission authenticates before method and deferred body acce
         &request,
         &environment,
         IntakeAdapter.init(&fake),
-        1000,
+        lambda_auth.testing.timestamp(1000),
         .{},
     );
     defer accepted.deinit();
@@ -1063,7 +1071,7 @@ test "POST queues every JSON body variant as exact minimal Processor Message JSO
             &fixture.request,
             &environment,
             IntakeAdapter.init(&fake),
-            1_700_000_000,
+            lambda_auth.testing.timestamp(1_700_000_000),
             .{},
         );
         defer response.deinit();
@@ -1112,7 +1120,7 @@ test "POST derives tenant and hash from distinct bounded verified subjects" {
             &fixture.request,
             &environment,
             IntakeAdapter.init(&fake),
-            1000,
+            lambda_auth.testing.timestamp(1000),
             .{},
         );
         defer response.deinit();
@@ -1190,7 +1198,7 @@ test "matching SUBMITTED POST requeues and returns the stored snapshot" {
         &fixture.request,
         &environment,
         IntakeAdapter.init(&fake),
-        1_700_000_500,
+        lambda_auth.testing.timestamp(1_700_000_500),
         .{},
     );
     defer response.deinit();
@@ -1260,7 +1268,7 @@ test "matching POST retry returns the latest stored persistent view" {
         &fixture.request,
         &environment,
         IntakeAdapter.init(&fake),
-        1_700_000_000,
+        lambda_auth.testing.timestamp(1_700_000_000),
         .{},
     );
     defer response.deinit();
@@ -1312,7 +1320,14 @@ test "matching submitted POST retry publishes the current verified Processor Gra
             .body = input,
         });
         defer fixture.deinit(allocator);
-        var response = handle_http(allocator, &fixture.request, &environment, IntakeAdapter.init(&fake), case.now, .{});
+        var response = handle_http(
+            allocator,
+            &fixture.request,
+            &environment,
+            IntakeAdapter.init(&fake),
+            lambda_auth.testing.timestamp(case.now),
+            .{},
+        );
         defer response.deinit();
         try std.testing.expectEqual(case.status, response.status);
         const message = try processor_message.decode(allocator, fake.lastMessage());
@@ -1392,7 +1407,7 @@ test "matching POST with every completed outcome returns without enqueueing" {
             &fixture.request,
             &environment,
             IntakeAdapter.init(&fake),
-            1_700_000_000,
+            lambda_auth.testing.timestamp(1_700_000_000),
             .{},
         );
         defer response.deinit();
@@ -1432,7 +1447,7 @@ test "POST conflict returns only the static conflict response" {
         &fixture.request,
         &environment,
         IntakeAdapter.init(&fake),
-        1000,
+        lambda_auth.testing.timestamp(1000),
         .{},
     );
     defer response.deinit();
@@ -1480,7 +1495,7 @@ test "POST persistence failures return only the static internal error" {
             &fixture.request,
             &environment,
             IntakeAdapter.init(&fake),
-            1000,
+            lambda_auth.testing.timestamp(1000),
             .{},
         );
         defer response.deinit();
@@ -1524,7 +1539,7 @@ test "SQS failure leaves SUBMITTED unchanged and a matching POST can requeue" {
             &fixture.request,
             &environment,
             IntakeAdapter.init(&fake),
-            1000,
+            lambda_auth.testing.timestamp(1000),
             .{},
         );
         defer failed.deinit();
@@ -1547,7 +1562,7 @@ test "SQS failure leaves SUBMITTED unchanged and a matching POST can requeue" {
         &fixture.request,
         &environment,
         IntakeAdapter.init(&fake),
-        1001,
+        lambda_auth.testing.timestamp(1001),
         .{},
     );
     defer retried.deinit();
@@ -1595,7 +1610,7 @@ test "warm invocations reuse one adapter without retaining request data" {
             event,
             &environment,
             intake,
-            1000 + @as(i64, @intCast(index)),
+            lambda_auth.testing.timestamp(1000 + @as(i64, @intCast(index))),
         );
         if (index == 0) {
             try expectContains(response, "first-operation");
@@ -1649,7 +1664,7 @@ test "authenticated POST rejects missing and invalid operation JSON" {
             &fixture.request,
             &environment,
             IntakeAdapter.init(&fake),
-            1000,
+            lambda_auth.testing.timestamp(1000),
             .{},
         );
         defer response.deinit();
@@ -1800,7 +1815,7 @@ test "missing and malformed credentials return a Bearer challenge" {
     try std.testing.expectEqual(@as(u8, 0), fake.create_count);
 }
 
-test "wrong and expired tokens return a sanitized unauthorized response" {
+test "wrong, expired, and legacy tokens return a sanitized unauthorized response" {
     const wrong_token = try lambda_auth.testing.issue_token(std.testing.allocator, .{
         .seed_byte = 0x52,
         .now = 1000,
@@ -1813,6 +1828,11 @@ test "wrong and expired tokens return a sanitized unauthorized response" {
         .ttl_seconds = 1,
     });
     defer std.testing.allocator.free(expired_token);
+    const legacy_token = try lambda_auth.testing.sign_token(
+        0x51,
+        "{\"sub\":\"lambda-test-user\",\"exp\":1100}",
+    );
+    defer std.testing.allocator.free(legacy_token);
     var environment = std.process.Environ.Map.init(std.testing.allocator);
     defer environment.deinit();
     try lambda_auth.testing.put_public_key(&environment, 0x51);
@@ -1821,7 +1841,7 @@ test "wrong and expired tokens return a sanitized unauthorized response" {
 
     const input = "{\"id\":\"00112233-4455-6677-8899-aabbccddeeff\"," ++
         "\"name\":\"echo\",\"body\":null}";
-    const tokens = [_][]const u8{ wrong_token, expired_token };
+    const tokens = [_][]const u8{ wrong_token, expired_token, legacy_token };
     for (tokens) |token| {
         const event = try http_test.aws_event(std.testing.allocator, .{
             .method = .POST,
@@ -1844,6 +1864,52 @@ test "wrong and expired tokens return a sanitized unauthorized response" {
     }
     try std.testing.expectEqual(@as(u8, 0), fake.create_count);
     try std.testing.expectEqual(@as(u8, 0), fake.send_count);
+}
+
+test "Intake checks fractional token expiry and stores Operation times in seconds" {
+    const allocator = std.testing.allocator;
+    const token = try lambda_auth.testing.sign_token(
+        0x54,
+        "{\"sub\":\"lambda-test-user\",\"exp\":\"1969-12-31T23:46:40.125-00:30\"}",
+    );
+    defer allocator.free(token);
+    const event = try http_test.aws_event(allocator, .{
+        .method = .POST,
+        .token = token,
+        .body = "{\"id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"name\":\"echo\",\"body\":null}",
+    });
+    defer allocator.free(event);
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    try lambda_auth.testing.put_public_key(&environment, 0x54);
+    try put_test_queue_url(&environment, "echo");
+    var fake: FakeIntake = .{};
+    const intake = IntakeAdapter.init(&fake);
+    const deadline_ns = 1_000_125_000_000;
+    const rejected = handleInvocation(
+        allocator,
+        event,
+        &environment,
+        intake,
+        .fromNanoseconds(deadline_ns),
+    );
+    defer allocator.free(rejected);
+    try expectUnauthorized(rejected);
+    try std.testing.expectEqual(0, fake.create_count);
+    try std.testing.expectEqual(0, fake.send_count);
+
+    const accepted = handleInvocation(
+        allocator,
+        event,
+        &environment,
+        intake,
+        .fromNanoseconds(deadline_ns - 1),
+    );
+    defer allocator.free(accepted);
+    try expectContains(accepted, "\"statusCode\":200");
+    try std.testing.expectEqual(1, fake.create_count);
+    try std.testing.expectEqual(1, fake.send_count);
+    try std.testing.expectEqual(@as(operation.UnixSeconds, 1000), fake.last_updated.?);
 }
 
 test "missing and invalid public key configuration return sanitized errors" {
@@ -2074,7 +2140,7 @@ test "public intake preserves the 4 KiB cap and rejects internal routing metadat
             &fixture.request,
             &environment,
             IntakeAdapter.init(&fake),
-            1000,
+            lambda_auth.testing.timestamp(1000),
             .{},
         );
         defer response.deinit();
@@ -2319,7 +2385,7 @@ test "transport body materialization is deferred beyond authentication and metho
             &request,
             &environment,
             IntakeAdapter.init(&fake),
-            1000,
+            lambda_auth.testing.timestamp(1000),
             .{},
         );
         defer response.deinit();

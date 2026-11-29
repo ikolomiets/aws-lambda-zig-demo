@@ -39,6 +39,7 @@ The gateway is disabled by default; enabling it adds EC2 and Elastic IP charges.
 - [Stack resources](#4-understand-what-the-template-creates) · [Deployment values](#5-preserve-the-intake-function-name-and-choose-deployment-values)
 - [Full deployment](#6-deploy-with-sam-guided-mode) · [Development code updates](#development-code-updates) · [Rebuild and redeploy](#12-update-the-deployed-lambda-code)
 - [Direct GitHub token exchange](#direct-github-token-exchange)
+- [PASETO expiration cutover](#paseto-expiration-cutover)
 - [Gateway operation](#7-configure-and-operate-the-wireguard-gateway) · [Gateway diagnostics](#diagnose-failures) · [Key rotation](#rotate-wireguard-keys)
 - [API checks](#8-test-query-get-and-intake-post) · [API access logs](#inspect-api-access-logs) · [Lambda logs](#9-download-lambda-logs)
 - [Custom API domain and Cloudflare DNS](#custom-api-domain-and-cloudflare-dns)
@@ -1922,6 +1923,27 @@ does not establish code equality. Return to the full deployment path for
 infrastructure changes and release checks. See the
 [SAM code-sync reference](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/sam-cli-command-reference-sam-sync.html)
 for the AWS CLI behavior.
+
+### PASETO expiration cutover
+
+Coordinate the switch from integer expiration claims to RFC 3339 across
+Intake, Query, the optional Authentication Lambda, and every host `paseto`
+CLI installation used for issuance or verification.
+
+1. Pause token issuance and authenticated Operation traffic before updating
+   any component. Include host `paseto issue`, GitHub direct exchange,
+   device and browser sign-in, and clients calling Intake or Query.
+2. Deploy compatible Intake and Query builds and the Authentication Lambda
+   wherever GitHub issuance is enabled. Update the host CLI from the same
+   release. Keep issuance and authenticated traffic paused while versions
+   are mixed, including across retries after a partial deployment.
+3. During the pause, use controlled smoke checks to verify a newly issued
+   token with the updated CLI and exercise Intake and Query. Check GitHub
+   issuance where enabled and confirm each HTTP route returns `401` for a
+   previously valid, correctly signed integer-expiration token.
+4. Resume issuance and authenticated traffic after the checks pass. Holders
+   of integer-expiration tokens must sign in again or obtain a newly issued
+   token.
 
 ## 7. Configure and operate the WireGuard gateway
 
