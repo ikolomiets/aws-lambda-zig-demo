@@ -568,7 +568,8 @@ test "seat submission enforces reservation grants before Event lookup" {
     const event_field = "\"event_id\":\"" ++ event_id ++ "\"";
     const reserve = "{\"command\":\"reserve_seats\"," ++ event_field ++
         ",\"class\":\"a\",\"quantity\":1}";
-    const matching_grant = "{\"commands\":[\"reserve_seats\"]," ++ event_field ++ "}";
+    const grant_prefix = "{\"SeatReservation\":{\"command\":\"reserve_seat\",";
+    const matching_grant = grant_prefix ++ event_field ++ "}}";
     const cases = [_]struct {
         grant: []const u8 = matching_grant,
         body: []const u8 = reserve,
@@ -577,24 +578,25 @@ test "seat submission enforces reservation grants before Event lookup" {
         failure: ?seat.FailureCode = .invalid_request,
     }{
         .{ .event_reads = 1, .failure = null },
+        .{ .grant = "null", .event_reads = 1, .failure = null },
         .{ .event_state = .creating, .event_reads = 1, .failure = .event_not_ready },
-        .{ .grant = "{\"commands\":[\"reserve_seats\"]," ++
-            "\"event_id\":\"00000000-0000-0000-0000-000000000002\"}" },
+        .{ .grant = grant_prefix ++ "\"event_id\":\"00000000-0000-0000-0000-000000000002\"}}" },
         .{ .body = "{\"command\":\"create_event\",\"classes\":{\"a\":1},\"timeout_seconds\":30}" },
         .{ .body = "{\"command\":\"confirm_seats\"," ++ event_field ++ ",\"pending_id\":\"123\"}" },
         .{ .body = "{\"command\":\"check_seats\"," ++ event_field ++ "}" },
         .{ .grant = "\"opaque-grant\"" },
-        .{ .grant = "{" ++ event_field ++ "}" },
-        .{ .grant = "{\"commands\":[\"reserve_seats\"]}" },
-        .{ .grant = "{\"commands\":[\"reserve_seats\"]," ++ event_field ++ ",\"extra\":true}" },
-        .{ .grant = "{\"commands\":\"reserve_seats\"," ++ event_field ++ "}" },
-        .{ .grant = "{\"commands\":[]," ++ event_field ++ "}" },
-        .{ .grant = "{\"commands\":[\"reserve_seats\",\"check_seats\"]," ++ event_field ++ "}" },
-        .{ .grant = "{\"commands\":[\"reserve_seat\"]," ++ event_field ++ "}" },
-        .{ .grant = "{\"commands\":[true]," ++ event_field ++ "}" },
-        .{ .grant = "{\"commands\":[\"reserve_seats\"],\"event_id\":1}" },
-        .{ .grant = "{\"commands\":[\"reserve_seats\"]," ++
-            "\"event_id\":\"00112233-4455-6677-8899-AABBCCDDEEFF\"}" },
+        .{ .grant = "{\"commands\":[\"reserve_seats\"]," ++ event_field ++ "}" },
+        .{ .grant = "{\"command\":\"reserve_seat\"," ++ event_field ++ "}" },
+        .{ .grant = "{\"seatReservation\":{\"command\":\"reserve_seat\"," ++ event_field ++ "}}" },
+        .{ .grant = grant_prefix ++ event_field ++ "},\"OtherProcessor\":{}}" },
+        .{ .grant = "{\"SeatReservation\":null}" },
+        .{ .grant = "{\"SeatReservation\":{" ++ event_field ++ "}}" },
+        .{ .grant = "{\"SeatReservation\":{\"command\":\"reserve_seat\"}}" },
+        .{ .grant = grant_prefix ++ event_field ++ ",\"extra\":true}}" },
+        .{ .grant = "{\"SeatReservation\":{\"command\":[\"reserve_seat\"]," ++ event_field ++ "}}" },
+        .{ .grant = "{\"SeatReservation\":{\"command\":\"reserve_seats\"," ++ event_field ++ "}}" },
+        .{ .grant = grant_prefix ++ "\"event_id\":1}}" },
+        .{ .grant = grant_prefix ++ "\"event_id\":\"00112233-4455-6677-8899-AABBCCDDEEFF\"}}" },
     };
     for (cases) |case| {
         var storage = std.heap.ArenaAllocator.init(std.testing.allocator);

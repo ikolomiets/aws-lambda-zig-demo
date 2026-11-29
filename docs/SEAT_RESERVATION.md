@@ -127,12 +127,25 @@ the existing native route.
 
 Each seat invocation accepts exactly one SQS record. Submission rejects incoming
 Result Queue overrides and non-null incoming Context. A null `processor_grants`
-value uses standard seat admission. A non-null value must be an object with
-exactly `commands` set to `["reserve_seats"]` and `event_id` set to a canonical
-UUID string. It permits only a `reserve_seats` command for that Event.
-Submission checks the grant after parsing the command and before looking up
-the Event. Seat admission also checks the verified tenant, Event readiness, and
-seat class. Native dispatch and local rejection emit null Processor Grants.
+value uses standard seat admission. A non-null value must contain exactly the
+case-sensitive `SeatReservation` key. Its value must contain exactly `command`
+set to `"reserve_seat"` and `event_id` set to a canonical UUID string.
+
+```json
+{
+  "processor_grants": {
+    "SeatReservation": {
+      "command": "reserve_seat",
+      "event_id": "00000000-0000-0000-0000-000000000002"
+    }
+  }
+}
+```
+
+This grant permits only a `reserve_seats` Body command for the same Event ID.
+Submission checks the grant after parsing the Body and before looking up the
+Event. Seat admission also checks the verified tenant, Event readiness, and seat
+class. Native dispatch and local rejection emit null Processor Grants.
 
 Whole-request schema and size admission precedes any allocation, Event write or
 native dispatch. Invalid requests produce `invalid_request`, including requests

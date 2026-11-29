@@ -601,6 +601,12 @@ For rollback, stop grant-bearing token issuance and let issued tokens expire bef
 verifiers. Pause producers and drain new-format messages, including replayable dead-letter messages
 and messages with null grants, before restoring the old envelope decoders.
 
+Before switching the SeatReservation processor from flat reservation grants, pause submissions
+that use those grants and drain matching queued, delayed, and in-flight messages, including any
+eligible for dead-letter replay. After deployment, reissue restricted tokens using the
+[SeatReservation grant shape](SEAT_RESERVATION.md#rejection-workflow). Use a new Operation UUID
+when resubmitting a request that already completed with `invalid_request`.
+
 Per-message routing does not expand IAM: the template still permits the executor to send only to
 CompletionQueue. Adding an internal processor destination requires an explicit send grant and
 appropriate queue policy. An unauthorized override fails publication and follows normal retries.

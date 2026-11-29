@@ -429,19 +429,19 @@ const Admission = union(enum) {
 };
 
 fn validate_processor_grant(
-    grant: *const std.json.Value,
+    grants: *const std.json.Value,
     command: *const seat.Command,
 ) error{ InvalidProcessorGrant, ProcessorGrantMismatch }!void {
-    if (grant.* == .null) return;
-    seat.exact_fields(grant, &.{ "commands", "event_id" }) catch
+    if (grants.* == .null) return;
+    seat.exact_fields(grants, &.{"SeatReservation"}) catch return error.InvalidProcessorGrant;
+
+    const grant = grants.object.get("SeatReservation").?;
+    seat.exact_fields(&grant, &.{ "command", "event_id" }) catch
         return error.InvalidProcessorGrant;
 
-    const commands = grant.object.get("commands").?;
-    if (commands != .array) return error.InvalidProcessorGrant;
-    if (commands.array.items.len != 1) return error.InvalidProcessorGrant;
-    const allowed = seat.string_value(commands.array.items[0]) catch
+    const allowed = seat.string_value(grant.object.get("command").?) catch
         return error.InvalidProcessorGrant;
-    if (!std.mem.eql(u8, allowed, "reserve_seats")) return error.InvalidProcessorGrant;
+    if (!std.mem.eql(u8, allowed, "reserve_seat")) return error.InvalidProcessorGrant;
 
     const event_id_text = seat.string_value(grant.object.get("event_id").?) catch
         return error.InvalidProcessorGrant;
