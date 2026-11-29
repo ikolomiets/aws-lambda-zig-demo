@@ -542,10 +542,12 @@ TigerBeetle processor with SQS events. The mapping remains enabled when the
 managed WireGuard gateway is disabled; operators must provide another trusted
 route to the configured TigerBeetle address or accept timeout-driven
 partial-batch retries. Each record is a minimal Processor Message with canonical `operation_id`,
-trusted `tenant`, JSON `body`, explicit JSON `context`, and optional internal `result_queue`. Invalid envelopes acknowledge without native
+trusted `tenant`, JSON `body`, explicit `context` and `processor_grants`, and optional internal
+`result_queue`. Invalid envelopes acknowledge without native
 work. Intake omits the route and exposes no route field to external callers. Internal Bodies may
 contain up to 98,304 bytes of compact JSON; public intake stays at 4,096 bytes. Context permits
-4,096 compact JSON bytes, tenant permits 1–64 decoded UTF-8 bytes, and routes permit 2,048
+4,096 compact JSON bytes, Processor Grants permit 512 compact JSON bytes, tenant permits 1–64
+decoded UTF-8 bytes, and routes permit 2,048
 decoded bytes. Compact envelopes and pre-parse raw messages are capped at 115,328 bytes.
 SQS request and Lambda event wrapping add escaping outside that envelope. The native processor
 carries tenant and Context unchanged on every output, including diagnostics, without interpreting them.
@@ -580,17 +582,23 @@ The final function retains its 15-second timeout, 128 MiB memory, non-VPC config
 
 ### Processor message rollout
 
-The current internal envelope requires trusted tenant and explicit Context; messages missing
-either field are invalid and acknowledge without native work or completion writes. Intake derives
-tenant from the verified PASETO subject and supplies null Context. Public callers cannot supply
-these fields or Result Queue routing; stored Operations, public Results and the input hash contract
-retain their existing shape and bounds.
+The internal envelope requires trusted tenant, explicit Context, and explicit `processor_grants`.
+Messages missing required metadata are invalid and acknowledge without native work or completion
+writes. Intake derives tenant and Processor Grants from the verified PASETO, using null for an
+omitted grant, and supplies null Context. Stored Operations, public Results, and the input hash
+are independent of the grant.
 
 Deploy compatible producers and consumers together through full deployment before using code-only
 `--dev` sync. The codec has no dual parser. Stop producers and drain incompatible queued, delayed
 and in-flight messages, including retained dead-letter messages eligible for later replay, before
-replacing the pipeline. Re-submit work through authenticated intake as needed; do not invent trusted
-metadata for historical messages. Build validation does not refresh zip packages automatically.
+replacing the pipeline and updating queue tooling. Resume submissions after the pipeline is updated.
+Start issuing grant-bearing tokens after both Intake and Query support the claim. Existing two-claim
+tokens produce `processor_grants: null` in new messages. Re-submit incompatible historical work
+through authenticated Intake as needed. Build validation does not refresh zip packages automatically.
+
+For rollback, stop grant-bearing token issuance and let issued tokens expire before reverting the
+verifiers. Pause producers and drain new-format messages, including replayable dead-letter messages
+and messages with null grants, before restoring the old envelope decoders.
 
 Per-message routing does not expand IAM: the template still permits the executor to send only to
 CompletionQueue. Adding an internal processor destination requires an explicit send grant and
@@ -629,7 +637,7 @@ single Completion message.
 
 The second intake inline-policy statement grants that function only
 `SendMessage` access to this stack's TigerBeetle queue. The handler sends a
-compact Processor Message containing the trusted tenant, null Context and original
+compact Processor Message containing the trusted tenant, Processor Grants, null Context, and original
 Body, and has no receive, delete, purge, or queue-management permissions. TigerBeetle processor receives its separate TigerBeetle queue
 queue-scoped poller policy and Completion queue-scoped `SendMessage` policy.
 Completion receives its separate Completion queue-scoped poller policy and
@@ -2489,12 +2497,11 @@ a new UUID for the retry. A matching submitted retry can republish work, so this
 does not provide exactly-once execution. Existing Events and seat tooling retain
 their current explicit UUID and retry behavior.
 
-The SQS message is compact `{operation_id,tenant,context,body}` JSON with no trailing newline.
-Intake supplies the verified PASETO subject as tenant, null Context, and the submitted Body, and
-omits internal routing metadata. The DynamoDB item and successful HTTP response omit `body`.
-A matching retry whose stored item is still `SUBMITTED` sends the queued copy again.
-Matching `COMPLETED` retries return the stored Operation without
-another send.
+The SQS message is compact `{operation_id,tenant,context,processor_grants,body}` JSON.
+Intake supplies the verified PASETO subject as tenant, null Context, the verified grant or null,
+and the submitted Body. The DynamoDB item and successful HTTP response omit `body`.
+A matching retry whose stored item is still `SUBMITTED` republishes with the current token's grant.
+Matching `COMPLETED` retries return the stored Operation directly.
 
 An SQS failure leaves DynamoDB unchanged as `SUBMITTED` and returns only the static
 `503 Service Unavailable` response. Intake performs no read or update after
@@ -2834,7 +2841,7 @@ require separately authorized cloud validation; local checks do not prove receip
 
 Select the log groups for the five instrumented functions and the relevant time
 window in CloudWatch Logs Insights. The new JSON lines have `schema_version: 1`;
-legacy seat ERROR previews and runtime START/END/REPORT lines have separate shapes.
+seat ERROR diagnostics and runtime START/END/REPORT lines have separate shapes.
 Inspect one Operation across all attempts:
 
 ```text
@@ -3447,17 +3454,18 @@ URL under the same logical ID used by the CLI, and runs the requested operation.
 Use `TigerBeetleQueue` or `CompletionQueue` for this template. Override the
 environment defaults with `PROFILE`, `REGION`, or `STACK_NAME`.
 
-Send an internal Processor Message with explicit trusted tenant and Context (no lifecycle metadata):
+Send an internal Processor Message with explicit trusted tenant, Context, and Processor Grants:
 
 ```sh
 message_json='{"operation_id":"00112233-4455-6677-8899-aabbccddeeff",'\
-'"tenant":"demo-tenant","context":null,"body":{"lookup_accounts":[{"id":"101"}]}}'
+'"tenant":"demo-tenant","context":null,"processor_grants":null,"body":{"lookup_accounts":[{"id":"101"}]}}'
 printf '%s\n' "$message_json" | ./queue.sh TigerBeetleQueue send
 ```
 
 `send` validates and compactly serializes `src/processor_message.zig`'s envelope. `body` may be
 up to 98,304 compact JSON bytes; `context` is required and permits up to 4,096 compact JSON
-bytes, with null meaning no Context. `tenant` is required and permits 1–64 decoded UTF-8 bytes.
+bytes, with null meaning no Context. `processor_grants` is required and accepts null or any JSON
+value up to 512 compact bytes. `tenant` is required and permits 1–64 decoded UTF-8 bytes.
 An optional nonempty `result_queue` permits 2,048 decoded bytes. The envelope permits 115,328 bytes. The command
 rejects `--tenant` and full Operation snapshots. After a successful send, stdout contains the
 exact message plus a newline. It never reads or updates DynamoDB. Use authenticated intake to

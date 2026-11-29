@@ -555,6 +555,7 @@ fn executeCheck(
 const test_input =
     "{\"operation_id\":\"00112233-4455-6677-8899-aabbccddeeff\"," ++
     "\"tenant\":\"tenant-a\",\"context\":{\"trace\":[\"é\",true,null]}," ++
+    "\"processor_grants\":[true,1.000000000000000001]," ++
     "\"body\":{\"message\":\"hello\",\"count\":2}," ++
     "\"result_queue\":\"https://sqs.example.invalid/next\"}";
 const test_tigerbeetle_queue_name = "TigerBeetleQueue";
@@ -806,6 +807,7 @@ test "send rejects oversized Context as invalid input before contacting SQS" {
         .operation_id = "00112233-4455-6677-8899-aabbccddeeff",
         .tenant = "tenant-a",
         .context = &@as([4095]u8, @splat('x')),
+        .processor_grants = @as(std.json.Value, .null),
         .body = true,
     }, .{});
     var fake: FakeQueue = .{};
@@ -821,6 +823,7 @@ test "send queues and prints the same canonical Processor Message" {
         test_input,
         " {\"operation_id\":\"00112233-4455-6677-8899-aabbccddeeff\", " ++
             "\"tenant\":\"tenant-a\",\"context\": {\"trace\":[\"é\",true,null]}," ++
+            "\"processor_grants\": [true, 1.000000000000000001]," ++
             "\"body\": {\"message\":\"hello\",\"count\":2}," ++
             "\"result_queue\":\"https://sqs.example.invalid/next\"} ",
     };

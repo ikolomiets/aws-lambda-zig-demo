@@ -1,17 +1,18 @@
 # Separate processor messages from persisted Operations
 
-Processors exchange one `{operation_id, tenant, body, context, result_queue?}` envelope per SQS
-message. The Operation UUID correlates the work; trusted tenant identifies the authenticated
-requester. Context is an opaque JSON value owned by participating domain processors. Explicit
-null means no Context; omission is invalid. Same-type outputs preserve tenant and Context even
-when Body changes, including diagnostics. Native execution interprets neither as resource
-authorization. Name, lifecycle, timestamps and original-input hash remain at intake and persistence,
+Processors exchange one `{operation_id, tenant, body, context, processor_grants, result_queue?}`
+envelope per SQS message. The Operation UUID correlates the work and trusted tenant identifies the
+authenticated requester. Context is an opaque JSON value owned by participating domain processors.
+Processor Grants carry issuer-signed JSON from Intake to the selected processor. Both fields are
+required and use explicit null for absence. Native outputs preserve tenant and Context, including
+on diagnostics. Seat submission and native execution emit null Processor Grants. Name, lifecycle,
+timestamps and original-input hash remain at intake and persistence,
 so execution is independent of an Operation snapshot and supports another processor's output.
 
-Intake derives tenant only from the verified PASETO subject and emits null Context. Tenant retains
-its 1–64-byte UTF-8 contract. Unknown fields, duplicate decoded keys and invalid metadata are
-rejected. Public callers cannot supply tenant, Context or routing. Public Results acquire no
-Processor Message fields.
+Intake derives tenant from the verified PASETO subject, forwards the signed `processor_grants`
+claim as typed JSON, and emits null Context. Tenant retains its 1–64-byte UTF-8 contract. Unknown
+fields, duplicate decoded keys and invalid metadata are rejected. Intake owns the envelope metadata.
+Operation identity and public Results are independent of the grant.
 
 Incoming `result_queue` overrides the processor's default result destination. Each processor
 chooses its outgoing route independently; TigerBeetle currently omits it. Public intake exposes
@@ -24,7 +25,8 @@ native chain classification needed for execution control, including transfer eli
 no longer emits a terminal success/failure discriminator.
 
 Intake Body remains limited to 4,096 bytes. Internal Bodies permit 98,304 compact JSON bytes so
-results can become inputs; Context permits 4,096 compact JSON bytes. Decoded routes permit 2,048
+results can become inputs. Context permits 4,096 compact JSON bytes and Processor Grants permit
+512 compact JSON bytes. Decoded routes permit 2,048
 bytes. The compact shared envelope is bounded at 115,328 bytes, with the same pre-parse raw-input
 cap. Serializer checks include escaping; SQS request and Lambda event wrapping have separate
 transport costs. TigerBeetle admits at most 64 commands. The complete persisted Result keeps its

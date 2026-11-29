@@ -27,26 +27,27 @@ shared [`processor_message.zig`](../src/processor_message.zig) codec. See
 - Operation Tenant is server-owned. Intake authentication and tenant-authorized query reads apply.
   The processor has no tenant-scoped native resource ownership or access policy.
 - Intake and persistence use BLAKE3-256 over the compact normalized fixed-order tenant/name/Body
-  envelope. Processor Messages carry trusted tenant and opaque Context, but no name, hash, state
-  or timestamps. Processors do not recompute that hash. The internal queue-producer boundary is
-  trusted; tenant and Context are not a cryptographic binding to the original Operation input.
+  envelope. Processor Messages carry trusted tenant, Context, and Processor Grants. The internal
+  queue-producer boundary supplies this metadata. Intake and persistence own the hash, name,
+  state, and timestamps.
 - Public intake Bodies are capped at 4,096 bytes. Internal Processor Message Bodies are
   capped at 98,304 compact JSON bytes (96 KiB), independently of intake admission. Persisted
-  Results have a 96 KiB complete-envelope limit. Compact Context is capped at 4,096 bytes and
-  the complete compact Processor Message at 115,328 bytes. Raw message input has the same
-  envelope cap before JSON parsing; SQS request and Lambda event escaping are separate layers.
+  Results have a 96 KiB complete-envelope limit. Compact Context permits 4,096 bytes, compact
+  Processor Grants permit 512 bytes, and the complete compact envelope permits 115,328 bytes.
+  The codec accepts up to 32 nested containers in each Body, Context, and Processor Grants value.
+  Deeper values return the corresponding field size error. Raw input has the same envelope cap
+  before JSON parsing. SQS request and Lambda event escaping are separate layers.
 - Intake routes Operation name `TigerBeetle` through `TigerBeetleQueue`. Every internal SQS
-  record contains exactly `{operation_id, tenant, body, context, result_queue?}`. UUIDs are canonical
+  record contains `{operation_id, tenant, body, context, processor_grants, result_queue?}`. UUIDs are canonical
   lowercase hyphenated strings. Tenant contains 1–64 decoded UTF-8 bytes, preserving its spelling
-  without trimming or normalization. `body` and `context` may be any JSON values; explicit null
-  means no Context, while omission is invalid. Unknown fields and duplicate decoded keys
+  without trimming or normalization. `body`, `context`, and `processor_grants` accept any JSON
+  value. Context and Processor Grants use explicit null for absence. Unknown fields and duplicate decoded keys
   are rejected. A supplied route must be a nonempty UTF-8 string, at most 2,048 bytes, without
   control characters; omission, rather than null, selects default behavior.
-- Intake derives tenant only from the verified PASETO subject and supplies null Context. Public
-  callers cannot supply tenant, Context or routing. The native processor preserves tenant and
-  Context on every outgoing Processor Message, including admission and native diagnostics,
-  without interpreting either as a native resource policy. Public Results contain only the
-  final interpretation of Body and acquire no Processor Message metadata.
+- Intake derives tenant from the verified PASETO subject, forwards the signed grant value, and
+  supplies null Context. The native processor preserves tenant and Context on outputs, including
+  diagnostics, and emits null Processor Grants. Native resource admission uses the Body contract.
+  Public Results contain only the final interpretation of Body.
 - Incoming `result_queue` selects the destination of this processor's output, falling back to
   `COMPLETION_QUEUE_URL`. The processor independently chooses its outgoing route; TigerBeetle
   omits it. Public intake accepts no routing field. There is no chain orchestration here.
@@ -347,11 +348,10 @@ The synchronous publisher borrows Completion bytes until its send returns. Sourc
 response construction retain their invocation lifetime; response-allocation failure after effects
 can still cause whole-invocation redelivery.
 
-Keep Processor Message framing in the shared `processor_message` codec,
-using a bounded writer for already encoded complete Results while retaining structured
-consumer paths. Do not construct a second Result JSON tree or reparse generated Results merely to frame
-them. Consumers must accommodate the full bound, JSON escaping and outer framing; review their
-buffers and stack placement whenever the bound changes.
+The shared `processor_message` codec scans already encoded Results for nesting depth, then copies
+the Body bytes directly into the envelope with a bounded writer. Consumers parse structured values
+and accommodate the full bound, JSON escaping, and outer framing. Review buffer sizes and stack
+placement whenever the bound changes.
 
 The ten-record configuration bounds invocation arrays, loops and checked allocation arithmetic;
 it admits at most 640 commands. Validate delivered count; do not add configuration interfaces. Native
@@ -594,10 +594,11 @@ For a non-array lookup family:
 {"create_accounts":[],"create_transfers":[],"lookup_accounts":[],"error":{"message":"Expected an array of commands.","field":"lookup_accounts"}}
 ```
 
-Processor Message framing carries the Operation UUID, trusted tenant and opaque Context outside Body:
+Processor Message framing carries the Operation UUID, trusted tenant, opaque Context, and Processor
+Grants outside Body:
 
 ```json
-{"operation_id":"00112233-4455-6677-8899-aabbccddeeff","tenant":"demo-tenant","context":null,"body":{"create_accounts":[{"error_code":"created"}],"create_transfers":[],"lookup_accounts":[]}}
+{"operation_id":"00112233-4455-6677-8899-aabbccddeeff","tenant":"demo-tenant","context":null,"processor_grants":null,"body":{"create_accounts":[{"error_code":"created"}],"create_transfers":[],"lookup_accounts":[]}}
 ```
 
 ## Scope exclusions

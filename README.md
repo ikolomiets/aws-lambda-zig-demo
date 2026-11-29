@@ -195,8 +195,20 @@ export PASETO_PUBLIC_KEY='<public-key-from-keygen>'
 printf '%s\n' "$token" | zig-out/bin/paseto verify
 ```
 
-`issue` creates only the `sub` and integer `exp` claims. `verify` requires the
-explicit public key, authenticates the PASERK identifier in the footer, accepts
+`issue` signs `sub`, integer `exp`, and an optional inline `processor_grants`
+JSON value. For example, with `PASETO_PRIVATE_KEY` configured:
+
+```sh
+zig-out/bin/paseto issue --subject 'example-user' --ttl-seconds 300 \
+  --processor-grants '["campaign-42",true,7]'
+```
+
+The complete signed JSON payload is limited to 512 bytes. Intake forwards the
+claim's JSON value as Processor Grants. Seat Reservation uses its existing
+tenant and Event admission rules.
+
+`verify` prints the verified claims, including `processor_grants` when present.
+It requires the explicit public key, authenticates the PASERK identifier in the footer, accepts
 one token of at most 16 KiB from standard input, and enforces `now < exp`
 without clock-skew allowance.
 
@@ -343,13 +355,14 @@ with a concrete account Resource ID like this:
 
 ```sh
 message_json='{"operation_id":"11223344-5566-7788-99aa-bbccddeeff00",'\
-'"tenant":"demo-tenant","context":null,"body":{"lookup_accounts":[{"id":"101"}]}}'
+'"tenant":"demo-tenant","context":null,"processor_grants":null,"body":{"lookup_accounts":[{"id":"101"}]}}'
 printf '%s\n' "$message_json" | ./queue.sh TigerBeetleQueue send
 ```
 
 `send` validates a minimal Processor Message with `src/processor_message.zig`, including its
 98,304-byte compact Body bound, required 1–64-byte UTF-8 tenant, required Context (null or up to
-4,096 compact JSON bytes), optional internal `result_queue` (up to 2,048 decoded bytes), and
+4,096 compact JSON bytes), required `processor_grants` (null or up to 512 compact JSON bytes),
+optional internal `result_queue` (up to 2,048 decoded bytes), and
 115,328-byte envelope bound. It sends compact JSON and prints the same
 bytes followed by a newline after success. It neither accepts `--tenant` nor reads or updates
 DynamoDB. The matching Operation must already exist as `SUBMITTED` for final completion to persist.
@@ -484,12 +497,15 @@ receives `COMPLETION_QUEUE_URL`, `TIGERBEETLE_CLUSTER_ID`, and
 invocations. Lambda polls `TigerBeetleQueue` in batches of at most 10 records with no batching
 delay.
 
-For every record, the handler decodes `{operation_id, tenant, body, context, result_queue?}`.
+For every record, the handler decodes
+`{operation_id, tenant, body, context, processor_grants, result_queue?}`.
 Tenant is trusted metadata derived by intake from the verified PASETO subject. Context is an opaque
-JSON value; explicit null means no Context, while omission is invalid. Its Body contains
+JSON value, and Processor Grants carry an opaque JSON value from the verified claim. Both require
+explicit null when absent. Its Body contains
 `create_accounts`, `create_transfers`, and `lookup_accounts` command lists, with at most 64
 commands combined. Public intake accepts at most 4,096 bytes; internal Bodies permit 98,304 compact
-JSON bytes. Context permits 4,096 compact JSON bytes, tenant permits 1–64 decoded UTF-8 bytes,
+JSON bytes. Context permits 4,096 compact JSON bytes, Processor Grants permit 512 compact JSON bytes,
+tenant permits 1–64 decoded UTF-8 bytes,
 routes permit 2,048 decoded bytes, and compact envelopes and pre-parse raw messages permit
 115,328 bytes. SQS request and Lambda event escaping are separate layers.
 See the maintained [Body schema](docs/TIGER_BEETLE_PROCESSOR.md#body-schema) and
@@ -498,14 +514,13 @@ See the maintained [Body schema](docs/TIGER_BEETLE_PROCESSOR.md#body-schema) and
 Output places native details directly in `body`, without `type` or `payload`:
 
 ```json
-{"operation_id":"00112233-4455-6677-8899-aabbccddeeff","tenant":"demo-tenant","context":null,"body":{"create_accounts":[{"error_code":"exists"},{"error_code":"linked_event_failed"}],"create_transfers":[],"lookup_accounts":[]}}
+{"operation_id":"00112233-4455-6677-8899-aabbccddeeff","tenant":"demo-tenant","context":null,"processor_grants":null,"body":{"create_accounts":[{"error_code":"exists"},{"error_code":"linked_event_failed"}],"create_transfers":[],"lookup_accounts":[]}}
 ```
 
-Each SQS message carries one Operation UUID, trusted tenant, Body and Context. Native outputs and
-diagnostics preserve tenant and Context without interpreting them; public Results contain only
-the final interpretation of Body. Incoming `result_queue` overrides the
+Native outputs and diagnostics preserve tenant and Context and emit null Processor Grants.
+Public Results contain only the final interpretation of Body. Incoming `result_queue` overrides the
 default `COMPLETION_QUEUE_URL`. TigerBeetle omits the outgoing route; another processor may choose
-its own. Public callers cannot set tenant, Context or routing. The template grants sends only to
+its own. The template grants sends only to
 CompletionQueue; any additional internal destination needs an explicit IAM grant.
 
 The processor executes all admitted account chains, then eligible transfer chains, then requested
@@ -767,11 +782,11 @@ strings, GET bodies, and gateway path parameters neither provide nor alter it.
 A different token subject receives the
 same `404 Not Found` response as a missing Operation.
 
-For `SUBMITTED`, intake sends compact `{operation_id,tenant,context,body}` JSON to SQS, using
-the verified PASETO subject as tenant and null Context, without a
-trailing newline or routing field. It returns the unchanged bodyless Operation snapshot. A matching retry whose item is still `SUBMITTED` sends it again; matching
-`COMPLETED` items are returned immediately without another SQS
-send.
+For `SUBMITTED`, Intake sends compact `{operation_id,tenant,context,processor_grants,body}` JSON
+to SQS and returns the bodyless Operation view. It supplies the verified PASETO subject as tenant,
+null Context, and the verified grant or null. A matching retry while the item is `SUBMITTED`
+publishes with the current token's grant. A matching `COMPLETED` retry returns the stored view
+directly.
 
 If `SendMessage` fails, DynamoDB remains `SUBMITTED` and the handler returns the
 static `503 Service Unavailable` response so the caller can retry. Intake

@@ -356,7 +356,7 @@ fn invocationOutcome(
     if (method != .GET) return .method_not_allowed;
     return queryInvocationOutcome(
         allocator,
-        identity.subject,
+        identity.sub,
         request,
         query,
         monotonic_now_ns,
@@ -624,16 +624,27 @@ test "HTTP querying ignores bodies and checks tenant and expiry on warm cache re
     var unauthorized = handle_http(std.testing.allocator, &request, &environment, query, 1000, 0);
     defer unauthorized.deinit();
     try std.testing.expectEqual(.unauthorized, unauthorized.status);
-    const cases = [_]struct { subject: []const u8, now: i64, status: std.http.Status }{
+    const cases = [_]struct {
+        subject: []const u8,
+        now: i64,
+        status: std.http.Status,
+        grant: ?std.json.Value = null,
+    }{
         .{ .subject = tenant, .now = 1000, .status = .ok },
         // The foreign subjects exercise full equality by sharing a prefix or suffix.
-        .{ .subject = "github:43", .now = 1000, .status = .not_found },
+        .{ .subject = "github:43", .now = 1000, .status = .not_found, .grant = .{ .bool = true } },
         .{ .subject = "other:42", .now = 1000, .status = .not_found },
-        .{ .subject = tenant, .now = 1059, .status = .ok },
-        .{ .subject = tenant, .now = 1060, .status = .unauthorized },
+        .{ .subject = tenant, .now = 1059, .status = .ok, .grant = .{ .string = "second" } },
+        .{ .subject = tenant, .now = 1060, .status = .unauthorized, .grant = .null },
     };
     for (cases) |case| {
-        const token = try testTokenForSubject(0x71, case.subject);
+        const token = try lambda_auth.testing.issue_token(std.testing.allocator, .{
+            .seed_byte = 0x71,
+            .subject = case.subject,
+            .now = 1000,
+            .ttl_seconds = 60,
+            .processor_grants = case.grant,
+        });
         defer std.testing.allocator.free(token);
         const bearer = try std.fmt.allocPrint(std.testing.allocator, "Bearer {s}", .{token});
         defer std.testing.allocator.free(bearer);

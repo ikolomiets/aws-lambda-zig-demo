@@ -528,6 +528,7 @@ fn publish_results_observed(
             .operation_id = entry.operation_id,
             .tenant = entry.tenant,
             .context = entry.context,
+            .processor_grants = .null,
         }) catch |err| {
             if (trace) |context| context.finish(.ERROR, "publication_encode", "retry", @errorName(err));
             blocked = true;
@@ -3684,7 +3685,7 @@ test "internal route overrides publication destination while outgoing route is a
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    const input = "{\"operation_id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"tenant\":\"tenant-a\",\"context\":null,\"body\":true,\"result_queue\":\"https://sqs.example.invalid/next\"}";
+    const input = "{\"operation_id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"tenant\":\"tenant-a\",\"context\":null,\"processor_grants\":null,\"body\":true,\"result_queue\":\"https://sqs.example.invalid/next\"}";
     var execution: FakeExecution = .{};
     var publisher: FakePublisher = .{};
     const response = try handleInvocation(allocator, try testEvent(allocator, &.{input}), ExecutionAdapter.init(&execution), CompletionPublisher.init(&publisher));
@@ -3791,6 +3792,7 @@ test "normal native outputs and diagnostics preserve opaque trusted metadata" {
         );
         source.tenant = "tenant-é\"\\\n";
         source.context = context;
+        source.processor_grants = .{ .string = "opaque-grant" };
         source.result_queue = "https://sqs.example.invalid/domain-completion";
         const message = try processor_message.encode(allocator, &source);
         var execution: FakeExecution = .{};
@@ -3811,6 +3813,7 @@ test "normal native outputs and diagnostics preserve opaque trusted metadata" {
         );
         try std.testing.expectEqualStrings(source.result_queue.?, publisher.routes[0].?);
         try std.testing.expect(output.result_queue == null);
+        try std.testing.expect(output.processor_grants == .null);
         try std.testing.expectEqual(body[0] != '{', output.body.object.contains("error"));
     }
 }
@@ -3858,12 +3861,14 @@ fn test_pipeline_submit(allocator: Allocator, backend: *PipelineIntake) !void {
         const response = try intake.test_support.submit(allocator, &.{
             .input = input,
             .subject = "tenant-é",
+            .processor_grants = .{ .string = "original" },
         }, backend);
         const http = try std.json.parseFromSliceLeaky(std.json.Value, allocator, response, .{});
         try std.testing.expectEqual(@as(i64, 200), http.object.get("statusCode").?.integer);
         const queued = try processor_message.decode(allocator, backend.messages[i]);
         try std.testing.expectEqualStrings("tenant-é", queued.tenant);
         try std.testing.expect(queued.context == .null);
+        try std.testing.expectEqualStrings("original", queued.processor_grants.string);
         try std.testing.expect(queued.result_queue == null);
         const stored = try backend.store.read(allocator, queued.operation_id);
         try std.testing.expectEqualStrings(queued.tenant, stored.tenant);
@@ -3887,6 +3892,10 @@ fn test_pipeline_redelivery(allocator: Allocator, intake: *PipelineIntake) !void
     const completion = @import("tiger_beetle_completion_processor");
     // Restart with only queue bytes and durable state. Successful sends may
     // also be redelivered; the real completion request keeps the first Result.
+    for (intake.messages) |message| {
+        const queued = try processor_message.decode(allocator, message);
+        try std.testing.expectEqualStrings("original", queued.processor_grants.string);
+    }
     var replay_execution: FakeExecution = .{};
     var replay_publisher: SerialPublisher = .{};
     const replay = try handleInvocation(
@@ -3897,6 +3906,8 @@ fn test_pipeline_redelivery(allocator: Allocator, intake: *PipelineIntake) !void
     );
     try std.testing.expectEqualStrings("{\"batchItemFailures\":[]}", replay);
     for (replay_publisher.messages[0..3]) |message| {
+        const output = try processor_message.decode(allocator, message);
+        try std.testing.expect(output.processor_grants == .null);
         _ = try completion.test_support.invoke(allocator, message, intake.store);
         _ = try completion.test_support.invoke(allocator, message, intake.store);
     }
@@ -3909,7 +3920,7 @@ fn test_pipeline_redelivery(allocator: Allocator, intake: *PipelineIntake) !void
             result.success.object
         else
             result.failure.object;
-        for ([_][]const u8{ "operation_id", "tenant", "context", "result_queue" }) |key| {
+        for ([_][]const u8{ "operation_id", "tenant", "context", "processor_grants", "result_queue" }) |key| {
             try std.testing.expect(!payload.contains(key));
         }
     }

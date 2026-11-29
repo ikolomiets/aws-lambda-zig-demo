@@ -306,6 +306,7 @@ fn process_record(
         .tenant = message.tenant,
         .body = .{ .object = body },
         .context = message.body,
+        .processor_grants = .null,
     }) catch |err| {
         if (err == error.OutOfMemory) return err;
         trace.finish(.ERROR, trace.record.stage, "acknowledged_invalid", @errorName(err));
@@ -381,6 +382,7 @@ fn dispatch_native(
         .tenant = message.tenant,
         .body = try seat.parse_value(arena, body, messages.body_size_max),
         .context = try seat.parse_value(arena, context, messages.context_size_max),
+        .processor_grants = .null,
         .result_queue = options.completion_queue,
     });
     trace.record.stage = "native_publish";
@@ -503,9 +505,13 @@ pub fn diagnose(
     var uuid_buffer: [operation.uuid_string_size]u8 = undefined;
     var tenant: ?[]const u8 = null;
     var operation_id: ?[]const u8 = null;
+    var preview: ?[]const u8 = null;
     if (message) |valid| {
         operation_id = operation.uuidToString(valid.operation_id, &uuid_buffer);
         tenant = valid.tenant;
+        if (valid.processor_grants == .null) {
+            preview = escaped_bytes(input[0..@min(input.len, preview_size_max)], &preview_buffer);
+        }
     } else if (input.len <= messages.encoded_size_max) {
         // A usable correlation can survive missing Context or an invalid Body contract.
         if (seat.parse_value(arena, input, messages.encoded_size_max)) |value| {
@@ -535,8 +541,8 @@ pub fn diagnose(
         .operation_id = operation_id,
         .tenant = tenant,
         .body_length = input.len,
-        .preview = escaped_bytes(input[0..@min(input.len, preview_size_max)], &preview_buffer),
-        .truncated = input.len > preview_size_max,
+        .preview = preview,
+        .truncated = preview != null and input.len > preview_size_max,
     }, .{}, &writer) catch return;
     std.debug.assert(writer.end <= diagnostic_size_max);
     backend.report(writer.buffered()) catch {};

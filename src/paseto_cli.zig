@@ -24,6 +24,7 @@ const Command = union(enum) {
 const IssueOptions = struct {
     subject: []const u8,
     ttl_seconds: i64,
+    processor_grants: ?[]const u8,
 };
 
 const CommandInput = struct {
@@ -56,7 +57,7 @@ const CliError = error{
 const usage =
     \\Usage:
     \\  paseto keygen
-    \\  paseto issue --subject <sub> --ttl-seconds <seconds>
+    \\  paseto issue --subject <sub> --ttl-seconds <seconds> [--processor-grants <json>]
     \\  paseto verify
     \\  paseto login github
     \\
@@ -239,10 +240,11 @@ fn parseIssue(arguments: []const []const u8) CliError!Command {
     if (arguments.len == 1) {
         if (isHelp(arguments[0])) return .help;
     }
-    if (arguments.len != 4) return error.InvalidInvocation;
+    if (arguments.len != 4 and arguments.len != 6) return error.InvalidInvocation;
 
     var subject: ?[]const u8 = null;
     var ttl_seconds: ?i64 = null;
+    var processor_grants: ?[]const u8 = null;
     var index: usize = 0;
     while (index < arguments.len) : (index += 2) {
         const option = arguments[index];
@@ -253,6 +255,9 @@ fn parseIssue(arguments: []const []const u8) CliError!Command {
         } else if (std.mem.eql(u8, option, "--ttl-seconds")) {
             if (ttl_seconds != null) return error.InvalidInvocation;
             ttl_seconds = parseTtl(value) catch return error.InvalidInvocation;
+        } else if (std.mem.eql(u8, option, "--processor-grants")) {
+            if (processor_grants != null) return error.InvalidInvocation;
+            processor_grants = value;
         } else {
             return error.InvalidInvocation;
         }
@@ -263,6 +268,7 @@ fn parseIssue(arguments: []const []const u8) CliError!Command {
     return .{ .issue = .{
         .subject = subject.?,
         .ttl_seconds = ttl_seconds.?,
+        .processor_grants = processor_grants,
     } };
 }
 
@@ -356,7 +362,37 @@ fn keygen(context: Context) !void {
     try context.stdout.print("PASETO_KEY_ID={s}\n", .{kid});
 }
 
+fn parse_processor_grants(arena: Allocator, json: []const u8) CliError!std.json.Value {
+    // Each compact byte can occupy at most six source bytes via a Unicode escape.
+    // Ignoring whitespace here bounds token allocations even for formatted input.
+    const syntax_size_max = 6 * paseto.payload_size_max;
+    if (json.len > syntax_size_max) {
+        var syntax_size: usize = 0;
+        for (json) |byte| {
+            switch (byte) {
+                ' ', '\t', '\r', '\n' => continue,
+                else => syntax_size += 1,
+            }
+            if (syntax_size > syntax_size_max) return error.InvalidInvocation;
+        }
+    }
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{
+        .duplicate_field_behavior = .@"error",
+        .max_value_len = paseto.payload_size_max,
+        .parse_numbers = false,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => error.InternalFailure,
+        else => error.InvalidInvocation,
+    };
+}
+
 fn issue(options: IssueOptions, context: Context, now: i64) !void {
+    var arena = std.heap.ArenaAllocator.init(context.allocator);
+    defer arena.deinit();
+    const grants = if (options.processor_grants) |json|
+        try parse_processor_grants(arena.allocator(), json)
+    else
+        null;
     const private_base64 = context.environment.get("PASETO_PRIVATE_KEY") orelse {
         return error.InvalidKeyConfiguration;
     };
@@ -373,10 +409,11 @@ fn issue(options: IssueOptions, context: Context, now: i64) !void {
             .subject = options.subject,
             .now = now,
             .ttl_seconds = options.ttl_seconds,
+            .processor_grants = grants,
         },
     ) catch |err| {
         return switch (err) {
-            error.InvalidSubject, error.InvalidTtl => error.InvalidInvocation,
+            error.InvalidSubject, error.InvalidTtl, error.PayloadTooLarge => error.InvalidInvocation,
             error.InvalidKey => error.InvalidKeyConfiguration,
             error.InvalidToken, error.InternalFailure => error.InternalFailure,
         };
@@ -564,6 +601,64 @@ const ExpiringStdin = struct {
         return .{ .nanoseconds = @as(i96, stdin.now_seconds) * std.time.ns_per_s };
     }
 };
+
+test "issue verifies inline Processor Grants with their original JSON type" {
+    var key_pair = testKeyPair(0x24);
+    defer paseto.wipeSecretKey(&key_pair.secret_key);
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    try putPrivateKey(&environment, &key_pair.secret_key);
+    try putPublicKey(&environment, key_pair.public_key);
+
+    const values = [_][]const u8{
+        "{\"campaign\":[true,null]}", "[false,42]", "\"A\"", "true", "1.000000000000000009", "null",
+    };
+    for (values) |json| {
+        var input_buffer: [6 * paseto.payload_size_max + 64]u8 = undefined;
+        const inline_json = try std.fmt.bufPrint(&input_buffer, "{s}{s}", .{
+            &@as([6 * paseto.payload_size_max]u8, @splat(' ')),
+            json,
+        });
+        const issued = runForTest(
+            &.{ "paseto", "issue", "--subject", "a", "--processor-grants", inline_json, "--ttl-seconds", "100" },
+            "",
+            &environment,
+            1000,
+        );
+        try std.testing.expectEqual(@as(u8, 0), issued.exit_code);
+        const verified = runForTest(&.{ "paseto", "verify" }, issued.stdout(), &environment, 1000);
+        try std.testing.expectEqual(@as(u8, 0), verified.exit_code);
+        var expected_buffer: [paseto.payload_size_max]u8 = undefined;
+        const expected = try std.fmt.bufPrint(
+            &expected_buffer,
+            "{{\"sub\":\"a\",\"exp\":1100,\"processor_grants\":{s}}}\n",
+            .{json},
+        );
+        try std.testing.expectEqualStrings(expected, verified.stdout());
+    }
+}
+
+test "issue rejects invalid or oversized inline Processor Grants without issuing a token" {
+    var key_pair = testKeyPair(0x25);
+    defer paseto.wipeSecretKey(&key_pair.secret_key);
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    try putPrivateKey(&environment, &key_pair.secret_key);
+    const oversized = "\"" ++ (&@as([paseto.payload_size_max - 2]u8, @splat('a'))) ++ "\"";
+    const nested = &@as([256]u8, @splat('[')) ++ &@as([256]u8, @splat(']'));
+    const zeros = std.mem.asBytes(&@as([3 * paseto.payload_size_max][2]u8, @splat("0,".*)));
+    const many_values = "[" ++ zeros ++ "0]";
+    for ([_][]const u8{ "", "[", "null null", "{\"x\":1,\"x\":2}", oversized, nested, many_values }) |json| {
+        const result = runForTest(
+            &.{ "paseto", "issue", "--subject", "a", "--ttl-seconds", "100", "--processor-grants", json },
+            "",
+            &environment,
+            1000,
+        );
+        try std.testing.expectEqual(@as(u8, 2), result.exit_code);
+        try std.testing.expectEqualStrings("", result.stdout());
+    }
+}
 
 test "verify accepts surrounding whitespace and writes canonical claims" {
     var key_pair = testKeyPair(0x23);

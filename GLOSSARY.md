@@ -92,7 +92,7 @@ _Avoid_: Execution group, cross-family batch
 
 **Processor Message**:
 A message correlating an Operation UUID and trusted Operation Tenant with a processor's input or
-output Body, Context, and an optional Result Queue. It carries work between processors without the Operation's
+output Body, Context, Processor Grants, and an optional Result Queue. It carries work between processors without the Operation's
 lifecycle metadata.
 _Avoid_: Operation snapshot, Completion batch
 
@@ -104,6 +104,10 @@ _Avoid_: Operation Result, wrapped payload
 Information accompanying a Processor Body whose meaning belongs to the participating domain
 processors. An intermediate processor may carry it forward without interpreting it.
 _Avoid_: Operation Body, Operation Result, execution plan
+
+**Processor Grants**:
+Issuer-signed JSON metadata accompanying a submission to its selected processor.
+_Avoid_: Processor Context, Operation Tenant
 
 **Result Queue**:
 An internal instruction identifying where the receiving processor should send its result. When absent,

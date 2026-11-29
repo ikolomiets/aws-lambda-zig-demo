@@ -338,12 +338,12 @@ fn invocationOutcome(
         return .method_not_allowed;
     };
     if (method != .POST) return .method_not_allowed;
-    return post_invocation_outcome(allocator, identity.subject, request, env, intake, now, trace);
+    return post_invocation_outcome(allocator, &identity, request, env, intake, now, trace);
 }
 
 fn post_invocation_outcome(
     allocator: Allocator,
-    tenant: []const u8,
+    identity: *const lambda_auth.Identity,
     request: *const http.HttpRequest,
     env: *const std.process.Environ.Map,
     intake: IntakeAdapter,
@@ -368,7 +368,7 @@ fn post_invocation_outcome(
         arena,
         input_json,
         .{
-            .tenant = tenant,
+            .tenant = identity.sub,
             .now = now,
         },
     ) catch |err| {
@@ -407,7 +407,8 @@ fn post_invocation_outcome(
     var queued = created;
     queued.body = parsed.body;
     trace.record.stage = "message_encode";
-    const message = operation_message_body(arena, &queued) catch |err| {
+    const grants = identity.processor_grants orelse .null;
+    const message = operation_message_body(arena, &queued, &grants) catch |err| {
         trace.record.reason = @errorName(err);
         return .internal_server_error;
     };
@@ -442,6 +443,7 @@ fn operation_queue_key(
 fn operation_message_body(
     allocator: Allocator,
     queued: *const operation.Operation,
+    grants: *const std.json.Value,
 ) ![]const u8 {
     std.debug.assert(queued.body != null);
     std.debug.assert(queued.state == .submitted);
@@ -451,6 +453,7 @@ fn operation_message_body(
         .tenant = queued.tenant,
         .body = queued.body.?,
         .context = .null,
+        .processor_grants = grants.*,
     });
 }
 
@@ -648,6 +651,7 @@ pub const test_support = if (@import("builtin").is_test) struct {
         input: []const u8,
         subject: []const u8,
         operation_name: []const u8 = "TigerBeetle",
+        processor_grants: ?std.json.Value = null,
     };
 
     pub fn submit(
@@ -660,6 +664,7 @@ pub const test_support = if (@import("builtin").is_test) struct {
             .subject = options.subject,
             .now = 1000,
             .ttl_seconds = 60,
+            .processor_grants = options.processor_grants,
         });
         defer allocator.free(token);
         var environment = std.process.Environ.Map.init(allocator);
@@ -961,7 +966,7 @@ test "authenticated POST persists and queues SUBMITTED then returns without its 
         "\\\"expires_at\\\":1700086400," ++
         "\\\"hash\\\":\\\"471493bf210a9c6922a2f0870d05a655ba9f859bffecd57972ebfe39863b672c\\\"}\"}";
     const expected_message =
-        "{\"operation_id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"tenant\":\"lambda-test-user\",\"context\":null,\"body\":{\"message\":\"hello\",\"count\":2}}";
+        "{\"operation_id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"tenant\":\"lambda-test-user\",\"context\":null,\"processor_grants\":null,\"body\":{\"message\":\"hello\",\"count\":2}}";
 
     for (inputs) |input| {
         var fake: FakeIntake = .{};
@@ -1028,12 +1033,12 @@ test "POST queues every JSON body variant as exact minimal Processor Message JSO
 
     const bodies = [_][]const u8{ "null", "false", "42", "\"text\"", "[1]", "{\"a\":1}" };
     const messages = [_][]const u8{
-        "{\"operation_id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"tenant\":\"lambda-test-user\",\"context\":null,\"body\":null}",
-        "{\"operation_id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"tenant\":\"lambda-test-user\",\"context\":null,\"body\":false}",
-        "{\"operation_id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"tenant\":\"lambda-test-user\",\"context\":null,\"body\":42}",
-        "{\"operation_id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"tenant\":\"lambda-test-user\",\"context\":null,\"body\":\"text\"}",
-        "{\"operation_id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"tenant\":\"lambda-test-user\",\"context\":null,\"body\":[1]}",
-        "{\"operation_id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"tenant\":\"lambda-test-user\",\"context\":null,\"body\":{\"a\":1}}",
+        "{\"operation_id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"tenant\":\"lambda-test-user\",\"context\":null,\"processor_grants\":null,\"body\":null}",
+        "{\"operation_id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"tenant\":\"lambda-test-user\",\"context\":null,\"processor_grants\":null,\"body\":false}",
+        "{\"operation_id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"tenant\":\"lambda-test-user\",\"context\":null,\"processor_grants\":null,\"body\":42}",
+        "{\"operation_id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"tenant\":\"lambda-test-user\",\"context\":null,\"processor_grants\":null,\"body\":\"text\"}",
+        "{\"operation_id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"tenant\":\"lambda-test-user\",\"context\":null,\"processor_grants\":null,\"body\":[1]}",
+        "{\"operation_id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"tenant\":\"lambda-test-user\",\"context\":null,\"processor_grants\":null,\"body\":{\"a\":1}}",
     };
 
     for (bodies, messages) |body, expected_message| {
@@ -1274,11 +1279,75 @@ test "matching POST retry returns the latest stored persistent view" {
     try std.testing.expectEqual(@as(u8, 1), fake.create_count);
 }
 
+test "matching submitted POST retry publishes the current verified Processor Grants" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    try lambda_auth.testing.put_public_key(&environment, 0x54);
+    try put_test_queue_url(&environment, "SeatReservation");
+
+    const input = "{\"id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"name\":\"SeatReservation\",\"body\":{}}";
+    var fake: FakeIntake = .{ .send_error = error.AWSFailure };
+    const cases = [_]struct { grants: []const u8, now: i64, status: std.http.Status }{
+        .{ .grants = "[\"A\",1.000000000000000001]", .now = 1000, .status = .service_unavailable },
+        .{ .grants = "{\"campaign\":\"B\"}", .now = 1001, .status = .ok },
+    };
+    for (cases) |case| {
+        const grants = try std.json.parseFromSliceLeaky(std.json.Value, allocator, case.grants, .{
+            .parse_numbers = false,
+        });
+        const token = try lambda_auth.testing.issue_token(allocator, .{
+            .seed_byte = 0x54,
+            .now = case.now,
+            .ttl_seconds = 60,
+            .processor_grants = grants,
+        });
+        var fixture = try http_test.Request.init(allocator, .{
+            .method = .POST,
+            .header_name = "Authorization",
+            .scheme = "Bearer",
+            .token = token,
+            .body = input,
+        });
+        defer fixture.deinit(allocator);
+        var response = handle_http(allocator, &fixture.request, &environment, IntakeAdapter.init(&fake), case.now, .{});
+        defer response.deinit();
+        try std.testing.expectEqual(case.status, response.status);
+        const message = try processor_message.decode(allocator, fake.lastMessage());
+        try std.testing.expectEqual(try operation.uuidFromString("00112233-4455-6677-8899-aabbccddeeff"), message.operation_id);
+        try std.testing.expectEqualStrings(test_queue_url, fake.lastQueueURL());
+        const forwarded = try std.json.Stringify.valueAlloc(allocator, message.processor_grants, .{});
+        try std.testing.expectEqualStrings(case.grants, forwarded);
+        try expectNotContains(response.body, "processor_grants");
+        if (fake.response) |stored| {
+            try std.testing.expectEqual(stored.hash, fake.last_hash.?);
+            try expectContains(response.body, "\"state\":\"SUBMITTED\"");
+            try expectContains(response.body, "\"last_updated\":1000");
+        } else {
+            try std.testing.expectEqual(.submitted, fake.last_state.?);
+            fake.response = .{
+                .id = fake.last_id,
+                .tenant = "lambda-test-user",
+                .name = "SeatReservation",
+                .state = .submitted,
+                .last_updated = fake.last_updated.?,
+                .expires_at = fake.last_expires_at.?,
+                .hash = fake.last_hash.?,
+            };
+            fake.send_error = null;
+        }
+    }
+    try std.testing.expectEqual(@as(u8, 2), fake.send_count);
+}
+
 test "matching POST with every completed outcome returns without enqueueing" {
     const token = try lambda_auth.testing.issue_token(std.testing.allocator, .{
         .seed_byte = 0x53,
         .now = 1_700_000_000,
         .ttl_seconds = 60,
+        .processor_grants = .{ .bool = true },
     });
     defer std.testing.allocator.free(token);
     var environment = std.process.Environ.Map.init(std.testing.allocator);
@@ -1988,6 +2057,7 @@ test "public intake preserves the 4 KiB cap and rejects internal routing metadat
         .{ .input = prefix ++ "{},\"result_queue\":\"https://sqs.example.invalid/internal\"}", .accepted = false },
         .{ .input = prefix ++ "{},\"tenant\":\"spoofed\"}", .accepted = false },
         .{ .input = prefix ++ "{},\"context\":null}", .accepted = false },
+        .{ .input = prefix ++ "{},\"processor_grants\":[\"caller\"]}", .accepted = false },
     };
     for (cases) |case| {
         var fake: FakeIntake = .{};

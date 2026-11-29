@@ -442,7 +442,13 @@ fn read_winner(
 
 // Replace only external effects while exercising both processors' real codecs and adapters.
 fn submit_test_confirmation(arena: Allocator, body: []const u8, backend: anytype) !messages.Message {
-    const input = try test_support.submission_message(arena, 5, body);
+    const input = try messages.encode(arena, &.{
+        .operation_id = 5,
+        .tenant = "tenant-a",
+        .body = try seat.parse_value(arena, body, messages.body_size_max),
+        .context = .null,
+        .processor_grants = .{ .string = "opaque-grant" },
+    });
     const response = try submission.handle_invocation(
         arena,
         try test_support.sqs_event(arena, "confirmation", input),
@@ -485,6 +491,7 @@ test "confirmation flows through submission native evidence and completion" {
         , &backend);
         try std.testing.expectEqualStrings("native", backend.outputs[0].queue);
         try std.testing.expectEqualStrings("completion", dispatched.result_queue.?);
+        try std.testing.expect(dispatched.processor_grants == .null);
         const context_json = try seat.encode_bounded(arena, dispatched.context, messages.context_size_max);
         const context = try seat.decode_context(arena, context_json);
         try std.testing.expectEqual(seat.native_id_max, context.command.confirm_seats.pending_id);
@@ -551,8 +558,39 @@ test "confirmation schema rejects unknown fields before metadata reads or ID gen
         \\{"command":"confirm_seats","event_id":"00000000-0000-0000-0000-000000000001","extra":true,"pending_id":"123"}
     , &backend);
     try std.testing.expectEqualStrings("completion", backend.outputs[0].queue);
+    try std.testing.expect(dispatched.processor_grants == .null);
     try std.testing.expectEqual(seat.FailureCode.invalid_request, try seat.local_failure(&dispatched.body));
     try backend.expect_effects(.{ .send_attempts = 1, .published = 1 });
+}
+
+test "seat diagnostics retain correlation while suppressing untrusted or grant-bearing previews" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const id = "00000000-0000-0000-0000-000000000005";
+    const prefix = "{\"operation_id\":\"" ++ id ++ "\",\"tenant\":\"tenant-a\",\"context\":true,\"body\":null,";
+    const cases = [_]struct { suffix: []const u8, preview: bool }{
+        .{ .suffix = "\"processor_grants\":null}", .preview = true },
+        .{ .suffix = "\"processor_grants\":\"grant-marker\"}", .preview = false },
+        .{ .suffix = "\"processor_grants\":\"grant-marker\",\"unknown\":true}", .preview = false },
+    };
+    for (cases) |case| {
+        var backend: test_support.Backend = .{ .allocator = arena, .event = try test_support.ready_event(arena) };
+        const response = try submission.handle_invocation(
+            arena,
+            try test_support.sqs_event(arena, "seat-correlation", try std.mem.concat(arena, u8, &.{ prefix, case.suffix })),
+            &.{ .events_table = "Events", .native_queue = "native", .completion_queue = "completion" },
+            &backend,
+        );
+        try std.testing.expectEqualStrings("{\"batchItemFailures\":[]}", response);
+        try backend.expect_effects(.{ .report_attempts = 1, .reports = 1 });
+        const report = backend.diagnostics[0];
+        try std.testing.expect(std.mem.indexOf(u8, report, "grant-marker") == null);
+        const diagnostic = try std.json.parseFromSliceLeaky(std.json.Value, arena, report, .{});
+        try std.testing.expectEqualStrings(id, diagnostic.object.get("operation_id").?.string);
+        try std.testing.expectEqualStrings("seat-correlation", diagnostic.object.get("sqs_id").?.string);
+        try std.testing.expectEqual(case.preview, diagnostic.object.get("preview").? == .string);
+    }
 }
 
 test "seat finalization summaries describe authoritative winners and retain retries" {

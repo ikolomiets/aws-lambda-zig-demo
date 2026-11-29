@@ -1,5 +1,6 @@
 const std = @import("std");
 const implementation = @import("zig-paseto");
+const opaque_json = @import("opaque_json");
 
 const Allocator = std.mem.Allocator;
 
@@ -31,6 +32,7 @@ comptime {
     std.debug.assert(paserk_id_data_size == 44);
     std.debug.assert(paserk_id_size == 51);
     std.debug.assert(token_segment_size_max < token_size_max);
+    std.debug.assert(payload_size_max <= 2 * opaque_json.stringify_depth_max);
 }
 
 pub const Error = error{
@@ -38,6 +40,7 @@ pub const Error = error{
     InvalidSubject,
     InvalidToken,
     InvalidTtl,
+    PayloadTooLarge,
     InternalFailure,
 };
 
@@ -45,17 +48,19 @@ pub const IssueOptions = struct {
     subject: []const u8,
     now: i64,
     ttl_seconds: i64,
+    processor_grants: ?std.json.Value = null,
 };
 
 pub const Claims = struct {
-    sub: []u8,
+    sub: []const u8,
     exp: i64,
-    allocator: Allocator,
+    processor_grants: ?std.json.Value,
+    parsed: std.json.Parsed(ParsedClaims),
 
     pub fn deinit(claims: *Claims) void {
         std.debug.assert(claims.sub.len > 0);
         std.debug.assert(claims.sub.len <= subject_size_max);
-        claims.allocator.free(claims.sub);
+        claims.parsed.deinit();
         claims.* = undefined;
     }
 };
@@ -63,11 +68,13 @@ pub const Claims = struct {
 const ClaimsJson = struct {
     sub: []const u8,
     exp: i64,
+    processor_grants: ?std.json.Value,
 };
 
 const ParsedClaims = struct {
     sub: []const u8,
     exp: NumericDate,
+    processor_grants: opaque_json.Field = .{},
 };
 
 const NumericDate = struct {
@@ -144,6 +151,12 @@ pub fn issue(
         options.ttl_seconds,
     ) catch return error.InvalidTtl;
     if (expiration <= options.now) return error.InvalidTtl;
+    if (options.processor_grants) |*grants| {
+        // The claims object occupies one level of the serializer's nesting stack.
+        if (!opaque_json.fits_depth(grants, opaque_json.stringify_depth_max - 1)) {
+            return error.PayloadTooLarge;
+        }
+    }
 
     const public_key = try publicKeyFromSecret(secret_key);
     var key_id: [paserk_id_size]u8 = undefined;
@@ -152,7 +165,8 @@ pub fn issue(
     const payload = encodeClaims(.{
         .sub = options.subject,
         .exp = expiration,
-    }, &payload_buffer) catch return error.InternalFailure;
+        .processor_grants = options.processor_grants,
+    }, &payload_buffer) catch return error.PayloadTooLarge;
     var footer_buffer: [footer_size_max]u8 = undefined;
     const footer = encodeFooter(kid, &footer_buffer) catch return error.InternalFailure;
 
@@ -208,7 +222,8 @@ pub fn writeClaims(writer: *std.Io.Writer, claims: *const Claims) !void {
     try std.json.Stringify.value(ClaimsJson{
         .sub = claims.sub,
         .exp = claims.exp,
-    }, .{}, writer);
+        .processor_grants = claims.processor_grants,
+    }, .{ .emit_null_optional_fields = false }, writer);
     try writer.writeByte('\n');
 }
 
@@ -336,7 +351,7 @@ fn encodeClaims(
     std.debug.assert(claims.sub.len > 0);
     std.debug.assert(claims.sub.len <= subject_size_max);
     var writer: std.Io.Writer = .fixed(buffer);
-    try std.json.Stringify.value(claims, .{}, &writer);
+    try std.json.Stringify.value(claims, .{ .emit_null_optional_fields = false }, &writer);
     const payload = writer.buffered();
     std.debug.assert(payload.len > 0);
     std.debug.assert(payload.len <= buffer.len);
@@ -469,21 +484,17 @@ fn verifyClaims(
         .duplicate_field_behavior = .@"error",
         .ignore_unknown_fields = false,
         .max_value_len = payload_size_max,
-        .allocate = .alloc_if_needed,
+        .allocate = .alloc_always,
     }) catch |err| return operationError(err);
-    defer parsed.deinit();
+    errdefer parsed.deinit();
 
     validateSubject(parsed.value.sub) catch return error.InvalidToken;
     if (now >= parsed.value.exp.value) return error.InvalidToken;
-    const subject = allocator.dupe(u8, parsed.value.sub) catch {
-        return error.InternalFailure;
-    };
-    std.debug.assert(subject.len > 0);
-    std.debug.assert(subject.len <= subject_size_max);
     return .{
-        .sub = subject,
+        .sub = parsed.value.sub,
         .exp = parsed.value.exp.value,
-        .allocator = allocator,
+        .processor_grants = parsed.value.processor_grants.value,
+        .parsed = parsed,
     };
 }
 
@@ -678,6 +689,57 @@ test "v4.public verification rejects invalid footers" {
     }
 }
 
+test "verified Processor Grants preserve signed JSON and explicit null" {
+    var key_pair = testKeyPair(0x63);
+    defer wipeSecretKey(&key_pair.secret_key);
+    var footer_buffer: [footer_size_max]u8 = undefined;
+    const footer = testFooter(key_pair.public_key, &footer_buffer);
+    const values = [_][]const u8{ "[true,{\"n\":1.234567890123456789e100}]", "null" };
+    for (values) |value| {
+        const payload = try std.fmt.allocPrint(
+            std.testing.allocator,
+            "{{\"sub\":\"a\",\"exp\":1100,\"processor_grants\":{s}}}",
+            .{value},
+        );
+        defer std.testing.allocator.free(payload);
+        const token = try signTestToken(&key_pair, payload, footer);
+        defer std.testing.allocator.free(token);
+        var claims = try verify(std.testing.allocator, token, key_pair.public_key, 1000);
+        defer claims.deinit();
+        var buffer: [payload_size_max + 1]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buffer);
+        try writeClaims(&writer, &claims);
+        try std.testing.expectEqualStrings(payload, std.mem.trimEnd(u8, writer.buffered(), "\n"));
+        try std.testing.expectError(
+            error.InvalidToken,
+            verify(std.testing.allocator, token, key_pair.public_key, 1100),
+        );
+    }
+}
+
+test "verification enforces the 512 byte signed payload boundary with Processor Grants" {
+    var key_pair = testKeyPair(0x64);
+    defer wipeSecretKey(&key_pair.secret_key);
+    var footer_buffer: [footer_size_max]u8 = undefined;
+    const footer = testFooter(key_pair.public_key, &footer_buffer);
+    const prefix = "{\"sub\":\"a\",\"exp\":1100,\"processor_grants\":\"";
+    const suffix = "\"}";
+    const size = payload_size_max - prefix.len - suffix.len;
+    const grants = &@as([size]u8, @splat('x'));
+    const token = try signTestToken(&key_pair, prefix ++ grants ++ suffix, footer);
+    defer std.testing.allocator.free(token);
+    var claims = try verify(std.testing.allocator, token, key_pair.public_key, 1000);
+    defer claims.deinit();
+    try std.testing.expectEqualStrings(grants, claims.processor_grants.?.string);
+
+    const oversized = try signTestToken(&key_pair, prefix ++ grants ++ "x" ++ suffix, footer);
+    defer std.testing.allocator.free(oversized);
+    try std.testing.expectError(
+        error.InvalidToken,
+        verify(std.testing.allocator, oversized, key_pair.public_key, 1000),
+    );
+}
+
 test "v4.public verification rejects invalid claims" {
     var key_pair = testKeyPair(0x62);
     defer wipeSecretKey(&key_pair.secret_key);
@@ -690,6 +752,8 @@ test "v4.public verification rejects invalid claims" {
         "{\"sub\":\"a\",\"sub\":\"b\",\"exp\":1100}",
         "{\"sub\":\"a\",\"exp\":1100,\"exp\":1200}",
         "{\"sub\":\"a\",\"exp\":1100,\"extra\":true}",
+        "{\"sub\":\"a\",\"exp\":1100,\"processor_grants\":true,\"processor_grants\":null}",
+        "{\"sub\":\"a\",\"exp\":1100,\"processor_grants\":[{\"x\":1,\"\\u0078\":2}]}",
         "{\"sub\":1,\"exp\":1100}",
         "{\"sub\":\"a\",\"exp\":\"1100\"}",
         "{\"sub\":\"a\",\"exp\":1100.0}",
@@ -931,5 +995,12 @@ fn signTestToken(
         "",
     );
     defer std.testing.allocator.free(signed);
-    return encodeToken(std.testing.allocator, signed, footer);
+    // Build signed fixtures independently of the production size checks.
+    const base64 = std.base64.url_safe_no_pad.Encoder;
+    var signed_buffer: [base64.calcSize(token_segment_size_max + 1)]u8 = undefined;
+    var footer_buffer: [base64.calcSize(footer_size_max)]u8 = undefined;
+    return std.fmt.allocPrint(std.testing.allocator, "v4.public.{s}.{s}", .{
+        base64.encode(&signed_buffer, signed),
+        base64.encode(&footer_buffer, footer),
+    });
 }

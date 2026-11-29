@@ -66,9 +66,11 @@ preserves header ambiguity rather than choosing one credential.
 
 The complete verified `sub` claim is the sole source of Operation Tenant.
 Intake and Query treat it as an opaque identifier. Public JSON cannot supply
-tenant, lifecycle metadata, hash, Result, Processor Context, or internal routing.
+tenant, lifecycle metadata, hash, Result, Processor Context, Processor Grants, or internal routing.
+Intake forwards the optional signed `processor_grants` claim to the selected processor as
+an opaque JSON value. It sends an explicit null when the token omits the claim.
 Query looks up the globally keyed Operation UUID and compares the stored tenant
-with the verified subject. Missing and foreign Operations return the same
+with the verified subject regardless of the grant value. Missing and foreign Operations return the same
 static `404`, including on warm-cache reads.
 
 Authentication runs in the matching Lambda, with no gateway authorizer or
@@ -493,16 +495,19 @@ Operation UUIDs are globally scoped. The stable hash covers verified tenant,
 name, and Body. Reusing a UUID with another tenant or different work returns
 `409 Conflict`.
 
-A matching retry of a `SUBMITTED` Operation republishes its Processor Message;
-a matching `COMPLETED` retry returns the stored view without another send.
+A matching retry of a `SUBMITTED` Operation republishes its Processor Message with
+the current request's verified Processor Grants. SQS redelivery retains the grant in the
+original message. A matching `COMPLETED` retry returns the stored view without another send.
+
+Intake encodes the Processor Message after persistence. A Body or grant with more than 32 nested
+JSON containers fails message encoding and returns HTTP `500`. The Operation remains `SUBMITTED`.
+
 Uncertain or failed queue publication leaves the persisted item `SUBMITTED` and
 returns static `503`, allowing retry with the original input. Delivery remains
 at least once. Stable Operation UUIDs do not provide exactly-once execution;
 native Resource IDs and replay obligations remain part of the processor contract.
 
 The lifecycle is `SUBMITTED -> COMPLETED`, with an immutable terminal Result.
-The HTTP integration does not change persistence schemas, Processor Messages,
-name-based routing, domain execution, or Completion ownership.
 
 Query retains a one-second process-local cache with capacity for 1,024 Operations.
 Cache misses use strongly consistent DynamoDB reads. Authentication and tenant

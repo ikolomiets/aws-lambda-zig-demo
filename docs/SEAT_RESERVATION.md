@@ -95,8 +95,8 @@ also records final `http_status`. The buffer is fixed at 8 KiB; serialization or
 observer failure drops the record without changing processing or acknowledgement.
 Invocation metadata is passed through adapters rather than kept in mutable global
 context. New records contain metadata only: no Body, Context, tenant, tokens,
-queue URLs or account projections. Existing bounded seat ERROR previews remain
-available for inconsistent inputs.
+queue URLs or account projections. Seat ERROR records can include a raw preview for
+decoded messages with null Processor Grants.
 
 There is one final summary per request or SQS message. Submission emits
 `dispatched` after native publication or `rejected` after local-failure publication.
@@ -122,11 +122,13 @@ and [investigation queries](DEPLOY_AWS_LAMBDA_WITH_SAM.md#investigate-structured
 When configured with `SeatReservationQueue`, intake routes the exact name
 `SeatReservation` through its existing name-based mechanism. It persists a
 `SUBMITTED` Operation with the verified PASETO subject as tenant, then publishes
-the original Body and null Context. SAM configures this seat route alongside
+the original Body, null Context, and verified Processor Grants or null. SAM configures this seat route alongside
 the existing native route.
 
 Each seat invocation accepts exactly one SQS record. Submission rejects incoming
-Result Queue overrides and non-null incoming Context. Whole-request schema and
+Result Queue overrides and non-null incoming Context. Seat admission uses the verified
+tenant and existing Event rules regardless of the grant value. Native dispatch and local
+rejection emit null Processor Grants. Whole-request schema and
 size admission precedes any allocation, Event write or native dispatch. Invalid
 requests produce `invalid_request`. Missing and foreign Events both produce
 `event_unavailable`; only owned Events disclose `event_not_ready`, `event_failed`
@@ -138,6 +140,7 @@ A local failure goes only to the configured `SeatReservationCompletionQueue`:
 {
   "operation_id": "00000000-0000-0000-0000-000000000001",
   "tenant": "theatre",
+  "processor_grants": null,
   "body": { "code": "event_not_ready" },
   "context": {
     "command": "reserve_seats",
@@ -181,8 +184,9 @@ owning tenant; an earlier query can still observe `SUBMITTED`.
 
 Diagnosed unrecoverable inputs acknowledge without Event or Operation mutation.
 Structured ERROR output includes stage, reason, SQS ID, available UUID/tenant,
-original body length, escaped preview and explicit `truncated` boolean within
-8 KiB. Non-ASCII/control bytes in previews use visible byte escapes. Diagnostic
+original body length, `preview`, and `truncated` within 8 KiB. Grant-bearing messages
+and decode failures use null `preview` and false `truncated`. Non-ASCII and control
+bytes in available previews use visible byte escapes. Diagnostic
 delivery does not determine acknowledgement and creates no public Result.
 
 The deployment guide owns [runtime configuration and permissions](DEPLOY_AWS_LAMBDA_WITH_SAM.md#4-understand-what-the-template-creates),

@@ -133,12 +133,14 @@ pub fn build(b: *std.Build) void {
     const lambda_paseto_implementation = b.dependency("zig_paseto", .{
         .target = lambda_target,
     }).module("zig-paseto");
+    const opaque_json = b.createModule(.{ .root_source_file = b.path("src/opaque_json.zig") });
     const lambda_paseto = b.createModule(.{
         .target = lambda_target,
         .optimize = optimize,
         .root_source_file = b.path("src/paseto.zig"),
         .imports = &.{
             .{ .name = "zig-paseto", .module = lambda_paseto_implementation },
+            .{ .name = "opaque_json", .module = opaque_json },
         },
     });
     const lambda_http = b.createModule(.{
@@ -173,6 +175,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/processor_message.zig"),
         .imports = &.{
             .{ .name = "operation", .module = lambda_operation },
+            .{ .name = "opaque_json", .module = opaque_json },
         },
     });
     const lambda_operation_persistence = b.createModule(.{
@@ -214,6 +217,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/processor_message.zig"),
         .imports = &.{
             .{ .name = "operation", .module = tiger_beetle_processor_operation },
+            .{ .name = "opaque_json", .module = opaque_json },
         },
     });
     const tiger_beetle_processor_sqs_queue = b.createModule(.{
@@ -520,6 +524,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/processor_message.zig"),
         .imports = &.{
             .{ .name = "operation", .module = host_operation },
+            .{ .name = "opaque_json", .module = opaque_json },
         },
     });
     const host_seat_reservation = b.createModule(.{
@@ -630,6 +635,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/paseto.zig"),
         .imports = &.{
             .{ .name = "zig-paseto", .module = host_paseto_implementation },
+            .{ .name = "opaque_json", .module = opaque_json },
         },
     });
     const host_lambda_dependency = b.dependency("aws_lambda", .{
@@ -945,6 +951,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/paseto.zig"),
         .imports = &.{
             .{ .name = "zig-paseto", .module = host_paseto_implementation },
+            .{ .name = "opaque_json", .module = opaque_json },
         },
     });
     const paseto_tests = b.addTest(.{

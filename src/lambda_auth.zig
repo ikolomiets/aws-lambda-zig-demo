@@ -12,17 +12,7 @@ pub const Error = error{
 };
 
 /// Owns the authenticated identity for the lifetime of a request.
-pub const Identity = struct {
-    subject: []u8,
-    allocator: std.mem.Allocator,
-
-    pub fn deinit(identity: *Identity) void {
-        std.debug.assert(identity.subject.len > 0);
-        std.debug.assert(identity.subject.len <= subject_size_max);
-        identity.allocator.free(identity.subject);
-        identity.* = undefined;
-    }
-};
+pub const Identity = paseto.Claims;
 
 pub fn authenticate(
     allocator: std.mem.Allocator,
@@ -46,11 +36,7 @@ pub fn authenticate(
     std.debug.assert(claims.sub.len > 0);
     std.debug.assert(claims.sub.len <= subject_size_max);
     std.debug.assert(claims.exp > now);
-    // Identity assumes ownership of the verified subject and its allocator.
-    return .{
-        .subject = claims.sub,
-        .allocator = claims.allocator,
-    };
+    return claims;
 }
 
 pub fn bearer_token(headers: []const http.Header) error{InvalidCredentials}![]const u8 {
@@ -110,7 +96,7 @@ test "valid bearer token authenticates its subject" {
         1000,
     );
     defer identity.deinit();
-    try std.testing.expectEqualStrings("lambda-test-user", identity.subject);
+    try std.testing.expectEqualStrings("lambda-test-user", identity.sub);
 }
 
 test "authorization header and bearer scheme are case insensitive" {
@@ -134,7 +120,7 @@ test "authorization header and bearer scheme are case insensitive" {
         1000,
     );
     defer identity.deinit();
-    try std.testing.expectEqualStrings("lambda-test-user", identity.subject);
+    try std.testing.expectEqualStrings("lambda-test-user", identity.sub);
 }
 
 test "missing malformed duplicate and oversized bearer credentials are unauthorized" {
@@ -243,6 +229,7 @@ pub const testing = struct {
         subject: []const u8 = "lambda-test-user",
         now: i64,
         ttl_seconds: i64,
+        processor_grants: ?std.json.Value = null,
     };
 
     pub fn issue_token(
@@ -260,6 +247,7 @@ pub const testing = struct {
                 .subject = options.subject,
                 .now = options.now,
                 .ttl_seconds = options.ttl_seconds,
+                .processor_grants = options.processor_grants,
             },
         );
     }
