@@ -20,7 +20,6 @@ TIGERBEETLE_CLUSTER_ID="${TIGERBEETLE_CLUSTER_ID:-0}"
 TIGERBEETLE_ADDRESSES="${TIGERBEETLE_ADDRESSES:-10.200.0.2:3000}"
 LAMBDA_PRINCIPAL="${LAMBDA_PRINCIPAL:-*}"
 PASETO_PUBLIC_KEY="${PASETO_PUBLIC_KEY:-}"
-GITHUB_EXCHANGE_SETTING=
 GITHUB_CLIENT_ID="${GITHUB_CLIENT_ID:-}"
 GITHUB_CLIENT_SECRET_ARN="${GITHUB_CLIENT_SECRET_ARN:-}"
 PASETO_SIGNING_KEY_SECRET_ARN="${PASETO_SIGNING_KEY_SECRET_ARN:-}"
@@ -58,11 +57,6 @@ Options:
                          Intake Lambda name. Defaults to intake-lambda.
   --query-function-name NAME
                          Query Lambda name. Defaults to query-lambda.
-  --enable-github-exchange
-                         Enable GitHub exchange and managed sign-in by full deployment.
-  --disable-github-exchange
-                         Remove GitHub exchange and managed sign-in by full deployment.
-                         Without either flag, preserve the deployed setting.
   --submission-throttling-rate-limit NUMBER
                          POST /operations requests/second target. Defaults to 10.
   --submission-throttling-burst-limit INTEGER
@@ -99,7 +93,7 @@ Options:
   --cleanup              Tear down the selected stack only. Permanently deletes
                          owned tables (all counters) and queued messages. Completes
                          guarded WireGuard disable first; preserves external resources.
-  --dry-run              Build, package, and validate deployment inputs only.
+  --dry-run              Resolve missing ARN references, build, package, and validate.
   --no-url-check         Skip the post-deploy Operations API HTTP status checks.
   -h, --help             Show this help.
 
@@ -116,10 +110,13 @@ Environment overrides:
   GITHUB_OAUTH_CALLBACK_URL, GITHUB_BROWSER_REDIRECT_URIS, OPERATIONS_BROWSER_ORIGINS
 
 Authentication:
-  Non-dry-run deployments and cleanup require an SSO-backed AWS CLI profile. The script
-  clears inherited static credentials, selects the configured profile, and
-  always runs aws sso login to obtain a fresh token before AWS inspection or
-  local build work. Dry runs make no AWS authentication calls.
+  Full deployments require GITHUB_CLIENT_ID. Missing GITHUB_CLIENT_SECRET_ARN
+  and PASETO_SIGNING_KEY_SECRET_ARN are read from the existing stack after SSO
+  login, including during a full dry run. Supply both for a first deployment
+  or to keep a full dry run offline.
+  Deployments, cleanup, and ARN discovery require an SSO-backed AWS CLI profile.
+  The script clears inherited static credentials, selects the configured profile,
+  and runs aws sso login to obtain a fresh token before AWS inspection.
 
 Local checks:
   Run ./check.sh separately for repository and loopback runtime checks; use
@@ -229,7 +226,6 @@ validate_seat_configuration() {
 }
 
 validate_github_exchange_configuration() {
-    [ "$GITHUB_EXCHANGE_SETTING" = true ] || return 0
     local variable arn
     local client_id_pattern='^[A-Za-z0-9_-][A-Za-z0-9._-]{0,255}$'
     local secret_arn_pattern='^arn:[a-z0-9-]+:secretsmanager:([a-z0-9-]+):[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}$'
@@ -243,6 +239,34 @@ validate_github_exchange_configuration() {
     [ "$GITHUB_CLIENT_SECRET_ARN" != "$PASETO_SIGNING_KEY_SECRET_ARN" ] ||
         fail "GitHub exchange requires two distinct secrets"
     validate_github_browser_configuration
+}
+
+load_stack_authentication_arns() {
+    local stack_parameters binding variable parameter value
+
+    need_command jq
+    if ! stack_parameters="$(aws cloudformation describe-stacks \
+        --stack-name "$STACK_NAME" \
+        --query "Stacks[0].Parameters[?ParameterKey=='GitHubClientSecretArn' || ParameterKey=='PasetoSigningKeySecretArn']" \
+        --output json --profile "$PROFILE" --region "$REGION" 2>&1)"
+    then
+        case "$stack_parameters" in
+            *"does not exist"*) return 0 ;;
+            *) fail "could not read authentication secret ARN references from stack $STACK_NAME" ;;
+        esac
+    fi
+
+    for binding in GITHUB_CLIENT_SECRET_ARN=GitHubClientSecretArn \
+        PASETO_SIGNING_KEY_SECRET_ARN=PasetoSigningKeySecretArn; do
+        variable="${binding%%=*}"
+        [ -z "${!variable}" ] || continue
+        parameter="${binding#*=}"
+        value="$(jq -r --arg key "$parameter" \
+            '.[] | select(.ParameterKey == $key) | .ParameterValue // empty' \
+            2>/dev/null <<<"$stack_parameters")" ||
+            fail "could not parse authentication secret ARN references from stack $STACK_NAME"
+        printf -v "$variable" '%s' "$value"
+    done
 }
 
 validate_github_browser_configuration() {
@@ -288,7 +312,9 @@ load_development_function_ids() {
         fail "could not resolve stack outputs for development sync"
     read -r seat_output_count authentication_output_count <<<"$output_counts"
     [ "$seat_output_count" = 2 ] ||
-        fail "seat development sync requires a full deployment of the six-function baseline first"
+        fail "development sync requires a full deployment with both seat processors first"
+    [ "$authentication_output_count" = 1 ] ||
+        fail "development sync requires a full deployment with the Authentication Lambda first"
     DEVELOPMENT_RESOURCE_ARGS=(
         --resource-id IntakeFunction
         --resource-id QueryFunction
@@ -296,12 +322,8 @@ load_development_function_ids() {
         --resource-id TigerBeetleCompletionProcessor
         --resource-id SeatReservationProcessor
         --resource-id SeatReservationCompletionProcessor
+        --resource-id AuthenticationFunction
     )
-    case "$authentication_output_count" in
-        0) ;;
-        1) DEVELOPMENT_RESOURCE_ARGS+=(--resource-id AuthenticationFunction) ;;
-        *) fail "could not determine whether the deployed stack includes the authentication Lambda" ;;
-    esac
 }
 
 clear_aws_credentials() {
@@ -520,29 +542,22 @@ build_sam_parameter_overrides() {
         "TigerBeetleAddresses=$TIGERBEETLE_ADDRESSES"
         "LambdaPrincipal=$LAMBDA_PRINCIPAL"
         "PasetoPublicKey=$PASETO_PUBLIC_KEY"
+        "GitHubClientId=$GITHUB_CLIENT_ID"
+        "GitHubClientSecretArn=$GITHUB_CLIENT_SECRET_ARN"
+        "PasetoSigningKeySecretArn=$PASETO_SIGNING_KEY_SECRET_ARN"
     )
-    if [ -n "$GITHUB_EXCHANGE_SETTING" ]; then
-        SAM_PARAMETER_OVERRIDES+=("EnableGitHubExchange=$GITHUB_EXCHANGE_SETTING")
-    fi
-    if [ "$GITHUB_EXCHANGE_SETTING" = true ]; then
+    if [ -n "$GITHUB_OAUTH_CALLBACK_URL" ]; then
+        # Make SAM consume the full value even if a callback query contains ParameterKey=.
+        # Keep the replacement in a variable so Bash 3.2 emits one backslash.
+        local escaped_apostrophe="\\'"
+        local redirect_uris="${GITHUB_BROWSER_REDIRECT_URIS//\'/$escaped_apostrophe}"
         SAM_PARAMETER_OVERRIDES+=(
-            "GitHubClientId=$GITHUB_CLIENT_ID"
-            "GitHubClientSecretArn=$GITHUB_CLIENT_SECRET_ARN"
-            "PasetoSigningKeySecretArn=$PASETO_SIGNING_KEY_SECRET_ARN"
+            "GitHubOAuthCallbackUrl=$GITHUB_OAUTH_CALLBACK_URL"
+            "ParameterKey=GitHubBrowserRedirectUris,ParameterValue='$redirect_uris'"
         )
-        if [ -n "$GITHUB_OAUTH_CALLBACK_URL" ]; then
-            # Make SAM consume the full value even if a callback query contains ParameterKey=.
-            # Keep the replacement in a variable so Bash 3.2 emits one backslash.
-            local escaped_apostrophe="\\'"
-            local redirect_uris="${GITHUB_BROWSER_REDIRECT_URIS//\'/$escaped_apostrophe}"
-            SAM_PARAMETER_OVERRIDES+=(
-                "GitHubOAuthCallbackUrl=$GITHUB_OAUTH_CALLBACK_URL"
-                "ParameterKey=GitHubBrowserRedirectUris,ParameterValue='$redirect_uris'"
-            )
-        fi
-        if [ -n "$OPERATIONS_BROWSER_ORIGINS" ]; then
-            SAM_PARAMETER_OVERRIDES+=("OperationsBrowserOrigins=$OPERATIONS_BROWSER_ORIGINS")
-        fi
+    fi
+    if [ -n "$OPERATIONS_BROWSER_ORIGINS" ]; then
+        SAM_PARAMETER_OVERRIDES+=("OperationsBrowserOrigins=$OPERATIONS_BROWSER_ORIGINS")
     fi
     if [ -n "$EXISTING_LEDGER_COUNTER_TABLE_NAME" ]; then
         SAM_PARAMETER_OVERRIDES+=("ExistingLedgerCounterTableName=$EXISTING_LEDGER_COUNTER_TABLE_NAME")
@@ -686,11 +701,7 @@ inspect_deployment_changeset() {
             fail "could not inspect the proposed change set; nothing executed"
         jq -e --arg id "$changeset_id" --arg stack "$STACK_NAME" \
             --arg counter_id "$LEDGER_COUNTER_ID" \
-            --arg reference "$expected_reference" \
-            --arg github_exchange "$GITHUB_EXCHANGE_SETTING" '
-            ($github_exchange == "false" and
-             ([.Parameters[] | select(.ParameterKey == "EnableGitHubExchange") | .ParameterValue] == ["false"]))
-                as $allow_pending_sign_in_removal |
+            --arg reference "$expected_reference" '
             .ChangeSetId == $id and .StackName == $stack and
             .Status == "CREATE_COMPLETE" and .ExecutionStatus == "AVAILABLE" and
             ([.Parameters[] | select(.ParameterKey == "LedgerCounterId") | .ParameterValue] == [$counter_id]) and
@@ -700,8 +711,6 @@ inspect_deployment_changeset() {
                 .Type == "Resource" and (.ResourceChange | type == "object") and
                 (.ResourceChange | if .ResourceType == "AWS::DynamoDB::Table" then
                     .Action == "Add" or
-                    ($allow_pending_sign_in_removal and .Action == "Remove" and
-                     .LogicalResourceId == "PendingSignInTable") or
                     (.Action == "Modify" and .Replacement == "False" and
                      (.Details | type == "array" and length > 0) and
                      all(.Details[];
@@ -904,12 +913,8 @@ validate_deployed_function_names() {
         fail "stack output SeatReservationProcessorName does not match the requested name"
     [ "$deployed_seat_completion_processor_name" = "$SEAT_RESERVATION_COMPLETION_PROCESSOR_NAME" ] ||
         fail "stack output SeatReservationCompletionProcessorName does not match the requested name"
-    case "$GITHUB_EXCHANGE_SETTING" in
-        true) [ -n "$deployed_authentication_name" ] ||
-            fail "enabled stack is missing AuthenticationFunctionName" ;;
-        false) [ -z "$deployed_authentication_name" ] ||
-            fail "disabled stack still exposes AuthenticationFunctionName" ;;
-    esac
+    [ -n "$deployed_authentication_name" ] ||
+        fail "stack is missing AuthenticationFunctionName"
     printf '==> Deployed Lambda function names match requested values\n'
 }
 
@@ -1043,7 +1048,6 @@ parse_deployment_options() {
     while [ "$#" -gt 0 ]; do
         case "${1%%=*}" in
             --intake-function-name | --query-function-name | \
-                --enable-github-exchange | --disable-github-exchange | \
                 --submission-throttling-rate-limit | --submission-throttling-burst-limit | \
                 --query-throttling-rate-limit | --query-throttling-burst-limit | \
                 --tiger-beetle-processor-name | --tiger-beetle-completion-processor-name | \
@@ -1054,15 +1058,6 @@ parse_deployment_options() {
                 ;;
         esac
         case "$1" in
-            --enable-github-exchange | --disable-github-exchange)
-                [ -z "$GITHUB_EXCHANGE_SETTING" ] ||
-                    fail "choose one GitHub exchange setting"
-                case "$1" in
-                    --enable-github-exchange) GITHUB_EXCHANGE_SETTING=true ;;
-                    --disable-github-exchange) GITHUB_EXCHANGE_SETTING=false ;;
-                esac
-                shift
-                ;;
             --execution-function-name | --execution-function-name=*)
                 fail "--execution-function-name is retired; use --tiger-beetle-processor-name"
                 ;;
@@ -1368,6 +1363,8 @@ check_operations_api() {
 }
 
 run_deployment() {
+    local resolve_missing_arns=0
+
     parse_deployment_options "$@"
     if [ "$CLEANUP" -eq 1 ]; then
         cd "$(dirname "${BASH_SOURCE[0]}")"
@@ -1377,7 +1374,11 @@ run_deployment() {
     fi
     if [ "$DEV" -eq 0 ]; then
         validate_route_throttles
-        validate_github_exchange_configuration
+        if [ -z "$GITHUB_CLIENT_SECRET_ARN" ] || [ -z "$PASETO_SIGNING_KEY_SECRET_ARN" ]; then
+            resolve_missing_arns=1
+        else
+            validate_github_exchange_configuration
+        fi
         validate_tiger_beetle_completion_processor_name
         validate_seat_configuration
     fi
@@ -1395,10 +1396,18 @@ run_deployment() {
         validate_tigerbeetle_configuration
     fi
 
-    if [ "$DRY_RUN" -eq 0 ]; then
+    if [ "$DRY_RUN" -eq 0 ] || [ "$resolve_missing_arns" -eq 1 ]; then
         need_command aws
         prepare_aws_sso_session "$PROFILE"
-        ensure_stack_not_in_progress
+        if [ "$DRY_RUN" -eq 0 ]; then
+            ensure_stack_not_in_progress
+        fi
+        if [ "$resolve_missing_arns" -eq 1 ]; then
+            load_stack_authentication_arns
+            validate_github_exchange_configuration
+        fi
+    fi
+    if [ "$DRY_RUN" -eq 0 ]; then
         if [ "$DEV" -eq 1 ]; then
             load_development_function_ids
         fi

@@ -6,7 +6,7 @@ const aws_http = @import("aws_http");
 const http = @import("http");
 const paseto = @import("paseto");
 const secretsmanager = @import("secretsmanager");
-const lambda_auth = @import("lambda_auth");
+const bearer_auth = @import("bearer_auth");
 const github = @import("github_identity");
 const pending_sign_in = @import("pending_sign_in");
 const token_issuer = @import("token_issuer.zig");
@@ -22,6 +22,8 @@ const authentication_duration_ms_max = 10_000;
 const response_margin_ms = 1_000;
 const secret_response_size_max = 64 * 1024;
 const poll_body_size_max = 1024;
+const grants_exchange_path = "/auth/paseto/exchange";
+const grants_exchange_body_size_max = 4 * 1024;
 const runtime_error_response =
     "{\"statusCode\":500,\"headers\":{\"Content-Type\":\"application/json\"," ++
     "\"Cache-Control\":\"no-store\"},\"body\":\"{\\\"error\\\":\\\"internal_error\\\"}\"}";
@@ -38,6 +40,7 @@ comptime {
     if (builtin.is_test) {
         _ = @import("authentication_browser_tests.zig");
         _ = @import("authentication_device_tests.zig");
+        _ = @import("authentication_grants_tests.zig");
     }
 }
 
@@ -59,6 +62,8 @@ fn handler(ctx: lambda.Context, event: []const u8) ![]const u8 {
     const route = browser.match_route(input.method, input.path orelse "");
     input.body_size_max = if (route == .redeem)
         browser.redeem_body_size_max
+    else if (input.method == .POST and std.mem.eql(u8, input.path orelse "", grants_exchange_path))
+        grants_exchange_body_size_max
     else
         poll_body_size_max;
     const request = if (route != null) input.navigation_request() catch |err| {
@@ -88,7 +93,7 @@ fn handler(ctx: lambda.Context, event: []const u8) ![]const u8 {
         .{
             .context = &services,
             .random = random_source.interface(),
-            .now_ms = RuntimeServices.now,
+            .now_fn = RuntimeServices.now,
             .sign_in_entropy_fn = RuntimeServices.sign_in_entropy,
             .read_secret_fn = RuntimeServices.read_secret,
             .send_github_fn = RuntimeServices.send_github,
@@ -136,9 +141,9 @@ const RuntimeServices = struct {
         if (services.aws_config) |*config| config.deinit();
     }
 
-    fn now(context: *anyopaque) i64 {
+    fn now(context: *anyopaque) std.Io.Timestamp {
         const services: *RuntimeServices = @ptrCast(@alignCast(context));
-        return @intCast(std.Io.Clock.real.now(services.io).toMilliseconds());
+        return std.Io.Clock.real.now(services.io);
     }
 
     fn sign_in_entropy(
@@ -280,6 +285,11 @@ pub fn handle_http(
             return authentication_error(err);
         return authentication.json_response(allocator, .ok, body);
     }
+    if (std.mem.eql(u8, path, grants_exchange_path)) {
+        const body = exchange_processor_grants(allocator, request, config, dependencies) catch |err|
+            return authentication_error(err);
+        return authentication.json_response(allocator, .ok, body);
+    }
     if (std.mem.eql(u8, path, "/auth/github/device/start")) {
         const body = start_github_device(allocator, request, config, dependencies) catch |err|
             return authentication_error(err);
@@ -317,7 +327,7 @@ fn start_github_device(
     defer std.crypto.secureZero(u8, &code.hex);
     const key = pending_sign_in.key_for(&code);
 
-    const started_ms = dependencies.now_ms(dependencies.context);
+    const started_ms = dependencies.now_ms();
     const grant = try github.start_device(
         arena,
         config.github_client_id,
@@ -325,7 +335,7 @@ fn start_github_device(
         dependencies.send_github_fn,
     );
     const expires_at_ms = started_ms + @as(i64, grant.expires_in) * 1000;
-    const next_poll_at_ms = dependencies.now_ms(dependencies.context) +
+    const next_poll_at_ms = dependencies.now_ms() +
         @as(i64, grant.interval) * 1000;
     if (next_poll_at_ms >= expires_at_ms) return error.Unavailable;
     try dependencies.store.create(dependencies.store.context, arena, &key, &.{
@@ -336,7 +346,7 @@ fn start_github_device(
             .interval_seconds = grant.interval,
         } },
     });
-    const remaining_ms = expires_at_ms - dependencies.now_ms(dependencies.context);
+    const remaining_ms = expires_at_ms - dependencies.now_ms();
     if (remaining_ms < @as(i64, grant.interval) * 1000) return error.Unavailable;
     return std.json.Stringify.valueAlloc(allocator, .{
         .device_code = &code.hex,
@@ -374,7 +384,7 @@ fn poll_github_device(
         dependencies.context,
         dependencies.send_github_fn,
     );
-    if (dependencies.now_ms(dependencies.context) >= reservation.expires_at_ms) return error.Gone;
+    if (dependencies.now_ms() >= reservation.expires_at_ms) return error.Gone;
     const interval = reservation.polling.interval_seconds;
     switch (try reply) {
         .expired => {
@@ -432,7 +442,7 @@ fn reschedule_poll(
     reservation: *const PollReservation,
     interval_seconds: u32,
 ) AuthenticationError!void {
-    const now_ms = dependencies.now_ms(dependencies.context);
+    const now_ms = dependencies.now_ms();
     const store = &dependencies.store;
     const changed = try store.change(store.context, arena, key, &.{
         .now_ms = now_ms,
@@ -443,7 +453,7 @@ fn reschedule_poll(
         } },
     });
     if (!changed) return error.Gone;
-    if (dependencies.now_ms(dependencies.context) >= reservation.expires_at_ms) return error.Gone;
+    if (dependencies.now_ms() >= reservation.expires_at_ms) return error.Gone;
 }
 
 fn poll_key(
@@ -478,7 +488,7 @@ fn reserve_poll(
     // A second read lets contention report the winner's updated schedule or terminal state.
     for (0..2) |_| {
         const grant = try store.read(store.context, arena, key) orelse return error.Gone;
-        const now_ms = dependencies.now_ms(dependencies.context);
+        const now_ms = dependencies.now_ms();
         if (now_ms >= grant.expires_at_ms) return error.Gone;
         const polling = switch (grant.state) {
             .consumed, .expired, .browser_pending, .browser_approved => return error.Gone,
@@ -556,6 +566,83 @@ fn retry_response(allocator: Allocator, seconds: i64) AuthenticationError!http.H
     };
 }
 
+const GrantsExchange = struct {
+    processor_grants: std.json.Value,
+    expiration: ?paseto.Expiration,
+};
+
+fn exchange_processor_grants(
+    allocator: Allocator,
+    request: *const http.HttpRequest,
+    config: *const Config,
+    dependencies: *const Dependencies,
+) AuthenticationError![]u8 {
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const bearer = bearer_auth.bearer_token(request.headers) catch return error.Unauthorized;
+    const now = dependencies.now();
+    var parent = try bearer_auth.verify_token(arena, bearer, config.paseto_public_key, now);
+    defer parent.deinit();
+    if (parent.processor_grants) |grant| {
+        if (grant != .null) return error.Denied;
+    }
+
+    const input = try read_grants_exchange(arena, request);
+    const expiration = if (input.expiration) |*requested| expiry: {
+        if (!requested.is_before(parent.expiration())) return error.BadRequest;
+        if (requested.deadline.nanoseconds <= now.nanoseconds) return error.BadRequest;
+        break :expiry requested;
+    } else parent.expiration();
+
+    var prepared: paseto.PreparedClaims = undefined;
+    prepared.init(parent.sub, expiration, input.processor_grants) catch |err| {
+        return if (err == error.PayloadTooLarge) error.BadRequest else error.InternalFailure;
+    };
+    const signing_key = try authentication.read_secret(arena, dependencies, .paseto_signing_key);
+    defer std.crypto.secureZero(u8, signing_key);
+    var secret_key: paseto.Ed25519.SecretKey = undefined;
+    try token_issuer.matching_signing_key(&secret_key, signing_key, config.paseto_public_key);
+    defer paseto.wipeSecretKey(&secret_key);
+
+    const issuance_time = dependencies.now();
+    if (parent.deadline.nanoseconds <= issuance_time.nanoseconds) return error.Unauthorized;
+    if (expiration.deadline.nanoseconds <= issuance_time.nanoseconds) return error.BadRequest;
+    const token = prepared.sign(allocator, dependencies.random, &secret_key) catch
+        return error.InternalFailure;
+    return token_issuer.token_response(allocator, token, expiration.remaining_seconds(issuance_time));
+}
+
+fn read_grants_exchange(
+    arena: Allocator,
+    request: *const http.HttpRequest,
+) AuthenticationError!GrantsExchange {
+    const bytes = (request.read_body(arena) catch |err| {
+        return if (err == error.OutOfMemory) error.InternalFailure else error.BadRequest;
+    }) orelse return error.BadRequest;
+    if (bytes.len > grants_exchange_body_size_max) return error.BadRequest;
+    const input = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{
+        .duplicate_field_behavior = .@"error",
+        .max_value_len = grants_exchange_body_size_max,
+        .parse_numbers = false,
+    }) catch |err| {
+        return if (err == error.OutOfMemory) error.InternalFailure else error.BadRequest;
+    };
+    if (input != .object) return error.BadRequest;
+    const grants = input.object.get("processor_grants") orelse return error.BadRequest;
+    const expiration = input.object.get("exp");
+    if (input.object.count() != (if (expiration != null) @as(usize, 2) else 1)) {
+        return error.BadRequest;
+    }
+    return .{
+        .processor_grants = grants,
+        .expiration = if (expiration) |value| expiry: {
+            if (value != .string) return error.BadRequest;
+            break :expiry paseto.parse_expiration(value.string) catch return error.BadRequest;
+        } else null,
+    };
+}
+
 fn exchange_github(
     allocator: Allocator,
     request: *const http.HttpRequest,
@@ -565,7 +652,7 @@ fn exchange_github(
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     const arena = scratch.allocator();
-    const bearer = lambda_auth.bearer_token(request.headers) catch return error.Unauthorized;
+    const bearer = bearer_auth.bearer_token(request.headers) catch return error.Unauthorized;
     const token = try github.AccessToken.parse(bearer);
     const tenant = try verify_github_token(arena, config, dependencies, &token);
     if (!request.body_is_empty()) return error.BadRequest;
@@ -574,7 +661,7 @@ fn exchange_github(
     defer std.crypto.secureZero(u8, signing_key);
     return token_issuer.issue(allocator, dependencies.random, &.{
         .subject = tenant,
-        .now_seconds = @divFloor(dependencies.now_ms(dependencies.context), 1000),
+        .now_seconds = @divFloor(dependencies.now_ms(), 1000),
         .signing_key_base64 = signing_key,
         .public_key_base64 = config.paseto_public_key,
     });
@@ -1190,7 +1277,7 @@ test "warm direct exchanges check GitHub again and leave issued PASETO expiry fi
     try std.testing.expectEqualStrings("2023-11-15T06:13:20Z", first_claims.exp);
 }
 
-test "a valid or expired Operations PASETO cannot authorize another exchange" {
+test "a valid or expired Operations PASETO cannot authorize direct GitHub exchange" {
     var fixture: TestServices = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -1227,13 +1314,16 @@ const TestServices = struct {
     public_key: [paseto.public_key_base64_size]u8,
     random: std.Random.DefaultPrng,
     now_seconds: i64,
+    now_offset_ns: u32,
     github_result: github.TransportError!github.Response,
     app_secret: SecretError![]const u8,
     signing_key: SecretError![]const u8,
     expected_provider_token: []const u8,
     app_secret_reads: u8,
     signing_key_reads: u8,
+    signing_key_delay_seconds: i64,
     github_checks: u8,
+    pending_store_calls: u8,
     token_check_url: ?[]const u8,
 
     pub fn init(fixture: *TestServices) !void {
@@ -1242,13 +1332,16 @@ const TestServices = struct {
         _ = paseto.encodePublicKey(fixture.key_pair.public_key, &fixture.public_key);
         fixture.random = .init(42);
         fixture.now_seconds = test_now_seconds;
+        fixture.now_offset_ns = 0;
         fixture.github_result = .{ .status = .ok, .body = test_github_identity };
         fixture.app_secret = test_client_secret;
         fixture.signing_key = &fixture.private_key;
         fixture.expected_provider_token = test_provider_token;
         fixture.app_secret_reads = 0;
         fixture.signing_key_reads = 0;
+        fixture.signing_key_delay_seconds = 0;
         fixture.github_checks = 0;
+        fixture.pending_store_calls = 0;
         fixture.token_check_url = null;
     }
 
@@ -1277,7 +1370,7 @@ const TestServices = struct {
         return .{
             .context = fixture,
             .random = fixture.random.random(),
-            .now_ms = now,
+            .now_fn = now,
             .sign_in_entropy_fn = sign_in_entropy,
             .read_secret_fn = TestServices.read_secret,
             .send_github_fn = send_github,
@@ -1290,9 +1383,10 @@ const TestServices = struct {
         };
     }
 
-    fn now(context: *anyopaque) i64 {
+    fn now(context: *anyopaque) std.Io.Timestamp {
         const fixture: *TestServices = @ptrCast(@alignCast(context));
-        return fixture.now_seconds * 1000;
+        const timestamp = paseto.testing.timestamp(fixture.now_seconds);
+        return timestamp.addDuration(.fromNanoseconds(fixture.now_offset_ns));
     }
 
     fn sign_in_entropy(
@@ -1304,28 +1398,34 @@ const TestServices = struct {
     }
 
     fn unavailable_store_create(
-        _: *anyopaque,
+        context: *anyopaque,
         _: Allocator,
         _: *const pending_sign_in.Key,
         _: *const pending_sign_in.Grant,
     ) pending_sign_in.Error!void {
+        const fixture: *TestServices = @ptrCast(@alignCast(context));
+        fixture.pending_store_calls += 1;
         return error.Unavailable;
     }
 
     fn unavailable_store_read(
-        _: *anyopaque,
+        context: *anyopaque,
         _: Allocator,
         _: *const pending_sign_in.Key,
     ) pending_sign_in.Error!?pending_sign_in.Grant {
+        const fixture: *TestServices = @ptrCast(@alignCast(context));
+        fixture.pending_store_calls += 1;
         return error.Unavailable;
     }
 
     fn unavailable_store_change(
-        _: *anyopaque,
+        context: *anyopaque,
         _: Allocator,
         _: *const pending_sign_in.Key,
         _: *const pending_sign_in.Change,
     ) pending_sign_in.Error!bool {
+        const fixture: *TestServices = @ptrCast(@alignCast(context));
+        fixture.pending_store_calls += 1;
         return error.Unavailable;
     }
 
@@ -1342,6 +1442,7 @@ const TestServices = struct {
             },
             .paseto_signing_key => bytes: {
                 fixture.signing_key_reads += 1;
+                fixture.now_seconds += fixture.signing_key_delay_seconds;
                 break :bytes try fixture.signing_key;
             },
         });

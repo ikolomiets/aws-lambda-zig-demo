@@ -25,7 +25,7 @@ namespace is reserved for those accounts. Since manually issued subjects can
 already have this form, the operator resolves any existing use of such a subject
 for an unrelated tenant before enabling sign-in.
 
-When a deployment enables GitHub, any GitHub account may sign in and submit
+Any GitHub account that authorizes the OAuth App may sign in and submit
 Operations under its tenant. An HTTP client can begin sign-in knowing the
 Operations API origin. Headless clients use device approval through Operations.
 A web app can instead redirect the person to GitHub and receive them back after
@@ -68,11 +68,16 @@ Intake and Query continue to use that subject for [Operation identity and
 ownership](0001-operation-json-hash-contract.md), so adding a provider does not
 require either handler to interpret its credentials.
 
-A successful sign-in or direct exchange issues one PASETO with a default
-lifetime of eight hours (28,800 seconds) from issuance. Its signed expiration
-is fixed. The framework does not support PASETO renewal or issue a refresh
-credential. To obtain another PASETO, the caller completes a new sign-in or
-presents an eligible GitHub token for a fresh, independently verified exchange.
+A successful sign-in or direct GitHub exchange issues one PASETO with a default
+lifetime of eight hours (28,800 seconds) from issuance. Renewing access beyond
+that signed expiration requires a new sign-in or a fresh GitHub exchange.
+
+[Processor Grants exchange](../API_GATEWAY.md#processor-grants-exchange) uses
+an existing verified PASETO to issue a token for the same Operation Tenant with
+the current expiration or an earlier one. The input token must have absent or
+null Processor Grants. This prevents holders of a processor-restricted token
+from replacing its restriction. Processors own grant interpretation, so the
+authentication Lambda treats the requested grant as opaque JSON.
 
 Operations discards the GitHub access token after resolving the tenant. Revoking
 that token prevents future exchanges using it. An issued PASETO continues to
@@ -92,12 +97,11 @@ non-browser scope in the [gateway decision](0008-api-gateway-operation-ingress.m
 CORS enablement grants a browser origin access to responses. Operation
 authorization still requires the caller's PASETO.
 
-GitHub sign-in is off by default. Enabling it opens the deployment's configured
-Operations to any GitHub account that authorizes its OAuth App. Operation Tenant
+Every deployment includes GitHub sign-in. Operation Tenant
 protects reads of an Operation. The generic TigerBeetle processor can execute
 lookups and transfers against known cluster-wide resource IDs, subject to its
-admission checks and the ledger rules. The deployment guide must explain this
-consequence at enablement. See the [processor contract](../TIGER_BEETLE_PROCESSOR.md#framework-boundary).
+admission checks and the ledger rules. The deployment guide documents enrollment
+and its consequences. See the [processor contract](../TIGER_BEETLE_PROCESSOR.md#framework-boundary).
 
 Deployment configuration supplies the public GitHub client ID and references
 to the GitHub client secret and PASETO signing key in AWS Secrets Manager. Among

@@ -2,8 +2,7 @@
 
 ## Repository and Sources of Truth
 
-This is a Zig 0.17.x AWS Lambda example with six base handlers, an optional
-authentication handler, and host-native
+This is a Zig 0.17.x AWS Lambda example with seven handlers and host-native
 `paseto`, `dynamodb`, `sqs`, `events`, and `ledger-counter` CLI tools. `build.zig` and `build.zig.zon` own
 supported targets, optimization, executables, and pinned dependencies, including
 `aws_lambda`.
@@ -16,7 +15,7 @@ Read sources relevant to the task:
 
 | Task | Sources |
 | --- | --- |
-| HTTP intake or operation query | `src/intake_lambda.zig`, `src/query_lambda.zig`, `src/lambda_auth.zig` |
+| HTTP intake or operation query | `src/intake_lambda.zig`, `src/query_lambda.zig`, `src/bearer_auth.zig` |
 | GitHub authentication | [Handler](src/authentication_lambda.zig), [provider](src/github_identity.zig), [browser workflow](src/browser_sign_in.zig), [direct exchange](docs/API_GATEWAY.md#direct-github-exchange), [direct exchange setup](docs/DEPLOY_AWS_LAMBDA_WITH_SAM.md#direct-github-token-exchange), [device sign-in](docs/API_GATEWAY.md#headless-github-sign-in), [browser sign-in](docs/API_GATEWAY.md#browser-github-sign-in), [Pending Sign-in storage](src/pending_sign_in.zig), [deployment table binding](docs/DEPLOY_AWS_LAMBDA_WITH_SAM.md#device-sign-in-binding) |
 | Operation data and persistence | `src/operation.zig`, `src/operation_persistence.zig` |
 | Seat contracts, Event metadata, and host tooling | `src/seat_reservation.zig`, `src/seat_reservation_persistence.zig`, `src/seat_events_cli.zig`, `events.sh`, [seat reference](docs/SEAT_RESERVATION.md), [Event utility setup and discovery](docs/DEPLOY_AWS_LAMBDA_WITH_SAM.md#seat-event-metadata-utility) |

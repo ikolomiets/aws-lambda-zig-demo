@@ -20,12 +20,20 @@ pub const SecretError = error{ MissingSecret, InvalidSecret, Unavailable, OutOfM
 pub const Dependencies = struct {
     context: *anyopaque,
     random: std.Random,
-    now_ms: *const fn (*anyopaque) i64,
+    now_fn: *const fn (*anyopaque) std.Io.Timestamp,
     sign_in_entropy_fn: *const fn (*anyopaque, *[sign_in_entropy_size]u8) error{Unavailable}!void,
     // The secret reader gives the invocation ownership of mutable secret bytes.
     read_secret_fn: *const fn (*anyopaque, Allocator, Secret) SecretError![]u8,
     send_github_fn: github.SendFn,
     store: pending_sign_in.Store,
+
+    pub fn now(dependencies: *const Dependencies) std.Io.Timestamp {
+        return dependencies.now_fn(dependencies.context);
+    }
+
+    pub fn now_ms(dependencies: *const Dependencies) i64 {
+        return dependencies.now().toMilliseconds();
+    }
 };
 
 pub const AuthenticationError = error{
@@ -66,13 +74,13 @@ pub fn finish_grant(
 ) AuthenticationError!i64 {
     std.debug.assert(transition != .schedule);
     const store = &dependencies.store;
-    const now_ms = dependencies.now_ms(dependencies.context);
+    const now_ms = dependencies.now_ms();
     if (now_ms >= expires_at_ms) return error.Gone;
     if (!try store.change(store.context, arena, key, &.{
         .now_ms = now_ms,
         .transition = transition,
     })) return error.Gone;
-    const finished_ms = dependencies.now_ms(dependencies.context);
+    const finished_ms = dependencies.now_ms();
     if (finished_ms >= expires_at_ms) return error.Gone;
     return finished_ms;
 }

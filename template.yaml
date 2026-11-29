@@ -95,25 +95,17 @@ Parameters:
   PasetoPublicKey:
     Type: String
     Description: Padded Base64 Ed25519 public key used to verify PASETO tokens.
-  EnableGitHubExchange:
-    Type: String
-    Default: "false"
-    AllowedValues: ["true", "false"]
-    Description: Whether to expose GitHub exchange and managed sign-in on the Operations API.
   GitHubClientId:
     Type: String
-    Default: ""
-    AllowedPattern: '^$|^[A-Za-z0-9_-][A-Za-z0-9._-]{0,255}$'
+    AllowedPattern: '^[A-Za-z0-9_-][A-Za-z0-9._-]{0,255}$'
     Description: Public client ID of the registered GitHub OAuth App.
   GitHubClientSecretArn:
     Type: String
-    Default: ""
-    AllowedPattern: '^$|^arn:[a-z0-9-]+:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}$'
+    AllowedPattern: '^arn:[a-z0-9-]+:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}$'
     Description: Complete Secrets Manager ARN of the GitHub OAuth App client secret.
   PasetoSigningKeySecretArn:
     Type: String
-    Default: ""
-    AllowedPattern: '^$|^arn:[a-z0-9-]+:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}$'
+    AllowedPattern: '^arn:[a-z0-9-]+:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}$'
     Description: Complete Secrets Manager ARN of the private key matching PasetoPublicKey.
   GitHubOAuthCallbackUrl:
     Type: String
@@ -208,14 +200,7 @@ Parameters:
 
 Rules:
   GitHubExchangeInputsRequired:
-    RuleCondition: !Equals [!Ref EnableGitHubExchange, "true"]
     Assertions:
-      - Assert: !Not [!Equals [!Ref GitHubClientId, ""]]
-        AssertDescription: GitHubClientId is required when GitHub exchange is enabled.
-      - Assert: !Not [!Equals [!Ref GitHubClientSecretArn, ""]]
-        AssertDescription: GitHubClientSecretArn is required when GitHub exchange is enabled.
-      - Assert: !Not [!Equals [!Ref PasetoSigningKeySecretArn, ""]]
-        AssertDescription: PasetoSigningKeySecretArn is required when GitHub exchange is enabled.
       - Assert: !Not [!Equals [!Ref GitHubClientSecretArn, !Ref PasetoSigningKeySecretArn]]
         AssertDescription: GitHub exchange requires two distinct secrets.
       - Assert: !Or
@@ -258,10 +243,7 @@ Rules:
         AssertDescription: LambdaRouteTableId is required while TigerBeetle processor VPC cleanup resources are retained.
 
 Conditions:
-  GitHubExchangeEnabled: !Equals [!Ref EnableGitHubExchange, "true"]
-  OperationsBrowserCorsEnabled: !And
-    - !Condition GitHubExchangeEnabled
-    - !Not [!Equals [!Ref OperationsBrowserOrigins, ""]]
+  OperationsBrowserCorsEnabled: !Not [!Equals [!Ref OperationsBrowserOrigins, ""]]
   OwnLedgerCounterTable: !Equals [!Ref ExistingLedgerCounterTableName, ""]
   WireGuardGatewayEnabled: !Equals [!Ref EnableWireGuardGateway, "true"]
   TigerBeetleProcessorVpcCleanupResourcesRetained: !Or
@@ -451,66 +433,62 @@ Resources:
                 httpMethod: POST
                 payloadFormatVersion: "2.0"
                 uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${QueryFunction.Arn}/invocations
-          /auth/github/exchange: !If
-            - GitHubExchangeEnabled
-            - post:
-                responses: {}
-                x-amazon-apigateway-integration:
-                  type: aws_proxy
-                  httpMethod: POST
-                  payloadFormatVersion: "2.0"
-                  uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${AuthenticationFunction.Arn}/invocations
-            - !Ref AWS::NoValue
-          /auth/github/device/start: !If
-            - GitHubExchangeEnabled
-            - post:
-                responses: {}
-                x-amazon-apigateway-integration:
-                  type: aws_proxy
-                  httpMethod: POST
-                  payloadFormatVersion: "2.0"
-                  uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${AuthenticationFunction.Arn}/invocations
-            - !Ref AWS::NoValue
-          /auth/github/device/poll: !If
-            - GitHubExchangeEnabled
-            - post:
-                responses: {}
-                x-amazon-apigateway-integration:
-                  type: aws_proxy
-                  httpMethod: POST
-                  payloadFormatVersion: "2.0"
-                  uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${AuthenticationFunction.Arn}/invocations
-            - !Ref AWS::NoValue
-          /auth/github/authorize: !If
-            - GitHubExchangeEnabled
-            - get:
-                responses: {}
-                x-amazon-apigateway-integration:
-                  type: aws_proxy
-                  httpMethod: POST
-                  payloadFormatVersion: "2.0"
-                  uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${AuthenticationFunction.Arn}/invocations
-            - !Ref AWS::NoValue
-          /auth/github/callback: !If
-            - GitHubExchangeEnabled
-            - get:
-                responses: {}
-                x-amazon-apigateway-integration:
-                  type: aws_proxy
-                  httpMethod: POST
-                  payloadFormatVersion: "2.0"
-                  uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${AuthenticationFunction.Arn}/invocations
-            - !Ref AWS::NoValue
-          /auth/github/redeem: !If
-            - GitHubExchangeEnabled
-            - post:
-                responses: {}
-                x-amazon-apigateway-integration:
-                  type: aws_proxy
-                  httpMethod: POST
-                  payloadFormatVersion: "2.0"
-                  uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${AuthenticationFunction.Arn}/invocations
-            - !Ref AWS::NoValue
+          /auth/github/exchange:
+            post:
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: "2.0"
+                uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${AuthenticationFunction.Arn}/invocations
+          /auth/paseto/exchange:
+            post:
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: "2.0"
+                uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${AuthenticationFunction.Arn}/invocations
+          /auth/github/device/start:
+            post:
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: "2.0"
+                uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${AuthenticationFunction.Arn}/invocations
+          /auth/github/device/poll:
+            post:
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: "2.0"
+                uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${AuthenticationFunction.Arn}/invocations
+          /auth/github/authorize:
+            get:
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: "2.0"
+                uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${AuthenticationFunction.Arn}/invocations
+          /auth/github/callback:
+            get:
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: "2.0"
+                uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${AuthenticationFunction.Arn}/invocations
+          /auth/github/redeem:
+            post:
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: "2.0"
+                uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${AuthenticationFunction.Arn}/invocations
 
   IntakeApiPermission:
     Type: AWS::Lambda::Permission
@@ -558,7 +536,6 @@ Resources:
 
   PendingSignInTable:
     Type: AWS::DynamoDB::Table
-    Condition: GitHubExchangeEnabled
     DeletionPolicy: Delete
     UpdateReplacePolicy: Delete
     Properties:
@@ -575,9 +552,8 @@ Resources:
 
   AuthenticationFunction:
     Type: AWS::Serverless::Function
-    Condition: GitHubExchangeEnabled
     Properties:
-      Description: Handles GitHub exchange and managed sign-in for Operations PASETOs.
+      Description: Issues Operations PASETOs for GitHub sign-in and Processor Grants exchange.
       CodeUri: zig-out/packages/authentication-lambda.zip
       Runtime: provided.al2023
       Handler: bootstrap
@@ -612,7 +588,6 @@ Resources:
 
   AuthenticationApiPermission:
     Type: AWS::Lambda::Permission
-    Condition: GitHubExchangeEnabled
     Properties:
       FunctionName: !Ref AuthenticationFunction
       Action: lambda:InvokeFunction
@@ -620,9 +595,17 @@ Resources:
       SourceAccount: !Ref AWS::AccountId
       SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${OperationsApi}/$default/POST/auth/github/exchange
 
+  AuthenticationPasetoExchangeApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref AuthenticationFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${OperationsApi}/$default/POST/auth/paseto/exchange
+
   AuthenticationDeviceStartApiPermission:
     Type: AWS::Lambda::Permission
-    Condition: GitHubExchangeEnabled
     Properties:
       FunctionName: !Ref AuthenticationFunction
       Action: lambda:InvokeFunction
@@ -632,7 +615,6 @@ Resources:
 
   AuthenticationDevicePollApiPermission:
     Type: AWS::Lambda::Permission
-    Condition: GitHubExchangeEnabled
     Properties:
       FunctionName: !Ref AuthenticationFunction
       Action: lambda:InvokeFunction
@@ -642,7 +624,6 @@ Resources:
 
   AuthenticationAuthorizeApiPermission:
     Type: AWS::Lambda::Permission
-    Condition: GitHubExchangeEnabled
     Properties:
       FunctionName: !Ref AuthenticationFunction
       Action: lambda:InvokeFunction
@@ -652,7 +633,6 @@ Resources:
 
   AuthenticationCallbackApiPermission:
     Type: AWS::Lambda::Permission
-    Condition: GitHubExchangeEnabled
     Properties:
       FunctionName: !Ref AuthenticationFunction
       Action: lambda:InvokeFunction
@@ -662,7 +642,6 @@ Resources:
 
   AuthenticationRedeemApiPermission:
     Type: AWS::Lambda::Permission
-    Condition: GitHubExchangeEnabled
     Properties:
       FunctionName: !Ref AuthenticationFunction
       Action: lambda:InvokeFunction
@@ -1215,8 +1194,7 @@ Outputs:
     Description: Common HTTPS origin for Operation submission and querying.
     Value: !Sub https://${OperationsApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}
   AuthenticationFunctionName:
-    Condition: GitHubExchangeEnabled
-    Description: Physical name of the optional authentication Lambda.
+    Description: Physical name of the Authentication Lambda.
     Value: !Ref AuthenticationFunction
   QueryFunctionName:
     Description: Deployed operation query Lambda function name.

@@ -155,10 +155,10 @@ pub fn build(b: *std.Build) void {
             .{ .name = "aws-lambda", .module = lambda_runtime },
         },
     });
-    const lambda_auth = b.createModule(.{
+    const bearer_auth = b.createModule(.{
         .target = lambda_target,
         .optimize = optimize,
-        .root_source_file = b.path("src/lambda_auth.zig"),
+        .root_source_file = b.path("src/bearer_auth.zig"),
         .imports = &.{
             .{ .name = "http", .module = lambda_http },
             .{ .name = "paseto", .module = lambda_paseto },
@@ -253,7 +253,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "aws_http", .module = lambda_aws_http },
             .{ .name = "aws", .module = lambda_aws },
             .{ .name = "aws-lambda", .module = lambda_runtime },
-            .{ .name = "lambda_auth", .module = lambda_auth },
+            .{ .name = "bearer_auth", .module = bearer_auth },
             .{ .name = "operation", .module = lambda_operation },
             .{ .name = "processor_message", .module = lambda_processor_message },
             .{ .name = "operation_persistence", .module = lambda_operation_persistence },
@@ -282,7 +282,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "aws_http", .module = lambda_aws_http },
             .{ .name = "aws", .module = lambda_aws },
             .{ .name = "aws-lambda", .module = lambda_runtime },
-            .{ .name = "lambda_auth", .module = lambda_auth },
+            .{ .name = "bearer_auth", .module = bearer_auth },
             .{ .name = "operation", .module = lambda_operation },
             .{ .name = "operation_persistence", .module = lambda_operation_persistence },
         },
@@ -322,7 +322,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "http", .module = lambda_http },
             .{ .name = "aws_http", .module = lambda_aws_http },
             .{ .name = "aws-lambda", .module = lambda_runtime },
-            .{ .name = "lambda_auth", .module = lambda_auth },
+            .{ .name = "bearer_auth", .module = bearer_auth },
             .{ .name = "paseto", .module = lambda_paseto },
             .{ .name = "aws", .module = lambda_aws },
             .{ .name = "secretsmanager", .module = lambda_aws_sdk.module("secretsmanager") },
@@ -680,10 +680,10 @@ pub fn build(b: *std.Build) void {
             .{ .name = "aws-lambda", .module = test_runtime },
         },
     });
-    const host_lambda_auth = b.createModule(.{
+    const host_bearer_auth = b.createModule(.{
         .target = b.graph.host,
         .optimize = .debug,
-        .root_source_file = b.path("src/lambda_auth.zig"),
+        .root_source_file = b.path("src/bearer_auth.zig"),
         .imports = &.{
             .{ .name = "http", .module = host_http },
             .{ .name = "paseto", .module = host_paseto },
@@ -772,7 +772,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "http", .module = host_http },
             .{ .name = "aws_http", .module = host_aws_http },
             .{ .name = "aws-lambda", .module = test_runtime },
-            .{ .name = "lambda_auth", .module = host_lambda_auth },
+            .{ .name = "bearer_auth", .module = host_bearer_auth },
             .{ .name = "paseto", .module = host_paseto },
             .{ .name = "aws", .module = host_aws },
             .{ .name = "secretsmanager", .module = host_aws_sdk.module("secretsmanager") },
@@ -792,7 +792,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "aws_http", .module = host_aws_http },
             .{ .name = "aws", .module = host_aws },
             .{ .name = "aws-lambda", .module = test_runtime },
-            .{ .name = "lambda_auth", .module = host_lambda_auth },
+            .{ .name = "bearer_auth", .module = host_bearer_auth },
             .{ .name = "operation", .module = host_operation },
             .{ .name = "processor_message", .module = host_processor_message },
             .{ .name = "operation_persistence", .module = host_operation_persistence },
@@ -815,7 +815,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "aws_http", .module = host_aws_http },
             .{ .name = "aws", .module = host_aws },
             .{ .name = "aws-lambda", .module = test_runtime },
-            .{ .name = "lambda_auth", .module = host_lambda_auth },
+            .{ .name = "bearer_auth", .module = host_bearer_auth },
             .{ .name = "operation", .module = host_operation },
             .{ .name = "operation_persistence", .module = host_operation_persistence },
         },
@@ -919,10 +919,10 @@ pub fn build(b: *std.Build) void {
     b.step("test-seat-processors", "Run composed seat submission and completion tests")
         .dependOn(&run_seat_processor_tests.step);
 
-    const lambda_auth_tests = b.addTest(.{
-        .root_module = host_lambda_auth,
+    const bearer_auth_tests = b.addTest(.{
+        .root_module = host_bearer_auth,
     });
-    const run_lambda_auth_tests = b.addRunArtifact(lambda_auth_tests);
+    const run_bearer_auth_tests = b.addRunArtifact(bearer_auth_tests);
 
     const operation_tests = b.addTest(.{
         .root_module = host_operation,
@@ -1237,7 +1237,7 @@ pub fn build(b: *std.Build) void {
     http_test_step.dependOn(&run_lambda_tests.step);
     http_test_step.dependOn(&run_query_tests.step);
     http_test_step.dependOn(&run_aws_http_tests.step);
-    http_test_step.dependOn(&run_lambda_auth_tests.step);
+    http_test_step.dependOn(&run_bearer_auth_tests.step);
     http_test_step.dependOn(&run_authentication_tests.step);
     const test_step = b.step("test", "Run offline Zig unit and integration tests");
     test_step.dependOn(&run_log_tests.step);
@@ -1248,7 +1248,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_ledger_counter_tests.step);
     test_step.dependOn(&run_ledger_counter_cli_tests.step);
     test_step.dependOn(&run_aws_http_tests.step);
-    test_step.dependOn(&run_lambda_auth_tests.step);
+    test_step.dependOn(&run_bearer_auth_tests.step);
     test_step.dependOn(&run_authentication_tests.step);
     test_step.dependOn(&run_query_tests.step);
     test_step.dependOn(&run_tiger_beetle_processor_tests.step);

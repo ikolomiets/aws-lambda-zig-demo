@@ -61,6 +61,10 @@ pub const Claims = struct {
     processor_grants: ?std.json.Value,
     parsed: std.json.Parsed(ParsedClaims),
 
+    pub fn expiration(claims: *const Claims) *const Expiration {
+        return &claims.parsed.value.exp;
+    }
+
     pub fn deinit(claims: *Claims) void {
         std.debug.assert(claims.sub.len > 0);
         std.debug.assert(claims.sub.len <= subject_size_max);
@@ -81,9 +85,23 @@ const ParsedClaims = struct {
     processor_grants: opaque_json.Field = .{},
 };
 
-const Expiration = struct {
+pub const Expiration = struct {
     text: []const u8,
     deadline: std.Io.Timestamp,
+    fraction: []const u8,
+    floor_ns: i96,
+
+    pub fn is_before(expiration: *const Expiration, other: *const Expiration) bool {
+        if (expiration.floor_ns != other.floor_ns) return expiration.floor_ns < other.floor_ns;
+        // Removing trailing zeros makes lexicographic order match the decimal values.
+        return std.mem.order(u8, expiration.fraction, other.fraction) == .lt;
+    }
+
+    pub fn remaining_seconds(expiration: *const Expiration, now: std.Io.Timestamp) i64 {
+        std.debug.assert(now.nanoseconds < expiration.deadline.nanoseconds);
+        std.debug.assert(now.nanoseconds <= expiration.floor_ns);
+        return @intCast(@divFloor(expiration.floor_ns - now.nanoseconds, std.time.ns_per_s));
+    }
 
     pub fn jsonParse(
         allocator: Allocator,
@@ -92,8 +110,7 @@ const Expiration = struct {
     ) !Expiration {
         if (try source.peekNextTokenType() != .string) return error.UnexpectedToken;
         const timestamp = try std.json.innerParse([]const u8, allocator, source, options);
-        const deadline = parse_expiration(timestamp) catch return error.UnexpectedToken;
-        return .{ .text = timestamp, .deadline = deadline };
+        return parse_expiration(timestamp) catch return error.UnexpectedToken;
     }
 };
 
@@ -146,37 +163,72 @@ pub fn issue(
     if (expiration <= options.now) return error.InvalidTtl;
     var expiration_buffer: [expiration_utc_size]u8 = undefined;
     const expiration_text = try format_expiration(expiration, &expiration_buffer);
-    if (options.processor_grants) |*grants| {
-        // The claims object occupies one level of the serializer's nesting stack.
-        if (!opaque_json.fits_depth(grants, opaque_json.stringify_depth_max - 1)) {
-            return error.PayloadTooLarge;
-        }
-    }
-
-    const public_key = try publicKeyFromSecret(secret_key);
-    var key_id: [paserk_id_size]u8 = undefined;
-    const kid = paserkId(public_key, &key_id);
-    var payload_buffer: [payload_size_max]u8 = undefined;
-    const payload = encodeClaims(.{
+    var prepared: PreparedClaims = undefined;
+    try prepared.encode(.{
         .sub = options.subject,
         .exp = expiration_text,
         .processor_grants = options.processor_grants,
-    }, &payload_buffer) catch return error.PayloadTooLarge;
-    var footer_buffer: [footer_size_max]u8 = undefined;
-    const footer = encodeFooter(kid, &footer_buffer) catch return error.InternalFailure;
-
-    const encoder = implementation.v4_public.V4Public.init(allocator);
-    const signed = encoder.encode(
-        random,
-        payload,
-        secret_key.*,
-        footer,
-        "",
-    ) catch return error.InternalFailure;
-    defer allocator.free(signed);
-
-    return encodeToken(allocator, signed, footer);
+    });
+    return prepared.sign(allocator, random, secret_key);
 }
+
+/// A bounded claims payload ready for signing once the private key is available.
+pub const PreparedClaims = struct {
+    buffer: [payload_size_max]u8,
+    len: usize,
+
+    pub fn init(
+        prepared: *PreparedClaims,
+        subject: []const u8,
+        expiration: *const Expiration,
+        processor_grants: std.json.Value,
+    ) Error!void {
+        try validateSubject(subject);
+        try prepared.encode(.{
+            .sub = subject,
+            .exp = expiration.text,
+            .processor_grants = processor_grants,
+        });
+    }
+
+    fn encode(prepared: *PreparedClaims, claims: ClaimsJson) Error!void {
+        if (claims.processor_grants) |*grants| {
+            // The claims object occupies one level of the serializer's nesting stack.
+            if (!opaque_json.fits_depth(grants, opaque_json.stringify_depth_max - 1)) {
+                return error.PayloadTooLarge;
+            }
+        }
+        const payload = encodeClaims(claims, &prepared.buffer) catch return error.PayloadTooLarge;
+        prepared.len = payload.len;
+    }
+
+    pub fn sign(
+        prepared: *const PreparedClaims,
+        allocator: Allocator,
+        random: std.Random,
+        secret_key: *const Ed25519.SecretKey,
+    ) Error![]u8 {
+        std.debug.assert(prepared.len > 0);
+        std.debug.assert(prepared.len <= prepared.buffer.len);
+        const public_key = try publicKeyFromSecret(secret_key);
+        var key_id: [paserk_id_size]u8 = undefined;
+        const kid = paserkId(public_key, &key_id);
+        var footer_buffer: [footer_size_max]u8 = undefined;
+        const footer = encodeFooter(kid, &footer_buffer) catch return error.InternalFailure;
+
+        const encoder = implementation.v4_public.V4Public.init(allocator);
+        const signed = encoder.encode(
+            random,
+            prepared.buffer[0..prepared.len],
+            secret_key.*,
+            footer,
+            "",
+        ) catch return error.InternalFailure;
+        defer allocator.free(signed);
+
+        return encodeToken(allocator, signed, footer);
+    }
+};
 
 pub fn verify(
     allocator: Allocator,
@@ -526,7 +578,7 @@ fn format_expiration(seconds: i64, buffer: *[expiration_utc_size]u8) error{Inval
     return result;
 }
 
-fn parse_expiration(text: []const u8) error{InvalidToken}!std.Io.Timestamp {
+pub fn parse_expiration(text: []const u8) error{InvalidToken}!Expiration {
     if (text.len < expiration_utc_size) return error.InvalidToken;
     if (text[4] != '-' or text[7] != '-' or text[10] != 'T' or
         text[13] != ':' or text[16] != ':') return error.InvalidToken;
@@ -545,10 +597,11 @@ fn parse_expiration(text: []const u8) error{InvalidToken}!std.Io.Timestamp {
 
     var offset_index: usize = 19;
     var fraction_ns: i64 = 0;
+    var fraction: []const u8 = "";
+    var round_up = false;
     if (text[offset_index] == '.') {
         offset_index += 1;
         var place: i64 = std.time.ns_per_s;
-        var round_up = false;
         while (offset_index < text.len and std.ascii.isDigit(text[offset_index])) {
             const digit = text[offset_index] - '0';
             place = @divTrunc(place, 10);
@@ -557,8 +610,7 @@ fn parse_expiration(text: []const u8) error{InvalidToken}!std.Io.Timestamp {
             offset_index += 1;
         }
         if (offset_index == 20) return error.InvalidToken;
-        // The first clock tick at or after the signed instant may be in the next second.
-        fraction_ns += @intFromBool(round_up);
+        fraction = std.mem.trimEnd(u8, text[20..offset_index], "0");
     }
     const offset_seconds = try parse_offset(text[offset_index..]);
     var days = days_before_year(year) - days_at_unix_epoch + day - 1;
@@ -567,7 +619,14 @@ fn parse_expiration(text: []const u8) error{InvalidToken}!std.Io.Timestamp {
     }
     const seconds = days * epoch.secs_per_day + @as(i64, hour) * std.time.s_per_hour +
         @as(i64, minute) * std.time.s_per_min + second - offset_seconds;
-    return .fromNanoseconds(@as(i96, seconds) * std.time.ns_per_s + fraction_ns);
+    const floor_ns = @as(i96, seconds) * std.time.ns_per_s + fraction_ns;
+    return .{
+        .text = text,
+        .fraction = fraction,
+        .floor_ns = floor_ns,
+        // The first clock tick at or after the signed instant may be in the next second.
+        .deadline = .fromNanoseconds(floor_ns + @intFromBool(round_up)),
+    };
 }
 
 fn parse_offset(text: []const u8) error{InvalidToken}!i64 {

@@ -24,6 +24,15 @@ pub fn authenticate(
     const public_key_encoded = environment.get("PASETO_PUBLIC_KEY") orelse {
         return error.InternalFailure;
     };
+    return verify_token(allocator, token, public_key_encoded, now);
+}
+
+pub fn verify_token(
+    allocator: std.mem.Allocator,
+    token: []const u8,
+    public_key_encoded: []const u8,
+    now: std.Io.Timestamp,
+) Error!Identity {
     const public_key = paseto.decodePublicKey(public_key_encoded) catch {
         return error.InternalFailure;
     };

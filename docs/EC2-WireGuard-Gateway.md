@@ -387,16 +387,20 @@ Neither stack disablement nor stack deletion removes the external SSM pair.
 
 ## 10. Deployment and disablement lifecycle
 
+The gateway helper uses the shared full deployment runner. Export the PASETO
+public key and GitHub OAuth App client ID. Supply both secret ARN references for
+a first deployment or an offline dry run. [GitHub deployment configuration](DEPLOY_AWS_LAMBDA_WITH_SAM.md#direct-github-token-exchange)
+
 Before any non-dry-run build, the shared deployment runner clears inherited static AWS credential
 variables, exports the selected SSO-backed profile, and unconditionally runs
 `aws sso login` to obtain a fresh access token. Login happens before stack
 inspection or other AWS discovery, and a failure stops the deployment;
-non-SSO profiles are unsupported. Dry runs make no AWS authentication calls.
-The helper stops before local work when the stack status ends in
-`_IN_PROGRESS`.
+non-SSO profiles are unsupported. A dry run with missing ARN references uses
+SSO for read-only stack lookup. A live deployment stops before local work when
+the stack status ends in `_IN_PROGRESS`.
 
-The helper then runs Zig formatting and tests, builds all six Linux ARM64
-bootstraps, refreshes their zip archives, and runs both SAM validations. First
+The helper builds all seven Linux ARM64 bootstraps, refreshes their zip archives,
+and runs both SAM validations. First
 enablement preflights a VPC with no EIGW or `::/0` conflict, then uses one SAM
 update. CloudFormation creates `TigerBeetleProcessorEgressOnlyInternetGateway`, adds
 `TigerBeetleProcessorSqsIpv6Route` and `WireGuardLambdaRoute`, attaches TigerBeetle processor with its

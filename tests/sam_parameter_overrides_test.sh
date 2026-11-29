@@ -58,7 +58,7 @@ sam() {
     printf 'No changes to deploy. Stack %s is up to date\n' "$STACK_NAME"
 }
 
-parse_deployment_options --enable-github-exchange
+parse_deployment_options
 validate_github_exchange_configuration
 deploy_stack_phase 'Capture fixture deployment arguments'
 BASH

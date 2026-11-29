@@ -45,8 +45,11 @@ GitHub manages its OAuth credentials, grants, and browser sessions. The
 authentication Lambda discards the GitHub access token after resolving the
 tenant. An issued PASETO remains usable until its signed expiration, including
 after the caller revokes their GitHub grant. Revocation prevents new exchanges
-with the revoked token. Obtaining another PASETO requires a fresh sign-in or an
-independently verified exchange with a currently valid GitHub user token.
+with the revoked token. Starting a fresh lifetime requires a new sign-in or an
+independently verified exchange with a currently valid GitHub user token. A
+current Operations PASETO with absent or null grants is also eligible for
+[Processor Grants exchange](API_GATEWAY.md#processor-grants-exchange) within
+its existing lifetime.
 [Credential lifecycle and provider boundary](adr/0009-external-identity-providers.md#credential-exchange-and-lifetime)
 
 ### Sign-in routes
@@ -119,8 +122,8 @@ credential-bearing URLs out of diagnostics.
 
 ### Deployment and enrollment
 
-`EnableGitHubExchange` is off by default. Enabling it adds all six routes, the
-authentication Lambda, and its Pending Sign-in table. The OAuth App needs
+Each deployment includes the six GitHub routes, the Processor Grants exchange,
+the Authentication Lambda, and its Pending Sign-in table. The OAuth App needs
 device flow enabled for headless sign-in. Browser sign-in needs the Operations
 callback registered with GitHub and the app's exact HTTPS return URL registered
 with Operations. For a separately hosted app, configure its HTTPS origin in
@@ -129,17 +132,15 @@ Origin permission and callback registration apply independently.
 
 Among the stack's Lambdas, only the authentication Lambda can retrieve the
 configured GitHub client secret and PASETO signing key from Secrets Manager.
-The signing key must match the public key used by Intake and Query. Disabling
-GitHub removes the routes and ends pending sign-ins. API Gateway returns `404`
-for the disabled routes. Issued PASETOs retain their signed expiration.
+The signing key must match the public key used by Intake and Query.
 
-Enabling GitHub lets any GitHub account that authorizes the OAuth App submit
-configured Operations. Before enabling, resolve unrelated uses of the reserved
+Any GitHub account that authorizes the OAuth App can submit configured
+Operations. Before deployment, resolve unrelated uses of the reserved
 `github:<numeric-id>` subjects in existing credentials, Operations, and
 tenant-owned resources. Operation Tenant controls access to Operation records.
 Generic TigerBeetle commands can act on known cluster-wide Resource IDs under
 the processor's admission checks and ledger rules.
-[Deployment setup and disablement](DEPLOY_AWS_LAMBDA_WITH_SAM.md#direct-github-token-exchange) ·
+[Deployment setup](DEPLOY_AWS_LAMBDA_WITH_SAM.md#direct-github-token-exchange) ·
 [Browser setup and CORS](DEPLOY_AWS_LAMBDA_WITH_SAM.md#browser-sign-in-and-cors) ·
 [Processor boundary](TIGER_BEETLE_PROCESSOR.md#framework-boundary)
 

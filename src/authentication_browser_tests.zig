@@ -536,15 +536,16 @@ const BrowserServices = struct {
         // The shared callbacks keep the embedded fixture as their context.
         var result = fixture.shared.dependencies();
         result.store = fixture.store;
-        result.now_ms = now;
+        result.now_fn = now;
         result.send_github_fn = send_github;
         return result;
     }
 
-    fn now(context: *anyopaque) i64 {
+    fn now(context: *anyopaque) std.Io.Timestamp {
         const shared: *testing.Services = @ptrCast(@alignCast(context));
         const fixture: *BrowserServices = @fieldParentPtr("shared", shared);
-        return shared.now_seconds * 1000 + fixture.now_offset_ms;
+        const timestamp = paseto.testing.timestamp(shared.now_seconds);
+        return timestamp.addDuration(.fromMilliseconds(fixture.now_offset_ms));
     }
 
     fn send_github(

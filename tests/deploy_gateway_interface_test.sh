@@ -106,6 +106,7 @@ test_completion_parameter_preserves_stack_state() (
     QUERY_FUNCTION_NAME=query-existing
     TIGER_BEETLE_PROCESSOR_NAME=tiger-beetle-existing
     TIGER_BEETLE_COMPLETION_PROCESSOR_NAME=completion-explicit
+    GITHUB_OAUTH_CALLBACK_URL= GITHUB_BROWSER_REDIRECT_URIS= OPERATIONS_BROWSER_ORIGINS=
     DEPLOYMENT_PARAMETER_OVERRIDES=(
         "EnableWireGuardGateway=true"
         "VpcId=vpc-00000001"
@@ -119,7 +120,7 @@ test_completion_parameter_preserves_stack_state() (
     assert_contains "$overrides" " TigerBeetleCompletionProcessorName=completion-explicit "
     assert_contains "$overrides" " EnableWireGuardGateway=true "
     assert_contains "$overrides" " VpcId=vpc-00000001 "
-    [ "${#SAM_PARAMETER_OVERRIDES[@]}" -eq 17 ] ||
+    [ "${#SAM_PARAMETER_OVERRIDES[@]}" -eq 20 ] ||
         fail_test "completion parameter propagation changed preserved stack state"
 )
 
@@ -136,10 +137,12 @@ test_deployed_function_name_outputs() (
         printf 'TigerBeetleProcessorName|tiger-beetle-existing\t'
         printf 'TigerBeetleCompletionProcessorName|%s\t' "$MOCK_COMPLETION_OUTPUT"
         printf 'SeatReservationProcessorName|seat-reservation-processor\t'
-        printf 'SeatReservationCompletionProcessorName|seat-reservation-completion-processor\n'
+        printf 'SeatReservationCompletionProcessorName|seat-reservation-completion-processor\t'
+        printf 'AuthenticationFunctionName|%s\n' "$MOCK_AUTHENTICATION_OUTPUT"
     }
 
     MOCK_COMPLETION_OUTPUT=completion-existing
+    MOCK_AUTHENTICATION_OUTPUT=authentication-existing
     output="$(validate_deployed_function_names)" ||
         fail_test "matching deployed function-name outputs were rejected"
     assert_contains "$output" "match requested values"
@@ -149,6 +152,13 @@ test_deployed_function_name_outputs() (
         fail_test "mismatched completion function-name output was accepted"
     fi
     assert_contains "$output" "TigerBeetleCompletionProcessorName does not match"
+
+    MOCK_COMPLETION_OUTPUT=completion-existing
+    MOCK_AUTHENTICATION_OUTPUT=
+    if output="$(validate_deployed_function_names 2>&1)"; then
+        fail_test "missing authentication function-name output was accepted"
+    fi
+    assert_contains "$output" "stack is missing AuthenticationFunctionName"
 )
 
 test_lambda_artifacts() (

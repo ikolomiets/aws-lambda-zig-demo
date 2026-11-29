@@ -8,7 +8,7 @@ The project builds custom `provided.al2023` intake, query, TigerBeetle processor
 bootstraps and a host-native PASETO v4.public utility named `paseto`. The
 stack-aware `persistence.sh` and `queue.sh` commands manage Operations in
 DynamoDB and SQS, while `lambda_logs.sh` downloads any function's CloudWatch
-logs. The HTTP handlers use `src/lambda_auth.zig` to authenticate a PASETO v4.public
+logs. The HTTP handlers use `src/bearer_auth.zig` to authenticate a PASETO v4.public
 bearer token through the `aws-lambda-zig` runtime package. The query Lambda
 accepts only `GET /operations/{id}`, strongly reads the Operation from DynamoDB, and
 returns it only when its tenant matches the verified token subject. The intake
@@ -605,7 +605,9 @@ existing log before running the updated helper.
 
 ## Deploy to AWS
 
-The supported deployment path is AWS SAM:
+The supported deployment path is AWS SAM. Set the GitHub OAuth App client ID
+and both secret ARNs before running the commands below.
+[GitHub deployment configuration](docs/DEPLOY_AWS_LAMBDA_WITH_SAM.md#direct-github-token-exchange)
 
 ```sh
 sam validate --template-file template.yaml --region ca-central-1
@@ -622,6 +624,9 @@ sam deploy --guided \
     TigerBeetleProcessorName=tiger-beetle-processor \
     TigerBeetleCompletionProcessorName=tiger-beetle-completion-processor \
     LambdaPrincipal='*' \
+    GitHubClientId="$GITHUB_CLIENT_ID" \
+    GitHubClientSecretArn="$GITHUB_CLIENT_SECRET_ARN" \
+    PasetoSigningKeySecretArn="$PASETO_SIGNING_KEY_SECRET_ARN" \
     PasetoPublicKey="$PASETO_PUBLIC_KEY"
 ```
 
@@ -813,9 +818,9 @@ sends remain acknowledgement-eligible. DynamoDB uncertainty replays the single C
 
 The template exposes one public HTTP API with an AWS-generated hostname, a
 prefix-free `$default` stage. API Gateway invokes Intake and Query through
-named routes. The optional authentication Lambda handles GitHub exchange and
-managed sign-in. CORS is off by default and accepts configured origins when
-GitHub sign-in is enabled.
+named routes. The Authentication Lambda handles GitHub exchange, managed
+sign-in, and Processor Grants exchange. CORS allows explicitly configured
+browser origins.
 Processors remain SQS-driven. Use a full stack update to change routes and
 public invocation permissions. Stack deletion removes the API and its grants.
 Submission and query have configurable shared, best-effort throttle targets.
@@ -843,7 +848,7 @@ and response bodies, query strings, and client IP addresses are excluded. See
 - `src/tiger_beetle_processor.zig`: SQS-driven TigerBeetle processor entrypoint and handler.
 - `src/tiger_beetle_completion_processor.zig`: SQS-driven conditional completion entrypoint and handler.
 - `src/processor_message.zig`: bounded individual Processor Message contract and codec.
-- `src/lambda_auth.zig`: shared bearer-token parsing and PASETO verification.
+- `src/bearer_auth.zig`: shared bearer-token parsing and PASETO verification.
 - `src/operation.zig`: Operation JSON model, validation, and hash contract.
 - `src/operation_persistence.zig`: DynamoDB Operation mapping and conditional writes.
 - `src/sqs_queue.zig`: reusable SQS sender plus fixed-queue configuration and transport contract.
@@ -856,7 +861,7 @@ and response bodies, query strings, and client IP addresses are excluded. See
 - `lambda_logs.sh`: explicit six-handler CloudWatch log download helper.
 - `build.zig`: Zig build graph for the seven bootstraps, local commands, and tests.
 - `build.zig.zon`: package metadata and pinned dependencies.
-- `template.yaml`: SAM template for the Operations API, six base Lambdas, four queue mappings, optional authentication Lambda, and optional EC2 WireGuard gateway.
+- `template.yaml`: SAM template for the Operations API, seven Lambdas, four queue mappings, and optional EC2 WireGuard gateway.
 - `docs/EC2-WireGuard-Gateway.md`: implemented gateway architecture, lifecycle, security, and ownership reference.
 - `docs/`: the SAM deployment guide, ADRs, and the Zig style reference.
 - `AGENTS.md`: repository guidance for coding agents.
@@ -914,7 +919,8 @@ When developing against a Zig 0.17-compatible sibling checkout of `aws-lambda-zi
 zig build --fork=../aws-lambda-zig --release -Darch=arm
 ```
 
-Use the same local checkout in the deployment helper with:
+With the PASETO public key and GitHub deployment settings exported, use the
+same local checkout in the deployment helper:
 
 ```sh
 ./deploy.sh --dry-run --use-local-libs

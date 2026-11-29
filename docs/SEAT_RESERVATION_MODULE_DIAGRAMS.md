@@ -34,7 +34,7 @@ flowchart TB
     subgraph NEIGHBORS["Direct dependencies / dependents"]
         Operation["operation.zig"]
         Queue["sqs_queue.zig"]
-        Auth["lambda_auth.zig"]
+        Auth["bearer_auth.zig"]
         TB["tigerbeetle.zig"]
         Query["query_lambda.zig"]
         PersistenceCLI["persistence_cli.zig"]

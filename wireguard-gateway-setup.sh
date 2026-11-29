@@ -92,7 +92,7 @@ Options:
                          ARM64 EC2 gateway instance type. Defaults to t4g.nano.
   --use-local-libs       Use local dependency checkouts with zig build --fork.
                          aws_lambda defaults to ../aws-lambda-zig.
-  --dry-run              Run local checks, build, package, and validation only.
+  --dry-run              Resolve missing ARN references, build, package, and validate.
   --no-url-check         Skip the post-deploy Operations API HTTP status checks.
   -h, --help             Show this help.
 
@@ -102,6 +102,8 @@ Environment overrides:
   TIGERBEETLE_CLUSTER_ID, TIGERBEETLE_ADDRESSES,
   LAMBDA_PRINCIPAL, PASETO_PRIVATE_KEY,
   PASETO_PUBLIC_KEY, LOCAL_AWS_LAMBDA_ROOT, ENABLE_WIREGUARD_GATEWAY,
+  GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET_ARN, PASETO_SIGNING_KEY_SECRET_ARN,
+  GITHUB_OAUTH_CALLBACK_URL, GITHUB_BROWSER_REDIRECT_URIS, OPERATIONS_BROWSER_ORIGINS,
   VPC_ID, GATEWAY_PUBLIC_SUBNET_ID, LAMBDA_SUBNET_ID,
   LAMBDA_ROUTE_TABLE_ID, LAMBDA_SUBNET_CIDR,
   WIREGUARD_PRIVATE_KEY_PARAMETER_NAME,
@@ -109,16 +111,17 @@ Environment overrides:
   WIREGUARD_WORKSTATION_PUBLIC_KEY, WIREGUARD_INSTANCE_TYPE, WIREGUARD_AMI_ID
 
 Authentication:
-  Non-dry-run deployments require an SSO-backed AWS CLI profile. The script
-  clears inherited static credentials, selects the configured profile, and
-  always runs aws sso login to obtain a fresh token before AWS discovery or
-  local build work. Dry runs make no AWS authentication calls.
+  Full deployments require GITHUB_CLIENT_ID. The shared runner reads missing
+  GITHUB_CLIENT_SECRET_ARN and PASETO_SIGNING_KEY_SECRET_ARN from the existing
+  stack, including during a dry run. Supply both for a first deployment or
+  to keep the dry run offline. Deployments and ARN discovery use an SSO-backed
+  AWS CLI profile and refresh its token before AWS inspection.
 
 Gateway resolution:
   Values resolve from CLI, environment, a previously enabled stack, then
   SSM/default discovery. AMIs resolve once and remain pinned until explicitly changed.
   With unique networking, first enablement needs only
-  WIREGUARD_WORKSTATION_PUBLIC_KEY. Dry runs skip AWS discovery and key creation.
+  WIREGUARD_WORKSTATION_PUBLIC_KEY. Dry runs defer gateway discovery and key creation.
 EOF
 }
 

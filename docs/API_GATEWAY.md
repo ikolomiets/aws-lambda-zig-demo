@@ -24,20 +24,19 @@ Separate deployments use separate stacks.
 | `POST /operations` | Intake | `200` with the current persisted Operation output view; execution is asynchronous. |
 | `GET /operations/{id}` | Query | `200` with the authorized Operation output view, including its Result when completed. |
 
-Both routes are always available. `EnableGitHubExchange=true` adds six named
-authentication routes to the same origin and Lambda.
+The Authentication Lambda serves seven named routes on the same origin.
 
 | Method and path | Successful response |
 | --- | --- |
 | `POST /auth/github/exchange` | `200` with a PASETO |
+| `POST /auth/paseto/exchange` | `200` with a PASETO carrying Processor Grants |
 | `POST /auth/github/device/start` | `200` with device approval instructions |
 | `POST /auth/github/device/poll` | `200` with a PASETO after approval |
 | `GET /auth/github/authorize` | `302` to GitHub |
 | `GET /auth/github/callback` | `302` to the registered app callback |
 | `POST /auth/github/redeem` | `200` with a PASETO |
 
-All six routes are absent by default and after disablement. Unsupported public
-methods and paths receive a native gateway `404` without a handler invocation,
+Unsupported public methods and paths receive a native gateway `404` without a handler invocation,
 with Gateway handling CORS preflights when configured. Custom domains and
 certificates are managed separately by [api-domain.sh](../api-domain.sh), with
 manual Cloudflare DNS.
@@ -74,7 +73,7 @@ after expiration. A numeric `exp` receives the same `401` Bearer challenge
 as other malformed credentials.
 
 The complete verified `sub` claim is the sole source of Operation Tenant.
-Intake and Query treat it as an opaque identifier. Public JSON cannot supply
+Intake and Query treat it as an opaque identifier. Operation submission JSON cannot supply
 tenant, lifecycle metadata, hash, Result, Processor Context, Processor Grants, or internal routing.
 Intake forwards the optional signed `processor_grants` claim to the selected processor as
 an opaque JSON value. It sends an explicit null when the token omits the claim.
@@ -89,9 +88,8 @@ authenticate HTTP callers or control gateway invocation permissions.
 
 ### Direct GitHub exchange
 
-The authentication handler accepts `POST /auth/github/exchange` on the same
-HTTPS origin when `EnableGitHubExchange=true`. Exchange is disabled by default.
-[Operator setup and enablement](DEPLOY_AWS_LAMBDA_WITH_SAM.md#direct-github-token-exchange)
+The authentication handler accepts `POST /auth/github/exchange` on the Operations
+API origin. [Operator setup](DEPLOY_AWS_LAMBDA_WITH_SAM.md#direct-github-token-exchange)
 
 ```http
 POST /auth/github/exchange HTTP/1.1
@@ -116,7 +114,7 @@ The JSON body has three fields.
 Use that PASETO as the Bearer credential for submitting and querying Operations.
 Direct exchange, device sign-in, and browser sign-in all issue a signed `exp`
 string in UTC using `YYYY-MM-DDTHH:MM:SSZ`. The response's `expires_in` is a
-lifetime in seconds, with an eight-hour default. To obtain another PASETO,
+lifetime in seconds, with an eight-hour default. To start a fresh lifetime,
 make a fresh exchange with a currently valid GitHub token for the same OAuth App.
 The response contains only the PASETO and its type and lifetime. Revoking a
 GitHub token prevents new exchanges with it, while already issued PASETOs
@@ -130,11 +128,45 @@ continue to work until their signed expiration.
 | `503` | GitHub is unavailable, rate-limits the token check, or returns unusable identity data, or secret retrieval is temporarily unavailable. Wait and retry with backoff. |
 | `500` | The exchange has a configuration failure, such as rejected OAuth App credentials, a missing secret, or an invalid or mismatched PASETO signing key. |
 
+### Processor Grants exchange
+
+Send `POST /auth/paseto/exchange` with one `Authorization: Bearer <Operations PASETO>`
+header. The request body is a JSON object with a required `processor_grants` field
+and an optional `exp` field.
+
+```json
+{"processor_grants":{"SeatReservation":{"command":"reserve_seat","event_id":"00000000-0000-0000-0000-000000000002"}}}
+```
+
+The endpoint accepts a current token with absent or null Processor Grants. It copies
+the verified `sub` into the issued token. The new `processor_grants` claim may be
+any JSON value, including null. The selected processor interprets the claim.
+
+Omitting `exp` preserves the current token's expiration claim. A supplied `exp`
+must be an RFC 3339 string in the same format accepted for signed claims, later
+than the current time and strictly earlier than the current token's expiration.
+Different offsets or fractional spellings for the same instant compare equal.
+The decoded request body is limited to 4 KiB. All signed claims together must
+fit within the 512-byte PASETO payload limit. Unknown top-level fields and
+duplicate JSON keys are rejected.
+
+A successful `200` response has `Cache-Control: no-store` and JSON fields
+`access_token`, `token_type` (`Bearer`), and `expires_in`. The lifetime is the
+remaining number of whole seconds at issuance, which may be zero.
+
+| Status | Processor Grants exchange outcome |
+| --- | --- |
+| `400` | The request body, expiry, or resulting claims are invalid or exceed a limit. |
+| `401` | The credential is missing, ambiguous, invalid, or expired. The response includes `WWW-Authenticate: Bearer`. |
+| `403` | The current token carries non-null Processor Grants. |
+| `503` | Signing-key retrieval is temporarily unavailable. |
+| `500` | Configuration or an internal failure prevents issuance. |
+
 ### Headless GitHub sign-in
 
-On an HTTPS Operations API origin with device sign-in enabled, a client can sign
-in using only that origin. The authentication Lambda uses the deployment's GitHub
-OAuth App and requests zero scopes. Enable device flow in the GitHub OAuth App
+For headless sign-in, the client needs the Operations API origin. The
+Authentication Lambda uses the deployment's GitHub OAuth App and requests zero scopes.
+Enable device flow in the GitHub OAuth App
 registration. [Operator setup](DEPLOY_AWS_LAMBDA_WITH_SAM.md#device-sign-in-binding)
 
 1. Send an empty request to the Operations origin.
@@ -228,7 +260,7 @@ and run `paseto login github` again to sign in and get a fresh token.
 
 ### Browser GitHub sign-in
 
-Browser sign-in uses the opt-in authentication Lambda and its Pending Sign-in
+Browser sign-in uses the Authentication Lambda and its Pending Sign-in
 table. Configure the Operations OAuth callback and the app callback URLs to
 enable the browser flow. For a browser app hosted separately from the API,
 configure its origin for cross-origin requests.
@@ -300,7 +332,7 @@ mismatch returns `400`. An expired or consumed code returns `410`.
 
 #### Cross-origin requests
 
-CORS is off by default. An enabled GitHub deployment can set
+CORS is off by default. To configure it, set
 `OperationsBrowserOrigins` to an explicit comma-separated list of HTTPS
 origins. The HTTP API answers preflights for `GET`, `POST`, and `OPTIONS`
 with `Authorization` and `Content-Type` allowed. Gateway grants the configured
@@ -560,7 +592,7 @@ the application contract is specified above.
 | --- | --- |
 | `IntakeApiPermission` | `lambda:InvokeFunction` for `apigateway.amazonaws.com`, scoped to the stack account and this API's `$default/POST/operations`. |
 | `QueryApiPermission` | Same service/account scope, restricted to this API's `$default/GET/operations/*`. |
-| Authentication invocation grants | One grant for each enabled authentication method and path, scoped to this API's `$default` stage, service and account. |
+| Authentication invocation grants | One grant for each authentication method and path, scoped to this API's `$default` stage, service and account. |
 | `OperationsApiAccessLogGroup` | Stack-owned log destination, seven-day retention, deletion on stack deletion or replacement. |
 | `OperationsApiAccessLogPolicy` | Stack-owned service log-delivery permission, created before the API/stage and deleted with the stack or on replacement. |
 
@@ -591,7 +623,7 @@ records. Existing Lambda application-log retention is a separate policy.
 | [http.zig](../src/http.zig) | Application-owned requests and responses, including browser queries, cookies, and deferred request bodies. |
 | [aws_http.zig](../src/aws_http.zig) | Payload 2.0 envelope parsing, header preservation, bounded browser query and cookie decoding, deferred body materialization, and AWS response encoding. |
 | [intake_lambda.zig](../src/intake_lambda.zig) and [query_lambda.zig](../src/query_lambda.zig) | Lambda entry points and `handle_http` application behavior, including existing persistence/publication seams and warm resource ownership. |
-| [lambda_auth.zig](../src/lambda_auth.zig) | Authentication from application headers, environment, allocator, and clock. |
+| [bearer_auth.zig](../src/bearer_auth.zig) | Authentication from application headers, environment, allocator, and clock. |
 
 Handlers and authentication do not require provider request/response types,
 Lambda context, route keys, or path parameters. Runtime context stays at the

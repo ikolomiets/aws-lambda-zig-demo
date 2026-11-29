@@ -7,7 +7,7 @@ The [Operations API Gateway specification](API_GATEWAY.md) owns the current HTTP
 and integration contract. This guide owns deployment values, infrastructure
 updates, operational commands, and cleanup.
 
-SAM deploys six Lambda functions by default as one CloudFormation-managed stack. It creates
+SAM deploys seven Lambda functions as one CloudFormation-managed stack. It creates
 their execution roles, one public HTTP API for intake and query, the DynamoDB
 operations table, the TigerBeetle queue sent by intake and consumed by the TigerBeetle processor,
 and the Completion queue sent by the TigerBeetle processor and consumed by the Completion processor.
@@ -23,8 +23,8 @@ intake -> SeatReservationQueue -> seat-reservation-processor -> TigerBeetleQueue
 Seat submission sends local rejections directly to seat completion. Events and
 Ledger Counters are retained independently of the Operations TTL.
 
-The stack can also deploy an authentication Lambda on the same API for
-[GitHub exchange and managed sign-in](#direct-github-token-exchange).
+The Authentication Lambda serves GitHub exchange, managed sign-in, and Processor
+Grants exchange on the same API. [GitHub deployment configuration](#direct-github-token-exchange)
 
 The template can also provision an optional EC2 WireGuard gateway that routes
 TigerBeetle processor traffic to TigerBeetle on a development workstation. While
@@ -129,12 +129,11 @@ Expected ARN shape:
 arn:aws:sts::<account-id>:assumed-role/AWSReservedSSO_.../<user>
 ```
 
-Every non-dry-run deployment-helper invocation requires an SSO-backed profile. The
-helper clears inherited static credential variables, exports the selected
-profile, and unconditionally runs `aws sso login --profile <profile>` to obtain
-a fresh access token before AWS discovery or local build work. A login failure
-stops the deployment immediately; static, credential-process, and other non-SSO
-profiles are unsupported. Dry runs make no AWS authentication calls.
+Deployments, cleanup, and full dry runs that need stack ARN discovery require an
+SSO-backed profile. The helper clears inherited static credential variables,
+exports the selected profile, and runs `aws sso login --profile <profile>`
+before AWS inspection. A login failure stops the run. Full dry runs with both
+ARNs supplied and development dry runs work offline.
 
 ## 2. Build and package the Zig Lambdas
 
@@ -273,8 +272,6 @@ nonempty size, and single root-level entry after inspecting the bootstraps.
 Ordinary `zig build` and the offline test suite do not create or refresh ZIPs.
 
 SAM reads these paths from the matching `CodeUri` properties in `template.yaml`.
-The authentication archive is built with the others. SAM creates its function
-only when GitHub exchange and managed sign-in are enabled.
 The previous root-level archives with the same filenames are unused. Their
 removal remains manual; neither the build nor the deployment helper deletes them.
 
@@ -343,8 +340,8 @@ Both commands should report that `template.yaml` is valid.
 - `TigerBeetleCompletionProcessorRole`: `AWS::IAM::Role`
 - `TigerBeetleCompletionProcessorQueueMapping`: `AWS::Lambda::EventSourceMapping`
 
-When `EnableGitHubExchange=true`, the template adds these resources and all
-[six named authentication routes](API_GATEWAY.md#public-http-contract).
+The template includes these resources for the
+[seven named authentication routes](API_GATEWAY.md#public-http-contract).
 
 - `AuthenticationFunction` uses ARM64 `provided.al2023`, 128 MB of memory, and a
   15-second Lambda timeout. It runs outside the optional WireGuard VPC attachment
@@ -353,7 +350,7 @@ When `EnableGitHubExchange=true`, the template adds these resources and all
   and `secretsmanager:GetSecretValue` scoped to the two configured secret ARNs.
   Its DynamoDB permissions are `GetItem`, `PutItem`, and `UpdateItem` scoped
   to the `PendingSignInTable` ARN.
-- Six Lambda invocation grants restrict API Gateway to this account, this
+- Seven Lambda invocation grants restrict API Gateway to this account, this
   API's `$default` stage, and the individual authentication methods and paths.
 - `PendingSignInTable` is an on-demand DynamoDB table with String partition
   key `id` and TTL on numeric `expires_at`. The function receives the generated
@@ -743,8 +740,7 @@ DynamoDB control-plane permission.
 The Operation HTTP API uses Lambda proxy payload format 2.0 and the AWS-generated
 HTTPS hostname. Its `$default` stage adds no stage prefix. Exactly `POST /operations`
 and `GET /operations/{id}` invoke the separate Intake and Query functions.
-The stack uses named routes and a prefix-free AWS hostname. GitHub sign-in
-and CORS for configured browser origins are optional.
+The stack includes GitHub sign-in routes. Configure browser origins to enable CORS.
 [Browser sign-in and CORS](#browser-sign-in-and-cors)
 Unsupported public methods and paths receive native gateway `404` responses without
 invoking a handler; gateway errors keep their own body formats. Direct handler
@@ -840,6 +836,10 @@ export PASETO_PUBLIC_KEY='<public-key-from-keygen>'
 `PasetoPublicKey` has no default. Deployment must provide it, and tokens must
 be signed by the corresponding private key.
 
+Full deployments also require `GitHubClientId`, `GitHubClientSecretArn`, and
+`PasetoSigningKeySecretArn`. Set the corresponding environment variables before
+running the deployment examples. [GitHub deployment configuration](#direct-github-token-exchange)
+
 The optional gateway parameters are:
 
 | Parameter | Meaning |
@@ -905,7 +905,7 @@ The gateway helper accepts `--wireguard-ami-id` (or `WIREGUARD_AMI_ID`).
 Selection order is CLI, environment, saved concrete stack ID, then discovery
 of the latest Amazon Linux 2023 ARM64 image on first enablement. Discovery
 occurs only when no image is saved or supplied. Newly selected images must
-be available ARM64 images in the selected region. Dry runs defer AWS reads.
+be available ARM64 images in the selected region. Dry runs defer AMI lookup.
 Ordinary `./deploy.sh` preserves the saved ID; changes to the public SSM
 latest-image parameter no longer cause gateway replacement during Lambda updates.
 Direct SAM deployments must supply a concrete `WireGuardAmiId` when enabling
@@ -1212,6 +1212,9 @@ sam deploy --guided \
     SeatReservationCompletionProcessorName=seat-reservation-completion-processor \
     LedgerCounterId=global \
     LambdaPrincipal='*' \
+    GitHubClientId="$GITHUB_CLIENT_ID" \
+    GitHubClientSecretArn="$GITHUB_CLIENT_SECRET_ARN" \
+    PasetoSigningKeySecretArn="$PASETO_SIGNING_KEY_SECRET_ARN" \
     PasetoPublicKey="$PASETO_PUBLIC_KEY"
 ```
 
@@ -1230,6 +1233,9 @@ Parameter TigerBeetleProcessorName: tiger-beetle-processor
 Parameter TigerBeetleCompletionProcessorName: tiger-beetle-completion-processor
 Parameter LambdaPrincipal: *
 Parameter PasetoPublicKey: <public-key-from-keygen>
+Parameter GitHubClientId: <OAuth App client ID>
+Parameter GitHubClientSecretArn: <GitHub client secret ARN>
+Parameter PasetoSigningKeySecretArn: <PASETO signing key secret ARN>
 Confirm changes before deploy: Y
 Allow SAM CLI IAM role creation: Y
 Disable rollback: N
@@ -1272,6 +1278,9 @@ sam deploy \
     SeatReservationCompletionProcessorName=seat-reservation-completion-processor \
     LedgerCounterId=global \
     LambdaPrincipal='*' \
+    GitHubClientId="$GITHUB_CLIENT_ID" \
+    GitHubClientSecretArn="$GITHUB_CLIENT_SECRET_ARN" \
+    PasetoSigningKeySecretArn="$PASETO_SIGNING_KEY_SECRET_ARN" \
     PasetoPublicKey="$PASETO_PUBLIC_KEY"
 ```
 
@@ -1305,6 +1314,9 @@ sam deploy --guided \
     SeatReservationCompletionProcessorName=seat-reservation-completion-processor \
     LedgerCounterId=global \
     LambdaPrincipal='*' \
+    GitHubClientId="$GITHUB_CLIENT_ID" \
+    GitHubClientSecretArn="$GITHUB_CLIENT_SECRET_ARN" \
+    PasetoSigningKeySecretArn="$PASETO_SIGNING_KEY_SECRET_ARN" \
     PasetoPublicKey="$PASETO_PUBLIC_KEY" \
     EnableWireGuardGateway=true \
     VpcId='<vpc-id>' \
@@ -1340,6 +1352,9 @@ sam deploy \
     SeatReservationCompletionProcessorName=seat-reservation-completion-processor \
     LedgerCounterId=global \
     LambdaPrincipal='*' \
+    GitHubClientId="$GITHUB_CLIENT_ID" \
+    GitHubClientSecretArn="$GITHUB_CLIENT_SECRET_ARN" \
+    PasetoSigningKeySecretArn="$PASETO_SIGNING_KEY_SECRET_ARN" \
     PasetoPublicKey="$PASETO_PUBLIC_KEY" \
     EnableWireGuardGateway=true \
     VpcId='<vpc-id>' \
@@ -1514,8 +1529,8 @@ reads SSM parameter metadata without decrypting the private value. It rejects
 plainly incompatible or malformed state and warns when an ordered network ACL
 needs operator review. The ACL parser recognizes AWS's implicit IPv6 terminal
 deny at rule number `32768` while rejecting other out-of-range rule shapes.
-`--dry-run` performs no AWS discovery or key creation and reports that gateway
-preflight is deferred.
+`--dry-run` defers gateway discovery, key creation, and topology preflight. The
+shared runner can still read missing authentication ARN references from the stack.
 
 `deploy.sh` reads the required `PASETO_PUBLIC_KEY` from the host environment and
 passes it as the `PasetoPublicKey` SAM parameter. When post-deploy checks are
@@ -1526,21 +1541,17 @@ subject for tenant-safe 404, and authenticated bodyless or invalid submissions
 for 400. Wrong methods, the API root, and unmatched paths must return native
 gateway 404. The root is not an authentication probe. The private key and test
 token are not printed or passed to the Lambda environment. Use
-`PASETO_PUBLIC_KEY='<public-key-from-keygen>' ./deploy.sh --dry-run` to run the
-deployment-input checks, rebuild all seven Lambda zip archives, and validate `template.yaml` without
-deploying to AWS.
+`./deploy.sh --dry-run` with the public key and GitHub deployment settings to run
+deployment-input checks, rebuild all seven Lambda zip archives, and validate
+`template.yaml` locally.
 
-For non-dry-run deployments, the helper clears inherited static AWS credential
-variables, exports `AWS_PROFILE` for the selected SSO-backed profile, passes the
-same profile explicitly to SAM, and unconditionally runs
-`aws sso login --profile <profile>` before AWS discovery or local build work.
-The deployment stops immediately if login fails. Static, credential-process,
-and other non-SSO profiles are unsupported. Dry runs make no AWS authentication
-calls, and the helper does not print or write resolved credentials.
+For deployment, the helper passes the selected SSO profile explicitly to SAM.
+Full dry runs use that profile for read-only ARN discovery when needed. See
+[AWS SSO authentication](#1-authenticate-with-aws-sso).
 
-Before formatting, building, packaging, or validating, the helper queries the
-existing stack and stops when its status ends in `_IN_PROGRESS`. If a local SAM
-waiter or post-deployment check fails after deployment begins, it queries
+Before a live build, the helper queries the existing stack and stops when its
+status ends in `_IN_PROGRESS`. If a local SAM waiter or post-deployment check
+fails after deployment begins, it queries
 CloudFormation with the selected SSO profile and distinguishes an update that is
 still running, a terminal CloudFormation failure, and remote success followed
 by a local failure. Do not rerun deployment against an active stack. Wait for
@@ -1583,9 +1594,9 @@ gateway endpoint, gateway public key, workstation address, and deployed Lambda
 subnet CIDR. It then prints the conditional network outputs and a delimited,
 copy-ready peer configuration before the Operation API route checks.
 
-Use
-`PASETO_PUBLIC_KEY='<public-key-from-keygen>' ./deploy.sh --dry-run --use-local-libs`
-to build with Zig 0.17-compatible local dependency checkouts. The `aws_lambda` checkout defaults
+With the public key and GitHub deployment settings exported, use
+`./deploy.sh --dry-run --use-local-libs` to build with Zig 0.17-compatible
+local dependency checkouts. The `aws_lambda` checkout defaults
 to `../aws-lambda-zig`; override it with `LOCAL_AWS_LAMBDA_ROOT` when needed.
 
 Both deployment modes run `zig build package` with their selected local and
@@ -1661,21 +1672,21 @@ connectivity, or delivery evidence.
 
 ### Direct GitHub token exchange
 
-New stacks leave GitHub exchange and managed sign-in disabled and need only
-the existing PASETO public-key configuration. Enabling them lets **any GitHub account** that
-authorizes the deployment's OAuth App obtain a PASETO and submit configured
+Every stack includes GitHub exchange and managed sign-in. **Any GitHub account**
+that authorizes the deployment's OAuth App can obtain a PASETO and submit configured
 Operations. Operation Tenant controls access to Operation records. Generic
 TigerBeetle commands can look up accounts and submit transfers against known
 cluster-wide Resource IDs, subject to the processor's admission checks and
 TigerBeetle ledger rules. [TigerBeetle processor contract](TIGER_BEETLE_PROCESSOR.md#framework-boundary)
 
-Before enabling, inventory subjects issued by existing token issuers and check
-persisted Operations and tenant-owned Seat Events for `github:<numeric-id>`.
+Before bringing GitHub sign-in to an existing stack, inventory subjects issued
+by existing token issuers and check persisted Operations and tenant-owned Seat
+Events for `github:<numeric-id>`.
 Each such subject belongs to its corresponding GitHub account. For unrelated
 uses, stop issuing that subject, assign a new subject outside the reserved
 namespace, and rebind or reprovision affected resources under that subject.
 Resolve any outstanding Operations with their original owners and verify that
-unrelated Operation records have been removed before enabling. Allow old
+unrelated Operation records have been removed before the update. Allow old
 credentials to expire and verify that no unrelated tenant-owned resources
 remain accessible under the reserved subjects. A GitHub login rename preserves
 the account's numeric ID and tenant.
@@ -1700,9 +1711,15 @@ stack update for a signing key change so that the verifier configuration matches
 Keep values out of deployment arguments, stack outputs and diagnostic logs.
 [Secrets Manager GetSecretValue](https://docs.aws.amazon.com/secretsmanager/latest/apireference/API_GetSecretValue.html)
 
-Set `PASETO_PUBLIC_KEY` to the matching public value and configure the public
-GitHub ID and complete secret ARNs, including their generated six-character
-suffixes. The following reads only secret metadata after SSO login.
+Set `PASETO_PUBLIC_KEY` to the matching public value and export `GITHUB_CLIENT_ID`.
+For a first deployment or an offline full dry run, also export both complete
+secret ARNs, including their generated six-character suffixes.
+
+On a full redeploy or full dry run, `deploy.sh` fills each missing ARN from the
+selected stack's CloudFormation parameters after SSO login. Each nonempty
+environment variable takes precedence. The lookup reads ARN references only.
+
+The following example looks up the ARNs by secret name for a first deployment.
 
 ```sh
 export GITHUB_CLIENT_ID='<OAuth App client ID>'
@@ -1715,20 +1732,23 @@ export PASETO_SIGNING_KEY_SECRET_ARN="$(
     --profile dev --region ca-central-1 --query ARN --output text
 )"
 ./deploy.sh --profile dev --region ca-central-1 --stack-name aws-lambda-zig-demo \
-  --enable-github-exchange --no-url-check
+  --no-url-check
 ```
 
 `--no-url-check` keeps the private key in Secrets Manager for this workflow by
 skipping the existing Intake and Query smoke checks that require a host-side
 private key. `--dry-run` can be added to validate inputs and packages locally.
-With direct SAM deployment, set `EnableGitHubExchange=true`, `GitHubClientId`,
+With direct SAM deployment, set `GitHubClientId`,
 `GitHubClientSecretArn`, `PasetoSigningKeySecretArn`, and the existing
 `PasetoPublicKey` parameter on the full stack deployment. Add the browser
 settings below for managed browser sign-in.
 
 Discover the origin from the stack, then use its
 [`POST /auth/github/exchange` contract](API_GATEWAY.md#direct-github-exchange).
-The conditional `AuthenticationFunctionName` output identifies the Lambda for
+The [Processor Grants exchange](API_GATEWAY.md#processor-grants-exchange)
+uses the configured PASETO key pair. To add the route to an existing stack,
+use a full SAM stack update to install the API Gateway route and its invocation grant.
+`AuthenticationFunctionName` identifies the Lambda for
 CloudWatch diagnostics.
 
 ```sh
@@ -1739,24 +1759,15 @@ OPERATIONS_API_URL="$(
 )"
 ```
 
-To disable GitHub sign-in and exchange, run a full deployment with the public key and the existing
-stack settings, using `./deploy.sh --disable-github-exchange --no-url-check` or
-`EnableGitHubExchange=false` with SAM. This removes all six authentication
-routes and their invocation grants, the function and role, the CORS policy,
-and the Pending Sign-in table. In-flight sign-ins end. API Gateway returns
-`404` for the removed methods and paths. The operator-owned secrets remain
-available for separate lifecycle management.
-The helper allows the Pending Sign-in table removal when you explicitly disable
-GitHub and the proposed change set sets `EnableGitHubExchange=false`. It still
-rejects removal of the Operations, Seat Events, and Ledger Counter tables.
-PASETOs already issued remain valid through their signed expiration. Subsequent
-invocations of `deploy.sh` without either exchange flag preserve the stack's configured
-setting. Re-enabling creates a fresh Pending Sign-in table.
+When updating an existing stack, remove the retired `EnableGitHubExchange`
+parameter from saved SAM overrides and remove the exchange enable or disable
+flag from deployment commands. Supply the required configuration above and run
+a full stack update to add any missing authentication resources. The deployment
+helper rejects change sets that remove the Pending Sign-in table.
 
 #### Device sign-in binding
 
-Enable device flow in the OAuth App registration and deploy with
-`--enable-github-exchange`. The same deployment binds both device routes
+Enable device flow in the OAuth App registration. The stack binds both device routes
 and the table used by the [headless HTTP flow](API_GATEWAY.md#headless-github-sign-in).
 Set `OPERATIONS_API_URL` from the stack output and use the
 [terminal sign-in example](API_GATEWAY.md#sign-in-from-a-terminal) to verify
@@ -1775,12 +1786,13 @@ invocations that use or issue them.
 #### Browser sign-in and CORS
 
 1. Pick the HTTPS API origin that callers will use throughout sign-in. For a new
-   stack, deploy with GitHub disabled first to learn its `OperationsApiUrl`, or
-   use an existing [custom API domain](#custom-api-domain-and-cloudflare-dns).
+   stack, deploy with the browser callback settings empty to learn its
+   `OperationsApiUrl`, or use an existing custom API domain.
    Set the OAuth App's **Authorization callback URL** in GitHub to that origin
    plus `/auth/github/callback`. Supply the same full URL in
    `GITHUB_OAUTH_CALLBACK_URL`. Use that API origin for authorization so the
    browser binding cookie returns to the same host on callback.
+   [Custom API domain](#custom-api-domain-and-cloudflare-dns)
 2. Set `GITHUB_BROWSER_REDIRECT_URIS` to a JSON array of 1–16 exact HTTPS app
    return URLs, each up to 2,048 bytes. Preserve paths and static queries byte
    for byte. Exclude user info, fragments, and the reserved query names
@@ -1799,12 +1811,12 @@ export GITHUB_OAUTH_CALLBACK_URL='https://api.example.com/auth/github/callback'
 export GITHUB_BROWSER_REDIRECT_URIS='["https://app.example.com/sign-in.html"]'
 export OPERATIONS_BROWSER_ORIGINS='https://app.example.com'
 ./deploy.sh --profile dev --region ca-central-1 --stack-name aws-lambda-zig-demo \
-  --enable-github-exchange --no-url-check
+  --no-url-check
 ```
 
 With direct SAM deployment, use `GitHubOAuthCallbackUrl`,
 `GitHubBrowserRedirectUris`, and `OperationsBrowserOrigins` for those values.
-The deploy helper sends nonempty browser settings with `--enable-github-exchange`.
+The deploy helper sends nonempty browser settings on full deployments.
 On a new stack, omitted browser settings start empty. On an existing stack,
 omitted settings preserve previously deployed values. Use a full stack update
 for callback and origin changes.
@@ -1865,10 +1877,10 @@ Changing route rate or burst parameters also requires full deployment; a code-on
 sync does not apply gateway configuration.
 Adding or changing access-log resources, delivery permissions, retention, or the
 stage log format also requires a full stack update.
-Establish the six-function baseline with a full deployment first; a
-four-function stack cannot use seat development sync. The helper requires both
-seat function-name outputs before building or syncing. Run `./check.sh` separately
-before deployment for the repository test gate. Plain `./deploy.sh` also runs both SAM validation
+Establish the seven-function stack with a full deployment first. The helper
+requires the seat and authentication function-name outputs before building or
+syncing. Run `./check.sh` separately before deployment for the repository test
+gate. Plain `./deploy.sh` also runs both SAM validation
 passes, controller/WireGuard flow, outputs, smoke checks, and deletion of `.zig-cache-deploy` and
 `.zig-global-cache-deploy` on exit.
 
@@ -1897,11 +1909,9 @@ After SSO login and the active-stack guard, the helper runs one-shot
 `sam sync --code --no-watch --no-dependency-layer` against `template.yaml`, using
 the selected stack/profile/Region and exactly `IntakeFunction`, `QueryFunction`,
 `TigerBeetleProcessor`, `TigerBeetleCompletionProcessor`,
-`SeatReservationProcessor`, and `SeatReservationCompletionProcessor`. It also
-selects `AuthenticationFunction` when the stack has the
-`AuthenticationFunctionName` output. Enabling or disabling exchange requires a
-full deployment. SAM handles the
-prebuilt ZIPs, unchanged-code detection, upload, and update waiting. SAM may ask
+`SeatReservationProcessor`, `SeatReservationCompletionProcessor`, and
+`AuthenticationFunction`. SAM handles the prebuilt ZIPs, unchanged-code
+detection, upload, and update waiting. SAM may ask
 for its development-stack opt-in on first use; selecting `--dev` automatically
 answers that confirmation with a single `Y`. The warning remains visible, and
 any further prompt receives EOF. The helper then retains the
@@ -1933,15 +1943,15 @@ for the AWS CLI behavior.
 ### PASETO expiration cutover
 
 Coordinate the switch from integer expiration claims to RFC 3339 across
-Intake, Query, the optional Authentication Lambda, and every host `paseto`
+Intake, Query, the Authentication Lambda, and every host `paseto`
 CLI installation used for issuance or verification.
 
 1. Pause token issuance and authenticated Operation traffic before updating
    any component. Include host `paseto issue`, GitHub direct exchange,
    device and browser sign-in, and clients calling Intake or Query.
-2. Deploy compatible Intake and Query builds and the Authentication Lambda
-   wherever GitHub issuance is enabled. Update the host CLI from the same
-   release. Keep issuance and authenticated traffic paused while versions
+2. Deploy compatible Intake, Query, and Authentication Lambda builds.
+   Update the host CLI from the same release. Keep issuance and authenticated
+   traffic paused while versions
    are mixed, including across retries after a partial deployment.
 3. During the pause, use controlled smoke checks to verify a newly issued
    token with the updated CLI and exercise Intake and Query. Check GitHub
@@ -2556,8 +2566,8 @@ Keep these evidence levels separate when recording validation:
 | Authorized local native | `TIGERBEETLE_ADDRESSES=127.0.0.1:3000 zig build test-tigerbeetle` exercises the local replica's funding, reservation bounds, replay, confirmation and expiry. It requires the separately authorized local replica and establishes no cloud delivery or IAM behavior. |
 | Deployed | The separately invoked [runner](../seat_scenarios.sh) exercises the selected development stack through its public intake/query and host read utilities. Only an executed, passing run establishes deployed behavior for its covered paths. |
 
-The deployed runner requires an existing compatible **six-function full-deployment
-baseline**: `IntakeFunction`, `QueryFunction`, `SeatReservationProcessor`,
+The deployed runner requires six compatible functions on the existing stack.
+It exercises `IntakeFunction`, `QueryFunction`, `SeatReservationProcessor`,
 `TigerBeetleProcessor`, `SeatReservationCompletionProcessor`, and
 `TigerBeetleCompletionProcessor`, with their current queues, mappings, IAM and
 runtime configuration. The selected counter binding must already be initialized;
@@ -2703,8 +2713,8 @@ Build, run the complete offline checks, and refresh the Lambda packages using
 [the packaging procedure](#2-build-and-package-the-zig-lambdas). Deploy the same
 revision across intake, both seat processors and both TigerBeetle processors.
 Follow the [coordinated processor procedure](#processor-message-rollout) before
-resuming producers; development sync is appropriate only after establishing a
-compatible six-function baseline. Run the acceptance checks manually.
+resuming producers. Use development sync after establishing a compatible
+seven-function stack. Run the acceptance checks manually.
 Run cloud updates and scenarios only after
 explicit deployment authorization.
 
@@ -3683,7 +3693,7 @@ rmdir '<private-key-directory>'
 ## Security note
 
 This demo exposes one public HTTP API. Intake and Query require a valid
-PASETO. Optional GitHub exchange and managed sign-in open enrollment to GitHub
+PASETO. GitHub exchange and managed sign-in open enrollment to GitHub
 accounts that authorize the deployment's OAuth App.
 Invocation grants are scoped to the API and routes. Processors are invoked
 from SQS. [GitHub exchange deployment and enrollment](#direct-github-token-exchange)

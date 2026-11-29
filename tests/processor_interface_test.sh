@@ -83,6 +83,7 @@ parse_deployment_options "${COMMON_DEPLOYMENT_ARGS[@]}"
 # Keep override argument boundaries intact, including synthetic values with spaces.
 for overrides in empty populated; do
     output="$(env TIGER_BEETLE_PROCESSOR_NAME=env-tb TIGER_BEETLE_COMPLETION_PROCESSOR_NAME=env-completion \
+        GITHUB_OAUTH_CALLBACK_URL= GITHUB_BROWSER_REDIRECT_URIS= OPERATIONS_BROWSER_ORIGINS= \
         bash -c '
             source "$1/deploy.sh"
             if [ "$2" = populated ]; then
@@ -99,9 +100,9 @@ for overrides in empty populated; do
     contains "$output" 'TigerBeetleProcessorName=env-tb'
     contains "$output" 'TigerBeetleCompletionProcessorName=env-completion'
     if [ "$overrides" = empty ]; then
-        contains "$output" 'ArgumentCount=15'
-    else
         contains "$output" 'ArgumentCount=18'
+    else
+        contains "$output" 'ArgumentCount=21'
         contains "$output" $'EnableWireGuardGateway=true\nWireGuardPrivateKeyParameterName=/fixture path/with spaces\nWireGuardGatewayPublicKey=fixture+key='
     fi
 done

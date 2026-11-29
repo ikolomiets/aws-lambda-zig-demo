@@ -60,7 +60,7 @@ fn authorize(
     if (!valid_github_callback(config.github_oauth_callback_url)) {
         return error.InternalFailure;
     }
-    const started_ms = dependencies.now_ms(dependencies.context);
+    const started_ms = dependencies.now_ms();
     const state = try authentication.sign_in_code(dependencies);
     var binding = try authentication.sign_in_code(dependencies);
     defer std.crypto.secureZero(u8, &binding.hex);
@@ -109,7 +109,7 @@ fn handle_callback(
     const key = pending.key_for(&callback.state);
     const store = &dependencies.store;
     const grant = try store.read(store.context, arena, &key) orelse return error.BadRequest;
-    if (dependencies.now_ms(dependencies.context) >= grant.expires_at_ms) return error.Gone;
+    if (dependencies.now_ms() >= grant.expires_at_ms) return error.Gone;
     if (grant.state != .browser_pending) return error.Gone;
     const app = &grant.state.browser_pending;
     if (app.browser_binding.len != binding.digest.len) return error.InternalFailure;
@@ -185,7 +185,7 @@ fn complete_callback(
         error.Unauthorized => return error.Unavailable,
         else => |failure| return failure,
     };
-    const completed_ms = dependencies.now_ms(dependencies.context);
+    const completed_ms = dependencies.now_ms();
     if (completed_ms >= approval.expires_at_ms) return error.Gone;
     const expires_at_ms = @min(approval.expires_at_ms, completed_ms + redeem_lifetime_ms);
     var code = try authentication.sign_in_code(dependencies);
@@ -203,7 +203,7 @@ fn complete_callback(
             .tenant = tenant,
         } },
     });
-    if (dependencies.now_ms(dependencies.context) >= expires_at_ms) return error.Gone;
+    if (dependencies.now_ms() >= expires_at_ms) return error.Gone;
     return response;
 }
 
@@ -223,7 +223,7 @@ fn redeem(
     });
     const store = &dependencies.store;
     const grant = try store.read(store.context, arena, &redemption.key) orelse return error.Gone;
-    if (dependencies.now_ms(dependencies.context) >= grant.expires_at_ms) return error.Gone;
+    if (dependencies.now_ms() >= grant.expires_at_ms) return error.Gone;
     if (grant.state != .browser_approved) return error.Gone;
     const app = &grant.state.browser_approved;
     if (!std.mem.eql(u8, app.redirect_uri, redemption.redirect_uri)) return error.BadRequest;

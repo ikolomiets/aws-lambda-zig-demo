@@ -4,7 +4,7 @@ const lambda = @import("aws-lambda");
 const http = @import("http");
 const http_test = if (@import("builtin").is_test) @import("http_test_support") else void;
 const aws_http = @import("aws_http");
-const lambda_auth = @import("lambda_auth");
+const bearer_auth = @import("bearer_auth");
 const operation = @import("operation");
 const processor_message = @import("processor_message");
 const operation_persistence = @import("operation_persistence");
@@ -45,7 +45,7 @@ comptime {
     std.debug.assert(operation_queue_key_size_max <= sqs_queue.environment_variable_name_size_max);
     std.debug.assert(reserved_operation_name.len > 0);
     std.debug.assert(reserved_operation_name.len <= operation.name_size_max);
-    std.debug.assert(lambda_auth.subject_size_max == operation.tenant_size_max);
+    std.debug.assert(bearer_auth.subject_size_max == operation.tenant_size_max);
 }
 
 var runtime_intake_adapter: ?IntakeAdapter = null;
@@ -324,7 +324,7 @@ fn invocationOutcome(
     trace: *logging.Context,
 ) InvocationOutcome {
     trace.record.stage = "authenticate";
-    var identity = lambda_auth.authenticate(allocator, request.headers, env, now) catch |err| {
+    var identity = bearer_auth.authenticate(allocator, request.headers, env, now) catch |err| {
         trace.record.reason = @errorName(err);
         return switch (err) {
             error.Unauthorized => .unauthorized,
@@ -344,7 +344,7 @@ fn invocationOutcome(
 
 fn post_invocation_outcome(
     allocator: Allocator,
-    identity: *const lambda_auth.Identity,
+    identity: *const bearer_auth.Identity,
     request: *const http.HttpRequest,
     env: *const std.process.Environ.Map,
     intake: IntakeAdapter,
@@ -641,7 +641,7 @@ fn handleInvocationForTest(
         event,
         env,
         IntakeAdapter.init(fake),
-        lambda_auth.testing.timestamp(now),
+        bearer_auth.testing.timestamp(now),
     );
 }
 
@@ -660,7 +660,7 @@ pub const test_support = if (@import("builtin").is_test) struct {
         options: *const Submission,
         backend: anytype,
     ) ![]const u8 {
-        const token = try lambda_auth.testing.issue_token(allocator, .{
+        const token = try bearer_auth.testing.issue_token(allocator, .{
             .seed_byte = 0x63,
             .subject = options.subject,
             .now = 1000,
@@ -670,7 +670,7 @@ pub const test_support = if (@import("builtin").is_test) struct {
         defer allocator.free(token);
         var environment = std.process.Environ.Map.init(allocator);
         defer environment.deinit();
-        try lambda_auth.testing.put_public_key(&environment, 0x63);
+        try bearer_auth.testing.put_public_key(&environment, 0x63);
         try put_test_queue_url(&environment, options.operation_name);
         const event = try test_authorization_request_event(
             allocator,
@@ -686,7 +686,7 @@ pub const test_support = if (@import("builtin").is_test) struct {
             event,
             &environment,
             IntakeAdapter.init(backend),
-            lambda_auth.testing.timestamp(1000),
+            bearer_auth.testing.timestamp(1000),
             options.logger,
         );
     }
@@ -743,7 +743,7 @@ test "operation queue keys append Queue for routable names and reject invalid na
 }
 
 test "POST routes names exactly and rejects reserved and unmapped names" {
-    const token = try lambda_auth.testing.issue_token(std.testing.allocator, .{
+    const token = try bearer_auth.testing.issue_token(std.testing.allocator, .{
         .seed_byte = 0x62,
         .now = 1000,
         .ttl_seconds = 60,
@@ -751,7 +751,7 @@ test "POST routes names exactly and rejects reserved and unmapped names" {
     defer std.testing.allocator.free(token);
     var environment = std.process.Environ.Map.init(std.testing.allocator);
     defer environment.deinit();
-    try lambda_auth.testing.put_public_key(&environment, 0x62);
+    try bearer_auth.testing.put_public_key(&environment, 0x62);
     try environment.put("TigerBeetleQueue", test_queue_url);
     try environment.put("CompletionQueue", test_queue_url);
     try environment.put("completionQueue", test_queue_url);
@@ -807,7 +807,7 @@ test "POST routes names exactly and rejects reserved and unmapped names" {
 }
 
 test "POST rejects empty and oversized queue mappings before persistence" {
-    const token = try lambda_auth.testing.issue_token(std.testing.allocator, .{
+    const token = try bearer_auth.testing.issue_token(std.testing.allocator, .{
         .seed_byte = 0x63,
         .now = 1000,
         .ttl_seconds = 60,
@@ -830,7 +830,7 @@ test "POST rejects empty and oversized queue mappings before persistence" {
     for (invalid_urls) |queue_url| {
         var environment = std.process.Environ.Map.init(std.testing.allocator);
         defer environment.deinit();
-        try lambda_auth.testing.put_public_key(&environment, 0x63);
+        try bearer_auth.testing.put_public_key(&environment, 0x63);
         try environment.put("TigerBeetleQueue", queue_url);
         var fake: FakeIntake = .{};
         var response = handle_http(
@@ -838,7 +838,7 @@ test "POST rejects empty and oversized queue mappings before persistence" {
             &fixture.request,
             &environment,
             IntakeAdapter.init(&fake),
-            lambda_auth.testing.timestamp(1000),
+            bearer_auth.testing.timestamp(1000),
             .{},
         );
         defer response.deinit();
@@ -872,19 +872,19 @@ test "generic HTTP submission authenticates before method and deferred body acce
     };
     var environment = std.process.Environ.Map.init(std.testing.allocator);
     defer environment.deinit();
-    try lambda_auth.testing.put_public_key(&environment, 0x42);
+    try bearer_auth.testing.put_public_key(&environment, 0x42);
     var fake: FakeIntake = .{};
     var unauthorized = handle_http(
         std.testing.allocator,
         &request,
         &environment,
         IntakeAdapter.init(&fake),
-        lambda_auth.testing.timestamp(1000),
+        bearer_auth.testing.timestamp(1000),
         .{},
     );
     defer unauthorized.deinit();
     try std.testing.expectEqual(.unauthorized, unauthorized.status);
-    const token = try lambda_auth.testing.issue_token(std.testing.allocator, .{
+    const token = try bearer_auth.testing.issue_token(std.testing.allocator, .{
         .seed_byte = 0x42,
         .now = 1000,
         .ttl_seconds = 60,
@@ -898,7 +898,7 @@ test "generic HTTP submission authenticates before method and deferred body acce
         &request,
         &environment,
         IntakeAdapter.init(&fake),
-        lambda_auth.testing.timestamp(1000),
+        bearer_auth.testing.timestamp(1000),
         .{},
     );
     defer unsupported.deinit();
@@ -912,7 +912,7 @@ test "generic HTTP submission authenticates before method and deferred body acce
         &request,
         &environment,
         IntakeAdapter.init(&fake),
-        lambda_auth.testing.timestamp(1000),
+        bearer_auth.testing.timestamp(1000),
         .{},
     );
     defer accepted.deinit();
@@ -947,7 +947,7 @@ test "AWS encoding retains an owned HTTP response and sanitizes allocation failu
 }
 
 test "authenticated POST persists and queues SUBMITTED then returns without its body" {
-    const token = try lambda_auth.testing.issue_token(std.testing.allocator, .{
+    const token = try bearer_auth.testing.issue_token(std.testing.allocator, .{
         .seed_byte = 0x42,
         .now = 1_700_000_000,
         .ttl_seconds = 60,
@@ -955,7 +955,7 @@ test "authenticated POST persists and queues SUBMITTED then returns without its 
     defer std.testing.allocator.free(token);
     var environment = std.process.Environ.Map.init(std.testing.allocator);
     defer environment.deinit();
-    try lambda_auth.testing.put_public_key(&environment, 0x42);
+    try bearer_auth.testing.put_public_key(&environment, 0x42);
     try put_test_queue_url(&environment, "echo");
 
     const inputs = [_][]const u8{
@@ -1028,7 +1028,7 @@ test "authenticated POST persists and queues SUBMITTED then returns without its 
 }
 
 test "POST queues every JSON body variant as exact minimal Processor Message JSON" {
-    const token = try lambda_auth.testing.issue_token(std.testing.allocator, .{
+    const token = try bearer_auth.testing.issue_token(std.testing.allocator, .{
         .seed_byte = 0x51,
         .now = 1_700_000_000,
         .ttl_seconds = 60,
@@ -1036,7 +1036,7 @@ test "POST queues every JSON body variant as exact minimal Processor Message JSO
     defer std.testing.allocator.free(token);
     var environment = std.process.Environ.Map.init(std.testing.allocator);
     defer environment.deinit();
-    try lambda_auth.testing.put_public_key(&environment, 0x51);
+    try bearer_auth.testing.put_public_key(&environment, 0x51);
     try put_test_queue_url(&environment, "variants");
 
     const bodies = [_][]const u8{ "null", "false", "42", "\"text\"", "[1]", "{\"a\":1}" };
@@ -1071,7 +1071,7 @@ test "POST queues every JSON body variant as exact minimal Processor Message JSO
             &fixture.request,
             &environment,
             IntakeAdapter.init(&fake),
-            lambda_auth.testing.timestamp(1_700_000_000),
+            bearer_auth.testing.timestamp(1_700_000_000),
             .{},
         );
         defer response.deinit();
@@ -1086,10 +1086,10 @@ test "POST queues every JSON body variant as exact minimal Processor Message JSO
 test "POST derives tenant and hash from distinct bounded verified subjects" {
     var environment = std.process.Environ.Map.init(std.testing.allocator);
     defer environment.deinit();
-    try lambda_auth.testing.put_public_key(&environment, 0x49);
+    try bearer_auth.testing.put_public_key(&environment, 0x49);
     try put_test_queue_url(&environment, "echo");
     const subjects = [_][]const u8{
-        &@as([lambda_auth.subject_size_max]u8, @splat('a')),
+        &@as([bearer_auth.subject_size_max]u8, @splat('a')),
         "tenant-b",
         "github:42",
     };
@@ -1099,7 +1099,7 @@ test "POST derives tenant and hash from distinct bounded verified subjects" {
     var hashes: [subjects.len][32]u8 = undefined;
 
     for (subjects, 0..) |subject, index| {
-        const token = try lambda_auth.testing.issue_token(std.testing.allocator, .{
+        const token = try bearer_auth.testing.issue_token(std.testing.allocator, .{
             .seed_byte = 0x49,
             .subject = subject,
             .now = 1000,
@@ -1120,7 +1120,7 @@ test "POST derives tenant and hash from distinct bounded verified subjects" {
             &fixture.request,
             &environment,
             IntakeAdapter.init(&fake),
-            lambda_auth.testing.timestamp(1000),
+            bearer_auth.testing.timestamp(1000),
             .{},
         );
         defer response.deinit();
@@ -1151,7 +1151,7 @@ test "POST derives tenant and hash from distinct bounded verified subjects" {
 test "matching SUBMITTED POST requeues and returns the stored snapshot" {
     const tenant = "github:42";
     const body = "{\"message\":\"hello\",\"count\":2}";
-    const token = try lambda_auth.testing.issue_token(std.testing.allocator, .{
+    const token = try bearer_auth.testing.issue_token(std.testing.allocator, .{
         .seed_byte = 0x52,
         .subject = tenant,
         .now = 1_700_000_500,
@@ -1160,7 +1160,7 @@ test "matching SUBMITTED POST requeues and returns the stored snapshot" {
     defer std.testing.allocator.free(token);
     var environment = std.process.Environ.Map.init(std.testing.allocator);
     defer environment.deinit();
-    try lambda_auth.testing.put_public_key(&environment, 0x52);
+    try bearer_auth.testing.put_public_key(&environment, 0x52);
     try put_test_queue_url(&environment, "echo");
     const input =
         "{\"id\":\"00112233-4455-6677-8899-aabbccddeeff\"," ++
@@ -1198,7 +1198,7 @@ test "matching SUBMITTED POST requeues and returns the stored snapshot" {
         &fixture.request,
         &environment,
         IntakeAdapter.init(&fake),
-        lambda_auth.testing.timestamp(1_700_000_500),
+        bearer_auth.testing.timestamp(1_700_000_500),
         .{},
     );
     defer response.deinit();
@@ -1217,7 +1217,7 @@ test "matching SUBMITTED POST requeues and returns the stored snapshot" {
 test "matching POST retry returns the latest stored persistent view" {
     var result_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer result_arena.deinit();
-    const token = try lambda_auth.testing.issue_token(std.testing.allocator, .{
+    const token = try bearer_auth.testing.issue_token(std.testing.allocator, .{
         .seed_byte = 0x45,
         .now = 1_700_000_000,
         .ttl_seconds = 60,
@@ -1225,7 +1225,7 @@ test "matching POST retry returns the latest stored persistent view" {
     defer std.testing.allocator.free(token);
     var environment = std.process.Environ.Map.init(std.testing.allocator);
     defer environment.deinit();
-    try lambda_auth.testing.put_public_key(&environment, 0x45);
+    try bearer_auth.testing.put_public_key(&environment, 0x45);
     try put_test_queue_url(&environment, "echo");
 
     var expected_hash: [32]u8 = undefined;
@@ -1268,7 +1268,7 @@ test "matching POST retry returns the latest stored persistent view" {
         &fixture.request,
         &environment,
         IntakeAdapter.init(&fake),
-        lambda_auth.testing.timestamp(1_700_000_000),
+        bearer_auth.testing.timestamp(1_700_000_000),
         .{},
     );
     defer response.deinit();
@@ -1293,7 +1293,7 @@ test "matching submitted POST retry publishes the current verified Processor Gra
     const allocator = arena.allocator();
     var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
-    try lambda_auth.testing.put_public_key(&environment, 0x54);
+    try bearer_auth.testing.put_public_key(&environment, 0x54);
     try put_test_queue_url(&environment, "SeatReservation");
 
     const input = "{\"id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"name\":\"SeatReservation\",\"body\":{}}";
@@ -1306,7 +1306,7 @@ test "matching submitted POST retry publishes the current verified Processor Gra
         const grants = try std.json.parseFromSliceLeaky(std.json.Value, allocator, case.grants, .{
             .parse_numbers = false,
         });
-        const token = try lambda_auth.testing.issue_token(allocator, .{
+        const token = try bearer_auth.testing.issue_token(allocator, .{
             .seed_byte = 0x54,
             .now = case.now,
             .ttl_seconds = 60,
@@ -1325,7 +1325,7 @@ test "matching submitted POST retry publishes the current verified Processor Gra
             &fixture.request,
             &environment,
             IntakeAdapter.init(&fake),
-            lambda_auth.testing.timestamp(case.now),
+            bearer_auth.testing.timestamp(case.now),
             .{},
         );
         defer response.deinit();
@@ -1358,7 +1358,7 @@ test "matching submitted POST retry publishes the current verified Processor Gra
 }
 
 test "matching POST with every completed outcome returns without enqueueing" {
-    const token = try lambda_auth.testing.issue_token(std.testing.allocator, .{
+    const token = try bearer_auth.testing.issue_token(std.testing.allocator, .{
         .seed_byte = 0x53,
         .now = 1_700_000_000,
         .ttl_seconds = 60,
@@ -1367,7 +1367,7 @@ test "matching POST with every completed outcome returns without enqueueing" {
     defer std.testing.allocator.free(token);
     var environment = std.process.Environ.Map.init(std.testing.allocator);
     defer environment.deinit();
-    try lambda_auth.testing.put_public_key(&environment, 0x53);
+    try bearer_auth.testing.put_public_key(&environment, 0x53);
     try put_test_queue_url(&environment, "echo");
     const input =
         "{\"id\":\"00112233-4455-6677-8899-aabbccddeeff\"," ++
@@ -1407,7 +1407,7 @@ test "matching POST with every completed outcome returns without enqueueing" {
             &fixture.request,
             &environment,
             IntakeAdapter.init(&fake),
-            lambda_auth.testing.timestamp(1_700_000_000),
+            bearer_auth.testing.timestamp(1_700_000_000),
             .{},
         );
         defer response.deinit();
@@ -1422,7 +1422,7 @@ test "matching POST with every completed outcome returns without enqueueing" {
 }
 
 test "POST conflict returns only the static conflict response" {
-    const token = try lambda_auth.testing.issue_token(std.testing.allocator, .{
+    const token = try bearer_auth.testing.issue_token(std.testing.allocator, .{
         .seed_byte = 0x46,
         .now = 1000,
         .ttl_seconds = 60,
@@ -1430,7 +1430,7 @@ test "POST conflict returns only the static conflict response" {
     defer std.testing.allocator.free(token);
     var environment = std.process.Environ.Map.init(std.testing.allocator);
     defer environment.deinit();
-    try lambda_auth.testing.put_public_key(&environment, 0x46);
+    try bearer_auth.testing.put_public_key(&environment, 0x46);
     try put_test_queue_url(&environment, "conflict-marker");
     var fake = FakeIntake{ .create_error = error.OperationConflict };
     var fixture = try http_test.Request.init(std.testing.allocator, .{
@@ -1447,7 +1447,7 @@ test "POST conflict returns only the static conflict response" {
         &fixture.request,
         &environment,
         IntakeAdapter.init(&fake),
-        lambda_auth.testing.timestamp(1000),
+        bearer_auth.testing.timestamp(1000),
         .{},
     );
     defer response.deinit();
@@ -1462,7 +1462,7 @@ test "POST conflict returns only the static conflict response" {
 }
 
 test "POST persistence failures return only the static internal error" {
-    const token = try lambda_auth.testing.issue_token(std.testing.allocator, .{
+    const token = try bearer_auth.testing.issue_token(std.testing.allocator, .{
         .seed_byte = 0x47,
         .now = 1000,
         .ttl_seconds = 60,
@@ -1470,7 +1470,7 @@ test "POST persistence failures return only the static internal error" {
     defer std.testing.allocator.free(token);
     var environment = std.process.Environ.Map.init(std.testing.allocator);
     defer environment.deinit();
-    try lambda_auth.testing.put_public_key(&environment, 0x47);
+    try bearer_auth.testing.put_public_key(&environment, 0x47);
     try put_test_queue_url(&environment, "failure-marker");
     var fixture = try http_test.Request.init(std.testing.allocator, .{
         .method = .POST,
@@ -1495,7 +1495,7 @@ test "POST persistence failures return only the static internal error" {
             &fixture.request,
             &environment,
             IntakeAdapter.init(&fake),
-            lambda_auth.testing.timestamp(1000),
+            bearer_auth.testing.timestamp(1000),
             .{},
         );
         defer response.deinit();
@@ -1511,7 +1511,7 @@ test "POST persistence failures return only the static internal error" {
 }
 
 test "SQS failure leaves SUBMITTED unchanged and a matching POST can requeue" {
-    const token = try lambda_auth.testing.issue_token(std.testing.allocator, .{
+    const token = try bearer_auth.testing.issue_token(std.testing.allocator, .{
         .seed_byte = 0x50,
         .now = 1000,
         .ttl_seconds = 60,
@@ -1519,7 +1519,7 @@ test "SQS failure leaves SUBMITTED unchanged and a matching POST can requeue" {
     defer std.testing.allocator.free(token);
     var environment = std.process.Environ.Map.init(std.testing.allocator);
     defer environment.deinit();
-    try lambda_auth.testing.put_public_key(&environment, 0x50);
+    try bearer_auth.testing.put_public_key(&environment, 0x50);
     try put_test_queue_url(&environment, "queue-failure-marker");
     var fixture = try http_test.Request.init(std.testing.allocator, .{
         .method = .POST,
@@ -1539,7 +1539,7 @@ test "SQS failure leaves SUBMITTED unchanged and a matching POST can requeue" {
             &fixture.request,
             &environment,
             IntakeAdapter.init(&fake),
-            lambda_auth.testing.timestamp(1000),
+            bearer_auth.testing.timestamp(1000),
             .{},
         );
         defer failed.deinit();
@@ -1562,7 +1562,7 @@ test "SQS failure leaves SUBMITTED unchanged and a matching POST can requeue" {
         &fixture.request,
         &environment,
         IntakeAdapter.init(&fake),
-        lambda_auth.testing.timestamp(1001),
+        bearer_auth.testing.timestamp(1001),
         .{},
     );
     defer retried.deinit();
@@ -1573,7 +1573,7 @@ test "SQS failure leaves SUBMITTED unchanged and a matching POST can requeue" {
 }
 
 test "warm invocations reuse one adapter without retaining request data" {
-    const token = try lambda_auth.testing.issue_token(std.testing.allocator, .{
+    const token = try bearer_auth.testing.issue_token(std.testing.allocator, .{
         .seed_byte = 0x48,
         .now = 1000,
         .ttl_seconds = 60,
@@ -1581,7 +1581,7 @@ test "warm invocations reuse one adapter without retaining request data" {
     defer std.testing.allocator.free(token);
     var environment = std.process.Environ.Map.init(std.testing.allocator);
     defer environment.deinit();
-    try lambda_auth.testing.put_public_key(&environment, 0x48);
+    try bearer_auth.testing.put_public_key(&environment, 0x48);
     try put_test_queue_url(&environment, "first-operation");
     try put_test_queue_url(&environment, "second-operation");
     var fake: FakeIntake = .{};
@@ -1610,7 +1610,7 @@ test "warm invocations reuse one adapter without retaining request data" {
             event,
             &environment,
             intake,
-            lambda_auth.testing.timestamp(1000 + @as(i64, @intCast(index))),
+            bearer_auth.testing.timestamp(1000 + @as(i64, @intCast(index))),
         );
         if (index == 0) {
             try expectContains(response, "first-operation");
@@ -1626,7 +1626,7 @@ test "warm invocations reuse one adapter without retaining request data" {
 }
 
 test "authenticated POST rejects missing and invalid operation JSON" {
-    const token = try lambda_auth.testing.issue_token(std.testing.allocator, .{
+    const token = try bearer_auth.testing.issue_token(std.testing.allocator, .{
         .seed_byte = 0x43,
         .now = 1000,
         .ttl_seconds = 60,
@@ -1634,7 +1634,7 @@ test "authenticated POST rejects missing and invalid operation JSON" {
     defer std.testing.allocator.free(token);
     var environment = std.process.Environ.Map.init(std.testing.allocator);
     defer environment.deinit();
-    try lambda_auth.testing.put_public_key(&environment, 0x43);
+    try bearer_auth.testing.put_public_key(&environment, 0x43);
     var fake: FakeIntake = .{};
 
     const invalid_inputs = [_]?[]const u8{
@@ -1664,7 +1664,7 @@ test "authenticated POST rejects missing and invalid operation JSON" {
             &fixture.request,
             &environment,
             IntakeAdapter.init(&fake),
-            lambda_auth.testing.timestamp(1000),
+            bearer_auth.testing.timestamp(1000),
             .{},
         );
         defer response.deinit();
@@ -1681,7 +1681,7 @@ test "authenticated POST rejects missing and invalid operation JSON" {
 }
 
 test "authentication precedes method routing" {
-    const token = try lambda_auth.testing.issue_token(std.testing.allocator, .{
+    const token = try bearer_auth.testing.issue_token(std.testing.allocator, .{
         .seed_byte = 0x44,
         .now = 1000,
         .ttl_seconds = 60,
@@ -1689,7 +1689,7 @@ test "authentication precedes method routing" {
     defer std.testing.allocator.free(token);
     var environment = std.process.Environ.Map.init(std.testing.allocator);
     defer environment.deinit();
-    try lambda_auth.testing.put_public_key(&environment, 0x44);
+    try bearer_auth.testing.put_public_key(&environment, 0x44);
     var fake: FakeIntake = .{};
 
     const unsupported_event = try test_authorization_request_event(
@@ -1816,26 +1816,26 @@ test "missing and malformed credentials return a Bearer challenge" {
 }
 
 test "wrong, expired, and legacy tokens return a sanitized unauthorized response" {
-    const wrong_token = try lambda_auth.testing.issue_token(std.testing.allocator, .{
+    const wrong_token = try bearer_auth.testing.issue_token(std.testing.allocator, .{
         .seed_byte = 0x52,
         .now = 1000,
         .ttl_seconds = 60,
     });
     defer std.testing.allocator.free(wrong_token);
-    const expired_token = try lambda_auth.testing.issue_token(std.testing.allocator, .{
+    const expired_token = try bearer_auth.testing.issue_token(std.testing.allocator, .{
         .seed_byte = 0x51,
         .now = 1000,
         .ttl_seconds = 1,
     });
     defer std.testing.allocator.free(expired_token);
-    const legacy_token = try lambda_auth.testing.sign_token(
+    const legacy_token = try bearer_auth.testing.sign_token(
         0x51,
         "{\"sub\":\"lambda-test-user\",\"exp\":1100}",
     );
     defer std.testing.allocator.free(legacy_token);
     var environment = std.process.Environ.Map.init(std.testing.allocator);
     defer environment.deinit();
-    try lambda_auth.testing.put_public_key(&environment, 0x51);
+    try bearer_auth.testing.put_public_key(&environment, 0x51);
     try put_test_queue_url(&environment, "echo");
     var fake: FakeIntake = .{};
 
@@ -1868,7 +1868,7 @@ test "wrong, expired, and legacy tokens return a sanitized unauthorized response
 
 test "Intake checks fractional token expiry and stores Operation times in seconds" {
     const allocator = std.testing.allocator;
-    const token = try lambda_auth.testing.sign_token(
+    const token = try bearer_auth.testing.sign_token(
         0x54,
         "{\"sub\":\"lambda-test-user\",\"exp\":\"1969-12-31T23:46:40.125-00:30\"}",
     );
@@ -1881,7 +1881,7 @@ test "Intake checks fractional token expiry and stores Operation times in second
     defer allocator.free(event);
     var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
-    try lambda_auth.testing.put_public_key(&environment, 0x54);
+    try bearer_auth.testing.put_public_key(&environment, 0x54);
     try put_test_queue_url(&environment, "echo");
     var fake: FakeIntake = .{};
     const intake = IntakeAdapter.init(&fake);
@@ -1913,7 +1913,7 @@ test "Intake checks fractional token expiry and stores Operation times in second
 }
 
 test "missing and invalid public key configuration return sanitized errors" {
-    const token = try lambda_auth.testing.issue_token(std.testing.allocator, .{
+    const token = try bearer_auth.testing.issue_token(std.testing.allocator, .{
         .seed_byte = 0x61,
         .now = 1000,
         .ttl_seconds = 60,
@@ -2106,7 +2106,7 @@ fn expectNotContains(haystack: []const u8, needle: []const u8) !void {
 
 test "public intake preserves the 4 KiB cap and rejects internal routing metadata" {
     const allocator = std.testing.allocator;
-    const token = try lambda_auth.testing.issue_token(allocator, .{
+    const token = try bearer_auth.testing.issue_token(allocator, .{
         .seed_byte = 0x43,
         .now = 1000,
         .ttl_seconds = 60,
@@ -2114,7 +2114,7 @@ test "public intake preserves the 4 KiB cap and rejects internal routing metadat
     defer allocator.free(token);
     var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
-    try lambda_auth.testing.put_public_key(&environment, 0x43);
+    try bearer_auth.testing.put_public_key(&environment, 0x43);
     try put_test_queue_url(&environment, "echo");
     const prefix = "{\"id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"name\":\"echo\",\"body\":";
     const cases = [_]struct { input: []const u8, accepted: bool }{
@@ -2140,7 +2140,7 @@ test "public intake preserves the 4 KiB cap and rejects internal routing metadat
             &fixture.request,
             &environment,
             IntakeAdapter.init(&fake),
-            lambda_auth.testing.timestamp(1000),
+            bearer_auth.testing.timestamp(1000),
             .{},
         );
         defer response.deinit();
@@ -2230,7 +2230,7 @@ test "runtime integration: authenticated intake persists and publishes through t
         "{\"id\":\"00112233-4455-6677-8899-aabbccddeeff\"," ++
         "\"name\":\"TigerBeetle\",\"body\":true}";
     // The private handler uses the runtime clock, so fixed-time tokens are invalid here.
-    const token = try lambda_auth.testing.issue_token(allocator, .{
+    const token = try bearer_auth.testing.issue_token(allocator, .{
         .seed_byte = 0x62,
         .now = std.Io.Clock.real.now(std.testing.io).toSeconds(),
         .ttl_seconds = 300,
@@ -2258,7 +2258,7 @@ test "runtime integration: authenticated intake persists and publishes through t
         .{ .request_id = "intake-invalid-base64", .payload = malformed },
         .{ .request_id = "intake-1", .invocation_id = "intake-attempt-1", .payload = event },
     });
-    try lambda_auth.testing.put_public_key(&fixture.tester.env_map, 0x62);
+    try bearer_auth.testing.put_public_key(&fixture.tester.env_map, 0x62);
     try fixture.tester.env_map.put("TigerBeetleQueue", test_queue_url);
     var fake: FakeIntake = .{};
     installRuntimeIntakeAdapter(IntakeAdapter.init(&fake));
@@ -2305,7 +2305,7 @@ test "runtime integration: authenticated intake persists and publishes through t
 
 test "named HTTP API routes and Function URL events submit equivalent plain and base64 input" {
     const allocator = std.testing.allocator;
-    const token = try lambda_auth.testing.issue_token(allocator, .{
+    const token = try bearer_auth.testing.issue_token(allocator, .{
         .seed_byte = 0x43,
         .now = 1000,
         .ttl_seconds = 60,
@@ -2313,7 +2313,7 @@ test "named HTTP API routes and Function URL events submit equivalent plain and 
     defer allocator.free(token);
     var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
-    try lambda_auth.testing.put_public_key(&environment, 0x43);
+    try bearer_auth.testing.put_public_key(&environment, 0x43);
     try put_test_queue_url(&environment, "echo");
     const input = "{\"id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"name\":\"echo\"," ++
         "\"body\": { \"message\" : \"hello\", \"count\": 2 }}";
@@ -2356,7 +2356,7 @@ test "named HTTP API routes and Function URL events submit equivalent plain and 
 
 test "transport body materialization is deferred beyond authentication and method rejection" {
     const allocator = std.testing.allocator;
-    const token = try lambda_auth.testing.issue_token(allocator, .{
+    const token = try bearer_auth.testing.issue_token(allocator, .{
         .seed_byte = 0x43,
         .now = 1000,
         .ttl_seconds = 60,
@@ -2364,7 +2364,7 @@ test "transport body materialization is deferred beyond authentication and metho
     defer allocator.free(token);
     var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
-    try lambda_auth.testing.put_public_key(&environment, 0x43);
+    try bearer_auth.testing.put_public_key(&environment, 0x43);
     for ([_]std.http.Method{ .POST, .GET }) |method| {
         const event = try http_test.aws_event(allocator, .{
             .method = method,
@@ -2385,7 +2385,7 @@ test "transport body materialization is deferred beyond authentication and metho
             &request,
             &environment,
             IntakeAdapter.init(&fake),
-            lambda_auth.testing.timestamp(1000),
+            bearer_auth.testing.timestamp(1000),
             .{},
         );
         defer response.deinit();
@@ -2399,7 +2399,7 @@ test "transport body materialization is deferred beyond authentication and metho
 
 test "base64 errors missing bodies and ambiguous credentials preserve rejection precedence" {
     const allocator = std.testing.allocator;
-    const token = try lambda_auth.testing.issue_token(allocator, .{
+    const token = try bearer_auth.testing.issue_token(allocator, .{
         .seed_byte = 0x43,
         .now = 1000,
         .ttl_seconds = 60,
@@ -2409,7 +2409,7 @@ test "base64 errors missing bodies and ambiguous credentials preserve rejection 
     defer allocator.free(combined);
     var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
-    try lambda_auth.testing.put_public_key(&environment, 0x43);
+    try bearer_auth.testing.put_public_key(&environment, 0x43);
     const cases = [_]struct {
         method: std.http.Method = .POST,
         token: ?[]const u8,
@@ -2455,7 +2455,7 @@ test "base64 errors missing bodies and ambiguous credentials preserve rejection 
 
 test "plain and base64 transport preserve serialized Operation Body bounds and validation" {
     const allocator = std.testing.allocator;
-    const token = try lambda_auth.testing.issue_token(allocator, .{
+    const token = try bearer_auth.testing.issue_token(allocator, .{
         .seed_byte = 0x43,
         .now = 1000,
         .ttl_seconds = 60,
@@ -2463,7 +2463,7 @@ test "plain and base64 transport preserve serialized Operation Body bounds and v
     defer allocator.free(token);
     var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
-    try lambda_auth.testing.put_public_key(&environment, 0x43);
+    try bearer_auth.testing.put_public_key(&environment, 0x43);
     try put_test_queue_url(&environment, "echo");
     const prefix = "{\"id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"name\":\"echo\",\"body\":";
     const escaped = std.mem.asBytes(&@as([682][6]u8, @splat("\\u0061".*)));
@@ -2544,7 +2544,7 @@ test "AWS adaptation releases allocations across parse decode and response encod
 
 test "AWS adaptation preserves duplicate decoded Authorization keys for rejection" {
     const allocator = std.testing.allocator;
-    const token = try lambda_auth.testing.issue_token(allocator, .{
+    const token = try bearer_auth.testing.issue_token(allocator, .{
         .seed_byte = 0x43,
         .now = 1000,
         .ttl_seconds = 60,
@@ -2552,7 +2552,7 @@ test "AWS adaptation preserves duplicate decoded Authorization keys for rejectio
     defer allocator.free(token);
     var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
-    try lambda_auth.testing.put_public_key(&environment, 0x43);
+    try bearer_auth.testing.put_public_key(&environment, 0x43);
     for ([_][]const u8{ "Authorization", "authorization", "\\u0041uthorization" }) |key| {
         const event = try std.fmt.allocPrint(
             allocator,

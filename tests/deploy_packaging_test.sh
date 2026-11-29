@@ -22,21 +22,59 @@ set -euo pipefail
 source "$1/repo/deploy.sh"
 MOCK_LOG="$1/calls.log"
 MOCK_PACKAGE_STATUS="$2"
+AUTH_ARN_CASE="${MOCK_AUTH_ARN_CASE:-explicit}"
 shift 2
 PASETO_PUBLIC_KEY=mock-public-key
+GITHUB_CLIENT_ID= GITHUB_CLIENT_SECRET_ARN= PASETO_SIGNING_KEY_SECRET_ARN=
+GITHUB_OAUTH_CALLBACK_URL= GITHUB_BROWSER_REDIRECT_URIS= OPERATIONS_BROWSER_ORIGINS=
+if [[ " $* " != *' --dev '* ]]; then
+    printf -v fixture_account '%012d' 0
+    GITHUB_CLIENT_ID=FixtureClient
+    GITHUB_CLIENT_SECRET_ARN="arn:aws:secretsmanager:$REGION:$fixture_account:secret:fixture-app-AbCd12"
+    PASETO_SIGNING_KEY_SECRET_ARN="arn:aws:secretsmanager:$REGION:$fixture_account:secret:fixture-key-DeFg34"
+    case "$AUTH_ARN_CASE" in
+        github-from-stack) GITHUB_CLIENT_SECRET_ARN= ;;
+        signing-from-stack) PASETO_SIGNING_KEY_SECRET_ARN= ;;
+        explicit) ;;
+        *) GITHUB_CLIENT_SECRET_ARN= PASETO_SIGNING_KEY_SECRET_ARN= ;;
+    esac
+fi
 LOCAL_AWS_LAMBDA_ROOT=../aws-lambda-zig
 export ZIG_GLOBAL_CACHE_DIR=inherited-global-cache
 
 need_command() { printf 'need:%s\n' "$1" >>"$MOCK_LOG"; }
-prepare_aws_sso_session() { :; }
-ensure_stack_not_in_progress() { :; }
-validate_existing_intake_name() { :; }
+prepare_aws_sso_session() { printf 'sso-ready\n' >>"$MOCK_LOG"; }
+ensure_stack_not_in_progress() { printf 'check-stack-status\n' >>"$MOCK_LOG"; }
+validate_existing_intake_name() { printf 'inspect-existing-intake\n' >>"$MOCK_LOG"; }
 invoke_deployment_controller() { :; }
 aws() {
     if [ "$1 $2" = 'cloudformation describe-stacks' ] &&
         [[ "$*" == *'SeatReservationCompletionProcessorName'*'AuthenticationFunctionName'* ]]; then
         printf 'inspect-development-functions\n' >>"$MOCK_LOG"
-        printf '2\t%s\n' "${MOCK_AUTHENTICATION_OUTPUT_COUNT:-0}"
+        printf '2\t%s\n' "${MOCK_AUTHENTICATION_OUTPUT_COUNT:-1}"
+        return
+    fi
+    if [ "$1 $2" = 'cloudformation describe-stacks' ] &&
+        [[ "$*" == *GitHubClientSecretArn*PasetoSigningKeySecretArn* ]]; then
+        grep -Fxq sso-ready "$MOCK_LOG" || exit 92
+        [[ "$*" == *'--stack-name arn-fixture '* && "$*" == *'--profile arn-profile '* &&
+            "$*" == *'--region us-west-2'* ]] || exit 93
+        printf 'inspect-authentication-arns\n' >>"$MOCK_LOG"
+        local prefix="arn:aws:secretsmanager:$REGION:$fixture_account:secret"
+        case "$AUTH_ARN_CASE" in
+            missing-stack | dry-run-missing-stack)
+                printf 'Stack with id arn-fixture does not exist\n' >&2; return 1 ;;
+            denied) printf 'AccessDenied: fixture-private-diagnostic\n' >&2; return 1 ;;
+            missing-parameter)
+                printf '[{"ParameterKey":"GitHubClientSecretArn","ParameterValue":"%s:stack-app-AbCd12"}]\n' "$prefix"
+                return ;;
+            wrong-region)
+                printf '[{"ParameterKey":"GitHubClientSecretArn","ParameterValue":"%s:stack-app-AbCd12"},{"ParameterKey":"PasetoSigningKeySecretArn","ParameterValue":"%s:stack-key-DeFg34"}]\n' \
+                    "$prefix" "${prefix/$REGION/ca-central-1}"
+                return ;;
+        esac
+        printf '[{"ParameterKey":"PasetoSigningKeySecretArn","ParameterValue":"%s:stack-key-DeFg34"},{"ParameterKey":"GitHubClientSecretArn","ParameterValue":"%s:stack-app-AbCd12"}]\n' \
+            "$prefix" "$prefix"
         return
     fi
     printf 'unexpected AWS call\n' >&2
@@ -89,6 +127,9 @@ sam() {
     [ "$1" != sync ] || exit 0
 }
 deploy_stack_and_resolve_controller_outputs() {
+    build_sam_parameter_overrides
+    printf '%s\n' "${SAM_PARAMETER_OVERRIDES[@]}" |
+        grep -E '^(GitHubClientSecretArn|PasetoSigningKeySecretArn)=' >>"$MOCK_LOG"
     printf 'deploy\n' >>"$MOCK_LOG"
     exit 0
 }
@@ -152,6 +193,8 @@ for mode in full dev; do
             if [ "$dry_run" = yes ]; then
                 [[ "$calls" != *'sam:sync '* && "$calls" != *$'\ndeploy' ]] ||
                     fail_test "dry run attempted deployment"
+                [[ "$calls" != *sso-ready* && "$calls" != *inspect-authentication-arns* ]] ||
+                    fail_test 'dry run with complete inputs contacted AWS'
             elif [ "$mode" = dev ]; then
                 [[ "$calls" == *'sam:sync '* ]] || fail_test "development mode skipped sync"
             else
@@ -159,6 +202,63 @@ for mode in full dev; do
             fi
         done
     done
+done
+
+for auth_arn_case in explicit stack github-from-stack signing-from-stack \
+    missing-stack missing-parameter wrong-region denied dry-run dry-run-missing-stack; do
+    : >"$TEST_TMP_DIR/calls.log"
+    arn_args=(--no-url-check --stack-name arn-fixture --profile arn-profile --region us-west-2)
+    case "$auth_arn_case" in dry-run*) arn_args+=(--dry-run) ;; esac
+    status=0
+    REGION=us-west-2 MOCK_AUTH_ARN_CASE="$auth_arn_case" \
+        bash "$TEST_TMP_DIR/driver.sh" "$TEST_TMP_DIR" 0 "${arn_args[@]}" \
+        >"$TEST_TMP_DIR/output.log" 2>&1 || status=$?
+    calls="$(cat "$TEST_TMP_DIR/calls.log")"
+    case "$auth_arn_case" in
+        explicit)
+            [[ "$calls" != *inspect-authentication-arns* ]] || fail_test 'unexpected stack ARN lookup' ;;
+        *)
+            [ "$(grep -Fxc inspect-authentication-arns "$TEST_TMP_DIR/calls.log")" -eq 1 ] ||
+                fail_test "$auth_arn_case: expected one stack ARN lookup" ;;
+    esac
+    case "$auth_arn_case" in
+        dry-run*)
+            [[ "$calls" != *check-stack-status* && "$calls" != *inspect-existing-intake* &&
+                "$calls" != *'sam:sync '* && "$calls" != *$'\ndeploy' ]] ||
+                fail_test "$auth_arn_case: reached a live deployment step" ;;
+    esac
+    case "$auth_arn_case" in
+        missing-stack | dry-run-missing-stack) expected='GITHUB_CLIENT_SECRET_ARN must be a complete' ;;
+        missing-parameter | wrong-region) expected='PASETO_SIGNING_KEY_SECRET_ARN must be a complete' ;;
+        denied) expected='could not read authentication secret ARN references from stack' ;;
+        *) expected='' ;;
+    esac
+    if [ -n "$expected" ]; then
+        [ "$status" -ne 0 ] && [[ "$calls" != *'zig:build '* ]] ||
+            fail_test "$auth_arn_case: invalid configuration reached packaging"
+        grep -Fq "$expected" "$TEST_TMP_DIR/output.log" || fail_test "$auth_arn_case: missing diagnostic"
+        if grep -Fq 'fixture-private-diagnostic' "$TEST_TMP_DIR/output.log"; then
+            fail_test "$auth_arn_case: exposed raw AWS diagnostic"
+        fi
+        continue
+    fi
+    [ "$status" -eq 0 ] || fail_test "$auth_arn_case: deployment failed"
+    if [ "$auth_arn_case" = dry-run ]; then
+        [[ "$calls" == *'zig:build package '* && "$calls" == *'sam:validate --lint '* ]] ||
+            fail_test 'dry run with stack ARNs skipped packaging or validation'
+        continue
+    fi
+    github_name=stack-app
+    signing_name=stack-key
+    case "$auth_arn_case" in
+        explicit) github_name=fixture-app; signing_name=fixture-key ;;
+        github-from-stack) signing_name=fixture-key ;;
+        signing-from-stack) github_name=fixture-app ;;
+    esac
+    grep -Eq "^GitHubClientSecretArn=arn:aws:secretsmanager:us-west-2:[0-9]{12}:secret:$github_name-AbCd12$" \
+        "$TEST_TMP_DIR/calls.log" || fail_test "$auth_arn_case: wrong GitHub ARN override"
+    grep -Eq "^PasetoSigningKeySecretArn=arn:aws:secretsmanager:us-west-2:[0-9]{12}:secret:$signing_name-DeFg34$" \
+        "$TEST_TMP_DIR/calls.log" || fail_test "$auth_arn_case: wrong PASETO ARN override"
 done
 
 for authentication_output_count in 0 1 2; do
@@ -170,9 +270,11 @@ for authentication_output_count in 0 1 2; do
     calls="$(cat "$TEST_TMP_DIR/calls.log")"
     [[ "$calls" == *inspect-development-functions* ]] ||
         fail_test 'code update skipped deployed function discovery'
-    if [ "$authentication_output_count" -eq 2 ]; then
-        [ "$status" -eq 1 ] && [[ "$calls" != *'sam:sync '* ]] ||
-            fail_test 'ambiguous authentication outputs reached code update'
+    if [ "$authentication_output_count" -ne 1 ]; then
+        [ "$status" -eq 1 ] && [[ "$calls" != *'zig:build '* && "$calls" != *'sam:sync '* ]] ||
+            fail_test 'missing or ambiguous authentication outputs reached code update'
+        grep -Fq 'requires a full deployment with the Authentication Lambda' "$TEST_TMP_DIR/output.log" ||
+            fail_test 'code update did not report the required Authentication Lambda'
         continue
     fi
     [ "$status" -eq 0 ] || {
@@ -183,9 +285,7 @@ for authentication_output_count in 0 1 2; do
     expected='--resource-id IntakeFunction --resource-id QueryFunction'
     expected+=' --resource-id TigerBeetleProcessor --resource-id TigerBeetleCompletionProcessor'
     expected+=' --resource-id SeatReservationProcessor --resource-id SeatReservationCompletionProcessor'
-    if [ "$authentication_output_count" -eq 1 ]; then
-        expected+=' --resource-id AuthenticationFunction'
-    fi
+    expected+=' --resource-id AuthenticationFunction'
     [ "$resource_ids" = "$expected" ] ||
         fail_test "code update selected the wrong function set: $resource_ids"
 done
