@@ -263,6 +263,8 @@ fn process_record(
     trace.record.stage = "finalization";
     const outcome = if (message.body == .object and message.body.object.contains("code"))
         complete_local(arena, &message, options, trace, backend)
+    else if (message.body == .object and message.body.object.contains("type"))
+        complete_event_details(arena, &message, options, trace, backend)
     else
         complete_native(arena, &message, options, trace, backend);
     const summary = outcome catch |err| {
@@ -272,6 +274,7 @@ fn process_record(
             error.InvalidItem,
             error.EventConflict,
             error.InvalidLocalFailure,
+            error.InvalidEventDetails,
             error.InconsistentOperation,
             => {
                 trace.finish(.ERROR, trace.record.stage, "acknowledged_invalid", @errorName(err));
@@ -307,27 +310,52 @@ fn complete_local(
     backend: anytype,
 ) !events.Finalization {
     trace.record.stage = "local_validate";
-    const code = seat.local_failure(&message.body) catch return error.InvalidLocalFailure;
-    trace.record.stage = "result_encode";
-    const result_json = try seat.encode_result(arena, &.{ .failure = code });
-    return finalize_operation(arena, message, result_json, options, trace, backend);
+    _ = seat.local_failure(&message.body) catch return error.InvalidLocalFailure;
+    const result: operation.Completion = .{ .failure = message.body };
+    return finalize_operation(arena, message, &result, options, trace, backend);
+}
+
+fn complete_event_details(
+    arena: Allocator,
+    message: *const messages.Message,
+    options: *const Options,
+    trace: *logging.Context,
+    backend: anytype,
+) !events.Finalization {
+    trace.record.stage = "local_validate";
+    if (message.processor_grants != .null) return error.InvalidEventDetails;
+    const command = seat.command_from_value(arena, &message.context) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        return error.InvalidEventDetails;
+    };
+    if (command != .get_event) return error.InvalidEventDetails;
+    seat.exact_fields(&message.body, &.{ "type", "payload" }) catch
+        return error.InvalidEventDetails;
+    const result_type = seat.string_value(message.body.object.get("type").?) catch
+        return error.InvalidEventDetails;
+    if (!std.mem.eql(u8, result_type, "SUCCESS")) return error.InvalidEventDetails;
+    const payload = message.body.object.get("payload").?;
+    const event_id = seat.validate_get_event_payload(&payload) catch
+        return error.InvalidEventDetails;
+    if (event_id != command.get_event) return error.InvalidEventDetails;
+    const result: operation.Completion = .{ .success = payload };
+    return finalize_operation(arena, message, &result, options, trace, backend);
 }
 
 fn finalize_operation(
     arena: Allocator,
     message: *const messages.Message,
-    result_json: []const u8,
+    result: *const operation.Completion,
     options: *const Options,
     trace: *logging.Context,
     backend: anytype,
 ) !events.Finalization {
     trace.record.stage = "finalization_encode";
-    const result = try operation.parseCompletionJSON(arena, result_json);
     const update = try operations.seat_completion_update(
         arena,
         options.operations_table,
         &.{ .id = message.operation_id, .tenant = message.tenant },
-        &result,
+        result,
         options.now,
     );
     trace.record.stage = "persist";
@@ -335,7 +363,7 @@ fn finalize_operation(
         // A failed condition or lost response proves nothing without authoritative readback.
         return .{ .winner = true, .result = try read_winner(arena, options.operations_table, message, trace, backend) };
     };
-    return .{ .winner = false, .result = result };
+    return .{ .winner = false, .result = result.* };
 }
 
 fn complete_native(
@@ -351,6 +379,7 @@ fn complete_native(
         if (err == error.OutOfMemory) return err;
         return error.InvalidNativeEvidence;
     };
+    if (context.command == .get_event) return error.InvalidEventDetails;
     if (context.command != .create_event) {
         return complete_ready(arena, message, &context, options, trace, backend);
     }
@@ -414,7 +443,8 @@ fn complete_ready(
     };
     trace.record.stage = "result_encode";
     const result_json = try seat.encode_result(arena, &projected);
-    return finalize_operation(arena, message, result_json, options, trace, backend);
+    const result = try operation.parseCompletionJSON(arena, result_json);
+    return finalize_operation(arena, message, &result, options, trace, backend);
 }
 
 fn read_winner(
@@ -563,38 +593,425 @@ test "confirmation schema rejects unknown fields before metadata reads or ID gen
     try backend.expect_effects(.{ .send_attempts = 1, .published = 1 });
 }
 
-test "seat submission enforces reservation grants before Event lookup" {
+const get_event_id = "00000000-0000-0000-0000-000000000002";
+const get_event_body = "{\"command\":\"get_event\",\"event_id\":\"" ++ get_event_id ++ "\"}";
+const get_event_submission_options: submission.Options = .{
+    .events_table = "Events",
+    .native_queue = "native",
+    .completion_queue = "completion",
+};
+const get_event_completion_options: Options = .{ .operations_table = "Operations", .now = 2 };
+const seat_ack = "{\"batchItemFailures\":[]}";
+const get_event_retry = "{\"batchItemFailures\":[{\"itemIdentifier\":\"get-event\"}]}";
+
+fn submit_test_get_event(
+    arena: Allocator,
+    tenant: []const u8,
+    body: []const u8,
+    options: *const submission.Options,
+    backend: *test_support.Backend,
+) ![]const u8 {
+    const envelope = try messages.encode(arena, &.{
+        .operation_id = 1,
+        .tenant = tenant,
+        .body = try seat.parse_value(arena, body, operation.body_size_max),
+        .context = .null,
+    });
+    return submission.handle_invocation(
+        arena,
+        try test_support.sqs_event(arena, "get-event", envelope),
+        options,
+        backend,
+    );
+}
+
+test "get_event returns only public metadata for every owned Event state" {
+    for ([_]seat.EventState{ .creating, .ready, .failed }) |state| {
+        var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer storage.deinit();
+        const arena = storage.allocator();
+        var backend: test_support.Backend = .{
+            .allocator = arena,
+            .event = try test_support.ready_event(arena),
+        };
+        backend.event.event_id = 2;
+        backend.event.state = state;
+        var observer = logging.TestObserver.init(arena);
+        var options = get_event_submission_options;
+        options.logger = observer.logger();
+        try std.testing.expectEqualStrings(seat_ack, try submit_test_get_event(
+            arena,
+            "tenant-a",
+            get_event_body,
+            &options,
+            &backend,
+        ));
+
+        try std.testing.expectEqualStrings("completion", backend.outputs[0].queue);
+        const result = try handle_invocation(
+            arena,
+            try test_support.sqs_event(arena, "get-event", backend.outputs[0].body),
+            &get_event_completion_options,
+            &backend,
+        );
+        try std.testing.expectEqualStrings(seat_ack, result);
+        try std.testing.expectEqualStrings("get_event", observer.records.items[0].command.?);
+        try std.testing.expectEqualStrings("dispatched", observer.records.items[0].outcome);
+        try std.testing.expectEqualStrings("SUCCESS", observer.records.items[0].result_type.?);
+        try std.testing.expectEqualStrings("tenant-a", backend.writes[0].tenant);
+        try std.testing.expectEqualStrings("00000000-0000-0000-0000-000000000001", backend.writes[0].id);
+        const expected = try std.fmt.allocPrint(arena,
+            \\{{"type":"SUCCESS","payload":{{"event_id":"{s}","state":"{s}","timeout_seconds":30,"classes":{{"a":10,"b":5}}}}}}
+        , .{ get_event_id, @tagName(state) });
+        try std.testing.expectEqualStrings(expected, backend.writes[0].result);
+        try backend.expect_effects(.{
+            .event_reads = 1,
+            .send_attempts = 1,
+            .published = 1,
+            .update_attempts = 1,
+            .completed = 1,
+        });
+    }
+}
+
+test "get_event distinguishes neither a foreign cached Event nor a missing Event" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var backend: test_support.Backend = .{
+        .allocator = arena,
+        .event = try test_support.ready_event(arena),
+    };
+    backend.event.event_id = 2;
+    var ready_cache: events.ReadyCache = undefined;
+    try ready_cache.init(arena, events.ReadyCache.budget_bytes_max);
+    defer ready_cache.deinit();
+    try ready_cache.put(&backend.event);
+    var options = get_event_submission_options;
+    options.ready_cache = &ready_cache;
+
+    try std.testing.expectEqualStrings(seat_ack, try submit_test_get_event(
+        arena,
+        "tenant-a",
+        get_event_body,
+        &options,
+        &backend,
+    ));
+    try backend.expect_effects(.{ .send_attempts = 1, .published = 1 });
+    backend.event_read_key = .{ .tenant = "tenant-b", .event_id = 2 };
+    try std.testing.expectEqualStrings(seat_ack, try submit_test_get_event(
+        arena,
+        "tenant-b",
+        get_event_body,
+        &options,
+        &backend,
+    ));
+    backend.event_read_key = .{ .tenant = "tenant-b", .event_id = 3 };
+    const missing_body =
+        \\{"command":"get_event","event_id":"00000000-0000-0000-0000-000000000003"}
+    ;
+    try std.testing.expectEqualStrings(seat_ack, try submit_test_get_event(
+        arena,
+        "tenant-b",
+        missing_body,
+        &options,
+        &backend,
+    ));
+
+    for (backend.outputs[1..3]) |output| {
+        try std.testing.expectEqualStrings("completion", output.queue);
+        const completion = try messages.decode(arena, output.body);
+        try std.testing.expectEqualStrings("tenant-b", completion.tenant);
+        try std.testing.expectEqual(.event_unavailable, try seat.local_failure(&completion.body));
+    }
+    try backend.expect_effects(.{ .event_reads = 2, .send_attempts = 3, .published = 3 });
+}
+
+test "invalid get_event fields are rejected before Event lookup" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var backend: test_support.Backend = .{
+        .allocator = arena,
+        .event = try test_support.ready_event(arena),
+    };
+    const bodies = [_][]const u8{
+        "{\"command\":\"get_event\"}",
+        "{\"command\":\"get_event\",\"event_id\":1}",
+        "{\"command\":\"get_event\",\"event_id\":\"not-a-uuid\"}",
+        "{\"command\":\"get_event\",\"event_id\":\"" ++ get_event_id ++ "\",\"tenant\":\"tenant-b\"}",
+    };
+    for (bodies, 0..) |body, index| {
+        try std.testing.expectEqualStrings(seat_ack, try submit_test_get_event(
+            arena,
+            "tenant-a",
+            body,
+            &get_event_submission_options,
+            &backend,
+        ));
+        const output = backend.outputs[index];
+        try std.testing.expectEqualStrings("completion", output.queue);
+        const rejection = try messages.decode(arena, output.body);
+        try std.testing.expectEqual(.invalid_request, try seat.local_failure(&rejection.body));
+    }
+    try backend.expect_effects(.{ .send_attempts = bodies.len, .published = bodies.len });
+}
+
+test "get_event completion rejects malformed metadata and mismatched Context" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var backend: test_support.Backend = .{
+        .allocator = arena,
+        .event = try test_support.ready_event(arena),
+    };
+    const prefix = "{\"type\":\"SUCCESS\",\"payload\":{\"event_id\":\"" ++ get_event_id ++ "\",";
+    const details = "\"state\":\"ready\",\"timeout_seconds\":30,\"classes\":{\"a\":10}";
+    const cases = [_]struct { body: []const u8, context: []const u8 = get_event_body }{
+        .{ .body = prefix ++ details ++ ",\"ledger\":1001}}" },
+        .{ .body = prefix ++ "\"state\":\"unknown\",\"timeout_seconds\":30,\"classes\":{\"a\":10}}}" },
+        .{ .body = prefix ++ "\"state\":\"ready\",\"timeout_seconds\":0,\"classes\":{\"a\":10}}}" },
+        .{ .body = prefix ++ "\"state\":\"ready\",\"timeout_seconds\":30,\"classes\":{\"a\":0}}}" },
+        .{ .body = "{\"create_accounts\":[],\"create_transfers\":[],\"lookup_accounts\":[]}" },
+        .{
+            .body = prefix ++ details ++ "}}",
+            .context =
+            \\{"command":"get_event","event_id":"00000000-0000-0000-0000-000000000001"}
+            ,
+        },
+        .{
+            .body = prefix ++ details ++ "}}",
+            .context = "{\"command\":\"check_seats\",\"event_id\":\"" ++ get_event_id ++ "\"}",
+        },
+    };
+    for (cases) |case| {
+        const envelope = try messages.encode(arena, &.{
+            .operation_id = 1,
+            .tenant = "tenant-a",
+            .body = try seat.parse_value(arena, case.body, messages.body_size_max),
+            .context = try seat.parse_value(arena, case.context, messages.context_size_max),
+        });
+        const response = try handle_invocation(
+            arena,
+            try test_support.sqs_event(arena, "get-event", envelope),
+            &get_event_completion_options,
+            &backend,
+        );
+        try std.testing.expectEqualStrings(seat_ack, response);
+    }
+    try backend.expect_effects(.{ .report_attempts = cases.len, .reports = cases.len });
+}
+
+test "get_event retries effects and preserves a creating Result after readiness changes" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var backend: test_support.Backend = .{
+        .allocator = arena,
+        .event = try test_support.ready_event(arena),
+        .read_error = error.AWSFailure,
+        .fail_next_send = error.AWSFailure,
+    };
+    backend.event.event_id = 2;
+    backend.event.state = .creating;
+    try std.testing.expectEqualStrings(get_event_retry, try submit_test_get_event(
+        arena,
+        "tenant-a",
+        get_event_body,
+        &get_event_submission_options,
+        &backend,
+    ));
+    backend.read_error = null;
+    try std.testing.expectEqualStrings(get_event_retry, try submit_test_get_event(
+        arena,
+        "tenant-a",
+        get_event_body,
+        &get_event_submission_options,
+        &backend,
+    ));
+    try std.testing.expectEqualStrings(seat_ack, try submit_test_get_event(
+        arena,
+        "tenant-a",
+        get_event_body,
+        &get_event_submission_options,
+        &backend,
+    ));
+    const first = try test_support.sqs_event(arena, "get-event", backend.outputs[0].body);
+    backend.operation_item = try test_support.stored_operation(arena, null);
+    backend.fail_next_update = error.AWSFailure;
+    const options = &get_event_completion_options;
+    try std.testing.expectEqualStrings(get_event_retry, try handle_invocation(
+        arena,
+        first,
+        options,
+        &backend,
+    ));
+    try std.testing.expectEqualStrings(seat_ack, try handle_invocation(
+        arena,
+        first,
+        options,
+        &backend,
+    ));
+    const stored_result = backend.writes[0].result;
+    try std.testing.expect(std.mem.indexOf(u8, stored_result, "\"state\":\"creating\"") != null);
+
+    backend.operation_item = try test_support.stored_operation(arena, stored_result);
+    backend.event.state = .ready;
+    try std.testing.expectEqualStrings(seat_ack, try submit_test_get_event(
+        arena,
+        "tenant-a",
+        get_event_body,
+        &get_event_submission_options,
+        &backend,
+    ));
+    const second = try test_support.sqs_event(arena, "get-event", backend.outputs[1].body);
+    var observer = logging.TestObserver.init(arena);
+    var observed_options = get_event_completion_options;
+    observed_options.logger = observer.logger();
+    backend.fail_next_update = error.ConditionalCheckFailed;
+    try std.testing.expectEqualStrings(seat_ack, try handle_invocation(
+        arena,
+        second,
+        &observed_options,
+        &backend,
+    ));
+    try std.testing.expect(std.mem.indexOf(u8, backend.outputs[1].body, "\"state\":\"ready\"") != null);
+    try std.testing.expectEqualStrings("winner_observed", observer.records.items[0].outcome);
+    try backend.expect_effects(.{
+        .event_reads = 4,
+        .send_attempts = 3,
+        .published = 2,
+        .update_attempts = 3,
+        .completed = 1,
+        .operation_reads = 2,
+    });
+}
+
+test "seat submission enforces Processor Grants before tenant-scoped Event lookup" {
     const event_id = "00112233-4455-6677-8899-aabbccddeeff";
     const event_field = "\"event_id\":\"" ++ event_id ++ "\"";
     const reserve = "{\"command\":\"reserve_seats\"," ++ event_field ++
         ",\"class\":\"a\",\"quantity\":1}";
-    const grant_prefix = "{\"SeatReservation\":{\"command\":\"reserve_seat\",";
+    const grant_prefix = "{\"SeatReservation\":{\"commands\":[\"reserve_seats\"],";
     const matching_grant = grant_prefix ++ event_field ++ "}}";
+    const full_grant = "{\"SeatReservation\":{\"commands\":[" ++
+        "\"get_event\",\"check_seats\",\"reserve_seats\"]," ++ event_field ++ "}}";
+    const get_event = "{\"command\":\"get_event\"," ++ event_field ++ "}";
+    const get_event_grant_prefix = "{\"SeatReservation\":{\"commands\":[\"get_event\"],";
+    const get_event_grant = get_event_grant_prefix ++ event_field ++ "}}";
+    const check_seats = "{\"command\":\"check_seats\"," ++ event_field ++ "}";
+    const check_seats_grant_prefix = "{\"SeatReservation\":{\"commands\":[\"check_seats\"],";
+    const check_seats_grant = check_seats_grant_prefix ++ event_field ++ "}}";
     const cases = [_]struct {
         grant: []const u8 = matching_grant,
         body: []const u8 = reserve,
+        tenant: []const u8 = "tenant-a",
         event_state: seat.EventState = .ready,
         event_reads: usize = 0,
         failure: ?seat.FailureCode = .invalid_request,
+        native_command: ?std.meta.Tag(seat.Command) = null,
     }{
-        .{ .event_reads = 1, .failure = null },
-        .{ .grant = "null", .event_reads = 1, .failure = null },
+        .{ .event_reads = 1, .failure = null, .native_command = .reserve_seats },
+        .{ .grant = full_grant, .body = get_event, .event_reads = 1, .failure = null },
+        .{
+            .grant = full_grant,
+            .body = check_seats,
+            .event_reads = 1,
+            .failure = null,
+            .native_command = .check_seats,
+        },
+        .{ .grant = full_grant, .event_reads = 1, .failure = null, .native_command = .reserve_seats },
+        .{
+            .grant = "{\"SeatReservation\":{\"commands\":[\"reserve_seats\",\"reserve_seats\"]," ++
+                event_field ++ "}}",
+            .event_reads = 1,
+            .failure = null,
+            .native_command = .reserve_seats,
+        },
+        .{ .grant = "null", .event_reads = 1, .failure = null, .native_command = .reserve_seats },
         .{ .event_state = .creating, .event_reads = 1, .failure = .event_not_ready },
         .{ .grant = grant_prefix ++ "\"event_id\":\"00000000-0000-0000-0000-000000000002\"}}" },
         .{ .body = "{\"command\":\"create_event\",\"classes\":{\"a\":1},\"timeout_seconds\":30}" },
         .{ .body = "{\"command\":\"confirm_seats\"," ++ event_field ++ ",\"pending_id\":\"123\"}" },
-        .{ .body = "{\"command\":\"check_seats\"," ++ event_field ++ "}" },
+        .{ .body = check_seats },
+        .{ .body = get_event },
+        .{ .grant = get_event_grant },
+        .{ .grant = get_event_grant, .body = check_seats },
+        .{
+            .grant = get_event_grant_prefix ++
+                "\"event_id\":\"00000000-0000-0000-0000-000000000002\"}}",
+            .body = get_event,
+        },
+        .{
+            .grant = get_event_grant,
+            .body = get_event,
+            .event_state = .creating,
+            .event_reads = 1,
+            .failure = null,
+        },
+        .{
+            .grant = get_event_grant,
+            .body = get_event,
+            .tenant = "tenant-b",
+            .event_reads = 1,
+            .failure = .event_unavailable,
+        },
+        .{ .grant = check_seats_grant, .body = get_event },
+        .{
+            .grant = check_seats_grant_prefix ++
+                "\"event_id\":\"00000000-0000-0000-0000-000000000002\"}}",
+            .body = check_seats,
+        },
+        .{
+            .grant = check_seats_grant,
+            .body = check_seats,
+            .event_reads = 1,
+            .failure = null,
+            .native_command = .check_seats,
+        },
+        .{
+            .grant = check_seats_grant,
+            .body = check_seats,
+            .tenant = "tenant-b",
+            .event_reads = 1,
+            .failure = .event_unavailable,
+        },
+        .{
+            .grant = check_seats_grant,
+            .body = check_seats,
+            .event_state = .creating,
+            .event_reads = 1,
+            .failure = .event_not_ready,
+        },
+        .{
+            .grant = check_seats_grant,
+            .body = check_seats,
+            .event_state = .failed,
+            .event_reads = 1,
+            .failure = .event_failed,
+        },
         .{ .grant = "\"opaque-grant\"" },
         .{ .grant = "{\"commands\":[\"reserve_seats\"]," ++ event_field ++ "}" },
-        .{ .grant = "{\"command\":\"reserve_seat\"," ++ event_field ++ "}" },
-        .{ .grant = "{\"seatReservation\":{\"command\":\"reserve_seat\"," ++ event_field ++ "}}" },
+        .{ .grant = "{\"seatReservation\":{\"commands\":[\"reserve_seats\"]," ++ event_field ++ "}}" },
         .{ .grant = grant_prefix ++ event_field ++ "},\"OtherProcessor\":{}}" },
         .{ .grant = "{\"SeatReservation\":null}" },
         .{ .grant = "{\"SeatReservation\":{" ++ event_field ++ "}}" },
-        .{ .grant = "{\"SeatReservation\":{\"command\":\"reserve_seat\"}}" },
         .{ .grant = grant_prefix ++ event_field ++ ",\"extra\":true}}" },
-        .{ .grant = "{\"SeatReservation\":{\"command\":[\"reserve_seat\"]," ++ event_field ++ "}}" },
-        .{ .grant = "{\"SeatReservation\":{\"command\":\"reserve_seats\"," ++ event_field ++ "}}" },
+        .{ .grant = "{\"SeatReservation\":{\"commands\":[\"reserve_seats\"]}}" },
+        .{ .grant = "{\"SeatReservation\":{\"command\":\"reserve_seat\"," ++ event_field ++ "}}" },
+        .{ .grant = "{\"SeatReservation\":{\"commands\":\"reserve_seats\"," ++ event_field ++ "}}" },
+        .{ .grant = "{\"SeatReservation\":{\"commands\":[]," ++ event_field ++ "}}" },
+        .{ .grant = "{\"SeatReservation\":{\"commands\":[\"reserve_seat\"]," ++ event_field ++ "}}" },
+        .{ .grant = "{\"SeatReservation\":{\"commands\":[\"reserve_seats\",1]," ++ event_field ++ "}}" },
+        .{
+            .grant = "{\"SeatReservation\":{\"commands\":[\"reserve_seats\",\"confirm_seats\"]," ++
+                event_field ++ "}}",
+        },
+        .{
+            .grant = "{\"SeatReservation\":{\"commands\":[" ++
+                "\"reserve_seats\",\"get_event\",\"check_seats\",\"reserve_seats\"]," ++
+                event_field ++ "}}",
+        },
         .{ .grant = grant_prefix ++ "\"event_id\":1}}" },
         .{ .grant = grant_prefix ++ "\"event_id\":\"00112233-4455-6677-8899-AABBCCDDEEFF\"}}" },
     };
@@ -608,9 +1025,10 @@ test "seat submission enforces reservation grants before Event lookup" {
         };
         backend.event.event_id = try seat.canonical_uuid(event_id);
         backend.event.state = case.event_state;
+        backend.event_read_key = .{ .tenant = case.tenant, .event_id = backend.event.event_id };
         const input = try messages.encode(arena, &.{
             .operation_id = 5,
-            .tenant = "tenant-a",
+            .tenant = case.tenant,
             .body = try seat.parse_value(arena, case.body, messages.body_size_max),
             .context = .null,
             .processor_grants = try seat.parse_value(
@@ -621,14 +1039,14 @@ test "seat submission enforces reservation grants before Event lookup" {
         });
         const response = try submission.handle_invocation(
             arena,
-            try test_support.sqs_event(arena, "reservation-grant", input),
+            try test_support.sqs_event(arena, "processor-grant", input),
             &.{ .events_table = "Events", .native_queue = "native", .completion_queue = "completion" },
             &backend,
         );
         try std.testing.expectEqualStrings("{\"batchItemFailures\":[]}", response);
         try backend.expect_effects(.{
             .event_reads = case.event_reads,
-            .generated = @intFromBool(case.failure == null),
+            .generated = @intFromBool(case.native_command == .reserve_seats),
             .send_attempts = 1,
             .published = 1,
         });
@@ -638,8 +1056,21 @@ test "seat submission enforces reservation grants before Event lookup" {
         if (case.failure) |failure| {
             try std.testing.expectEqualStrings("completion", output.queue);
             try std.testing.expectEqual(failure, try seat.local_failure(&message.body));
-        } else {
+        } else if (case.native_command) |expected_command| {
             try std.testing.expectEqualStrings("native", output.queue);
+            const context_json = try seat.encode_bounded(arena, message.context, messages.context_size_max);
+            const context = try seat.decode_context(arena, context_json);
+            try std.testing.expectEqual(expected_command, std.meta.activeTag(context.command));
+            if (expected_command == .check_seats) {
+                const lookups = message.body.object.get("lookup_accounts").?.array.items;
+                try std.testing.expectEqual(backend.event.classes.len, lookups.len);
+            }
+        } else {
+            try std.testing.expectEqualStrings("completion", output.queue);
+            try std.testing.expectEqualStrings("SUCCESS", message.body.object.get("type").?.string);
+            const payload = message.body.object.get("payload").?;
+            try std.testing.expectEqual(backend.event.event_id, try seat.validate_get_event_payload(&payload));
+            try std.testing.expectEqualStrings(@tagName(case.event_state), payload.object.get("state").?.string);
         }
     }
 }

@@ -52,6 +52,7 @@ pub const Command = union(enum) {
     reserve_seats: ReserveSeats,
     confirm_seats: ConfirmSeats,
     check_seats: u128,
+    get_event: u128,
 
     pub fn jsonStringify(command: Command, json: anytype) !void {
         try write_command(json, &command, null);
@@ -170,7 +171,9 @@ pub fn validate_completion(completion: *const operation.Completion) !void {
 
 fn validate_success_payload(payload: *const std.json.Value) !void {
     _ = try canonical_uuid(try string_value(try required(payload, "event_id")));
-    if (payload.object.contains("classes")) {
+    if (payload.object.contains("state")) {
+        _ = try validate_get_event_payload(payload);
+    } else if (payload.object.contains("classes")) {
         try exact_fields(payload, &.{ "event_id", "classes" });
         const classes = try required(payload, "classes");
         if (classes != .object) return error.InvalidSeatResult;
@@ -195,12 +198,30 @@ fn validate_success_payload(payload: *const std.json.Value) !void {
         try exact_fields(payload, &.{"event_id"});
     }
 }
+
+pub fn validate_get_event_payload(payload: *const std.json.Value) !u128 {
+    try exact_fields(payload, &.{ "event_id", "state", "timeout_seconds", "classes" });
+    const event_id = try canonical_uuid(try string_value(try required(payload, "event_id")));
+    const state = try string_value(try required(payload, "state"));
+    if (std.meta.stringToEnum(EventState, state) == null) return error.InvalidSeatResult;
+    _ = try positive_u32(try required(payload, "timeout_seconds"));
+    const classes = try required(payload, "classes");
+    if (classes != .object) return error.InvalidSeatResult;
+    try validate_class_count(classes.object.count());
+    for (classes.object.keys(), classes.object.values()) |tag, total| {
+        _ = try Tag.init(tag);
+        _ = try positive_u32(total);
+    }
+    return event_id;
+}
+
 pub const Availability = struct { tag: Tag, total: u32, available: u32 };
 pub const Success = union(enum) {
     create_event: u128,
     reserve_seats: struct { request: ReserveSeats, reservation_id: u128 },
     confirm_seats: ConfirmSeats,
     check_seats: struct { event_id: u128, classes: []const Availability },
+    get_event: *const Event,
 };
 pub const Result = union(enum) {
     success: Success,
@@ -246,6 +267,15 @@ fn write_success(json: anytype, success: *const Success) !void {
             }
             try json.endObject();
         },
+        .get_event => |event| {
+            try uuid_field(json, "event_id", event.event_id);
+            try field(json, "state", @tagName(event.state));
+            try field(json, "timeout_seconds", event.timeout_seconds);
+            try json.objectField("classes");
+            try json.beginObject();
+            for (event.classes) |*class| try field(json, class.tag.slice(), class.total);
+            try json.endObject();
+        },
     }
 }
 
@@ -269,6 +299,7 @@ pub fn encode_result(arena: Allocator, result: *const Result) ![]const u8 {
                 if (index > 0) try ordered_tags(&check.classes[index - 1].tag, &class.tag);
             }
         },
+        .get_event => |event| try validate_event(event),
     };
     return encode_bounded(arena, result.*, operation.result_size_max);
 }
@@ -329,6 +360,7 @@ pub const NativeBody = struct {
             },
             .reserve_seats, .confirm_seats => try write_seat_transfer(json, &body),
             .check_seats => {},
+            .get_event => unreachable,
         }
         try json.endArray();
         try json.objectField("lookup_accounts");
@@ -443,6 +475,7 @@ fn write_seat_transfer(json: anytype, body: *const NativeBody) !void {
 }
 
 pub fn encode_native_body(arena: Allocator, body: *const NativeBody) ![]const u8 {
+    if (body.command.* == .get_event) return error.InvalidNativeCommand;
     try validate_command(body.command);
     try validate_event(body.event);
     try validate_command_event(body.command, body.event);
@@ -746,7 +779,7 @@ fn validate_command_event(command: *const Command, event: *const Event) !void {
         .confirm_seats => |*confirm| {
             if (confirm.event_id != event.event_id) return error.EventUnavailable;
         },
-        .check_seats => |id| if (id != event.event_id) {
+        .check_seats, .get_event => |id| if (id != event.event_id) {
             return error.EventUnavailable;
         },
     }
@@ -781,7 +814,7 @@ pub const AdmissionSizes = struct {
     logical_event: usize,
 };
 
-/// Reads may supply metadata; this function performs no allocation of native identities or effects.
+/// Native admission uses saved metadata without allocating native identities or performing effects.
 /// Creation is proven with maximum-width synthetic IDs before a ledger or real IDs are allocated.
 pub fn admit(
     arena: Allocator,
@@ -789,6 +822,7 @@ pub fn admit(
     saved: ?*const Event,
     options: *const AdmissionOptions,
 ) !AdmissionSizes {
+    if (command.* == .get_event) return error.InvalidNativeCommand;
     try operation.validateTenant(options.tenant);
     const public_body = try encode_command(arena, command);
     var candidate: Event = undefined;
@@ -837,12 +871,12 @@ pub fn admit(
     };
 }
 
-fn command_event_id(command: *const Command) ?u128 {
+pub fn command_event_id(command: *const Command) ?u128 {
     return switch (command.*) {
         .create_event => null,
         .reserve_seats => |reserve| reserve.event_id,
         .confirm_seats => |confirm| confirm.event_id,
-        .check_seats => |id| id,
+        .check_seats, .get_event => |id| id,
     };
 }
 
@@ -897,6 +931,7 @@ fn admission_result(
             .event_id = id,
             .classes = availability[0..event.classes.len],
         } },
+        .get_event => unreachable,
     } };
     return encode_result(arena, &result);
 }
@@ -948,11 +983,16 @@ pub fn command_from_value(arena: Allocator, value: *const std.json.Value) !Comma
             .pending_id = try native_id(try string_value(try required(value, "pending_id"))),
         } };
     }
-    if (std.mem.eql(u8, name, "check_seats")) {
+    const get_event = std.mem.eql(u8, name, "get_event");
+    if (get_event or std.mem.eql(u8, name, "check_seats")) {
         try exact_fields(value, &.{ "command", "event_id" });
-        return .{ .check_seats = try canonical_uuid(
+        const event_id = try canonical_uuid(
             try string_value(try required(value, "event_id")),
-        ) };
+        );
+        return if (get_event)
+            .{ .get_event = event_id }
+        else
+            .{ .check_seats = event_id };
     }
     return error.UnknownCommand;
 }
@@ -983,7 +1023,7 @@ pub fn validate_command(command: *const Command) !void {
         .confirm_seats => |*confirm| {
             try validate_native_id(confirm.pending_id);
         },
-        .check_seats => {},
+        .check_seats, .get_event => {},
     }
 }
 
@@ -1232,7 +1272,7 @@ fn write_command(json: anytype, command: *const Command, reservation_id: ?u128) 
             try uuid_field(json, "event_id", confirm.event_id);
             try id_field(json, "pending_id", confirm.pending_id);
         },
-        .check_seats => |id| try uuid_field(json, "event_id", id),
+        .check_seats, .get_event => |id| try uuid_field(json, "event_id", id),
     }
     try json.endObject();
 }
@@ -1401,6 +1441,16 @@ test "31 maximum classes pass real serialization admission before generated iden
         @as(usize, 31),
         public.object.get("payload").?.object.get("classes").?.object.count(),
     );
+    const details = try encode_result(allocator, &.{ .success = .{ .get_event = &ready } });
+    const result = try operation.parseCompletionJSON(allocator, details);
+    try validate_completion(&result);
+    try std.testing.expectEqual(ready.event_id, try validate_get_event_payload(&result.success));
+    const totals = result.success.object.get("classes").?;
+    try std.testing.expectEqual(class_count_max, totals.object.count());
+    for (&classes) |*class| {
+        const total = try positive_u32(totals.object.get(class.tag.slice()).?);
+        try std.testing.expectEqual(class.total, total);
+    }
 }
 
 test "all commands enforce exact fields types numbers and canonical identifiers" {
@@ -1415,6 +1465,8 @@ test "all commands enforce exact fields types numbers and canonical identifiers"
         \\{"command":"confirm_seats","event_id":"00000000-0000-0000-0000-000000000001","pending_id":"1"}
         ,
         \\{"command":"check_seats","event_id":"00000000-0000-0000-0000-000000000001"}
+        ,
+        \\{"command":"get_event","event_id":"00000000-0000-0000-0000-000000000001"}
         ,
     };
     for (bases) |input| {

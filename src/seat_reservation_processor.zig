@@ -270,6 +270,10 @@ fn process_record(
     };
     const rejection = switch (decision) {
         .rejected => |code| code,
+        .get_event => |*event| {
+            try publish_event_details(arena, &message, event, options, trace, backend);
+            return false;
+        },
         .accepted => |*accepted| {
             trace.record.stage = "dispatch";
             const dispatch = switch (accepted.command) {
@@ -283,6 +287,7 @@ fn process_record(
                     trace,
                     backend,
                 ),
+                .get_event => unreachable,
             };
             const published = dispatch catch |err| {
                 if (err == error.InvalidItem or err == error.EventConflict) {
@@ -317,6 +322,29 @@ fn process_record(
     try backend.send(arena, options.completion_queue, output);
     trace.finish(.WARN, "rejection_publish", "rejected", rejection.reason);
     return false;
+}
+
+fn publish_event_details(
+    arena: Allocator,
+    message: *const messages.Message,
+    event: *const seat.Event,
+    options: *const Options,
+    trace: *logging.Context,
+    backend: anytype,
+) !void {
+    trace.record.stage = "result_encode";
+    const result = try seat.encode_result(arena, &.{ .success = .{ .get_event = event } });
+    const output = try messages.encode(arena, &.{
+        .operation_id = message.operation_id,
+        .tenant = message.tenant,
+        .body = try seat.parse_value(arena, result, messages.body_size_max),
+        .context = message.body,
+        .processor_grants = .null,
+    });
+    trace.record.stage = "local_success_publish";
+    try backend.send(arena, options.completion_queue, output);
+    trace.record.result_type = "SUCCESS";
+    trace.finish(.INFO, "local_success_publish", "dispatched", null);
 }
 
 fn create_event(
@@ -363,6 +391,7 @@ fn dispatch_native(
     const attempt_id = switch (command.*) {
         .reserve_seats, .confirm_seats => try backend.generate_id(),
         .create_event, .check_seats => 0,
+        .get_event => unreachable,
     };
     trace.record.stage = "native_encode";
     const body = try seat.encode_native_body(arena, &.{
@@ -425,6 +454,7 @@ fn insert_event(
 
 const Admission = union(enum) {
     rejected: struct { code: seat.FailureCode, reason: []const u8 },
+    get_event: seat.Event,
     accepted: struct { command: seat.Command, event: ?seat.Event },
 };
 
@@ -432,22 +462,38 @@ fn validate_processor_grant(
     grants: *const std.json.Value,
     command: *const seat.Command,
 ) error{ InvalidProcessorGrant, ProcessorGrantMismatch }!void {
+    const commands_count_max = 3;
     if (grants.* == .null) return;
     seat.exact_fields(grants, &.{"SeatReservation"}) catch return error.InvalidProcessorGrant;
 
     const grant = grants.object.get("SeatReservation").?;
-    seat.exact_fields(&grant, &.{ "command", "event_id" }) catch
+    seat.exact_fields(&grant, &.{ "commands", "event_id" }) catch
         return error.InvalidProcessorGrant;
 
-    const allowed = seat.string_value(grant.object.get("command").?) catch
-        return error.InvalidProcessorGrant;
-    if (!std.mem.eql(u8, allowed, "reserve_seat")) return error.InvalidProcessorGrant;
+    const commands = grant.object.get("commands").?;
+    if (commands != .array) return error.InvalidProcessorGrant;
+    const entries = commands.array.items;
+    if (entries.len == 0 or entries.len > commands_count_max) return error.InvalidProcessorGrant;
+
+    const requested_command = std.meta.activeTag(command.*);
+    var command_matches = false;
+    for (entries) |entry| {
+        const name = seat.string_value(entry) catch return error.InvalidProcessorGrant;
+        const allowed = std.meta.stringToEnum(std.meta.Tag(seat.Command), name) orelse
+            return error.InvalidProcessorGrant;
+        switch (allowed) {
+            .get_event, .check_seats, .reserve_seats => {},
+            .create_event, .confirm_seats => return error.InvalidProcessorGrant,
+        }
+        if (requested_command == allowed) command_matches = true;
+    }
 
     const event_id_text = seat.string_value(grant.object.get("event_id").?) catch
         return error.InvalidProcessorGrant;
     const event_id = seat.canonical_uuid(event_id_text) catch return error.InvalidProcessorGrant;
-    if (command.* != .reserve_seats) return error.ProcessorGrantMismatch;
-    if (command.reserve_seats.event_id != event_id) return error.ProcessorGrantMismatch;
+    if (!command_matches) return error.ProcessorGrantMismatch;
+    const requested_event_id = seat.command_event_id(command) orelse return error.ProcessorGrantMismatch;
+    if (requested_event_id != event_id) return error.ProcessorGrantMismatch;
 }
 
 fn admission(
@@ -469,14 +515,8 @@ fn admission(
     validate_processor_grant(&message.processor_grants, &command) catch |err| {
         return .{ .rejected = .{ .code = .invalid_request, .reason = @errorName(err) } };
     };
-    const event_id: ?u128 = switch (command) {
-        .create_event => null,
-        .reserve_seats => |reserve| reserve.event_id,
-        .confirm_seats => |confirm| confirm.event_id,
-        .check_seats => |id| id,
-    };
     var saved: ?seat.Event = null;
-    if (event_id) |id| {
+    if (seat.command_event_id(&command)) |id| {
         trace.record.stage = "event_read";
         saved = events.read_cached_event(
             arena,
@@ -488,6 +528,12 @@ fn admission(
             if (err == error.EventUnavailable) return .{ .rejected = .{ .code = .event_unavailable, .reason = @errorName(err) } };
             return err;
         };
+    }
+    if (command == .get_event) {
+        const event = &saved.?;
+        std.debug.assert(event.event_id == command.get_event);
+        std.debug.assert(std.mem.eql(u8, event.tenant, message.tenant));
+        return .{ .get_event = event.* };
     }
     trace.record.stage = "admission";
     _ = seat.admit(arena, &command, if (saved) |*event| event else null, &.{

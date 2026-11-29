@@ -4,9 +4,9 @@
 
 This document is the maintained specification for the exact Operation name
 `SeatReservation`. Authenticated callers use the existing asynchronous intake
-and query interface to create tenant-owned Seat Events, reserve quantities,
-confirm holds, and inspect availability without supplying native accounting
-commands. TigerBeetle supplies balance enforcement and pending-transfer expiry.
+and query interface to create tenant-owned Seat Events, look up Event details,
+reserve quantities, confirm holds, and inspect availability. TigerBeetle supplies
+balance enforcement and pending-transfer expiry.
 
 Creation configures 1–31 Seat Classes together. Reservation holds a positive
 quantity in exactly one class; confirmation posts that hold's full quantity.
@@ -79,9 +79,9 @@ The independent [ledger counter](../src/ledger_counter.zig) and host
 allocate ledger values from them.
 The [submission](../src/seat_reservation_processor.zig) and
 [completion](../src/seat_reservation_completion_processor.zig) handlers implement
-local rejections, native Event creation, reservations, confirmations and availability
-observations through authenticated intake and query. Native client access and its
-callback thread remain in TigerBeetle Processor. These boundaries use the existing
+local Event lookups and rejections, native Event creation, reservations, confirmations,
+and availability observations through authenticated intake and query. Native client
+access and its callback thread remain in TigerBeetle Processor. These boundaries use the existing
 small effect adapters and shared SQS sender without a generic workflow framework.
 
 ## Structured outcome logs
@@ -99,7 +99,9 @@ queue URLs or account projections. Seat ERROR records can include a raw preview 
 decoded messages with null Processor Grants.
 
 There is one final summary per request or SQS message. Submission emits
-`dispatched` after native publication or `rejected` after local-failure publication.
+`dispatched` after native publication or successful Event details publication and
+`rejected` after local-failure publication. Event details publication uses stage
+`local_success_publish` and Result type `SUCCESS`.
 An already terminal creation Event uses `dispatched` at stage `event_terminal`
 with reason `EventAlreadyTerminal`, without sending more native work. Otherwise,
 `retry` identifies the failed stage and safe internal error name. Local rejection
@@ -128,24 +130,27 @@ the existing native route.
 Each seat invocation accepts exactly one SQS record. Submission rejects incoming
 Result Queue overrides and non-null incoming Context. A null `processor_grants`
 value uses standard seat admission. A non-null value must contain exactly the
-case-sensitive `SeatReservation` key. Its value must contain exactly `command`
-set to `"reserve_seat"` and `event_id` set to a canonical UUID string.
+case-sensitive `SeatReservation` key. Its value must contain exactly `commands`
+and `event_id`. The Event ID is a canonical UUID string. The array contains one
+to three entries, each exactly `get_event`, `check_seats`, or `reserve_seats`.
+Order is irrelevant, and repeated entries count toward the limit.
 
 ```json
 {
   "processor_grants": {
     "SeatReservation": {
-      "command": "reserve_seat",
+      "commands": ["get_event", "check_seats", "reserve_seats"],
       "event_id": "00000000-0000-0000-0000-000000000002"
     }
   }
 }
 ```
 
-This grant permits only a `reserve_seats` Body command for the same Event ID.
-Submission checks the grant after parsing the Body and before looking up the
-Event. Seat admission also checks the verified tenant, Event readiness, and seat
-class. Native dispatch and local rejection emit null Processor Grants.
+Submission validates the entire grant after parsing the Body and before looking
+up the Event. The Body command must appear in `commands`, and the Body Event ID
+must match `event_id`. Seat admission uses the verified tenant for Event
+ownership and checks readiness and seat class where the command requires them.
+Native dispatch and local completion messages carry null Processor Grants.
 
 Whole-request schema and size admission precedes any allocation, Event write or
 native dispatch. Invalid requests produce `invalid_request`, including requests
@@ -187,10 +192,9 @@ Operation-only finalization guards UUID, tenant, exact name `SeatReservation`,
 `SUBMITTED` state and absent Result, with normal timestamps and 24-hour TTL and
 without comparing the input hash. A conflict or uncertain write requires a
 strongly consistent readback. Only a matching identity with a valid terminal seat
-Result proves a winner. Validation accepts only the exact current creation,
-reservation, confirmation and availability shapes; reservation success includes
-class and quantity, and confirmation success contains only Event and reservation
-IDs. Invalid shapes follow inconsistent-message handling without rewriting the
+Result proves a winner. Validation accepts the exact Result shapes listed under
+[Context, native inputs and Results](#context-native-inputs-and-results).
+Invalid shapes follow inconsistent-message handling without rewriting the
 stored Operation. A valid Result remains unchanged even when it differs from
 the incoming rejection. Submitted readback and transient write/readback failures
 remain retryable. Identity or stored-state inconsistencies are diagnosed.
@@ -349,8 +353,9 @@ proposes a different success or failure. Confirmation never changes Event metada
 
 ## Availability workflow
 
-`check_seats` accepts exactly `command` and `event_id`. Submission reads the
-tenant-owned Event and authorizes readiness before native dispatch. Missing and
+`check_seats` accepts exactly `command` and `event_id`. A non-null grant must
+include `check_seats` in `commands` and specify the requested `event_id`.
+Submission reads the tenant-owned Event and authorizes readiness before native dispatch. Missing and
 foreign Events both return `event_unavailable`; creating and failed Events return
 `event_not_ready` and `event_failed` only to their owner. Callers cannot select a
 subset. Submission looks up every configured Availability Account in unsigned
@@ -383,6 +388,42 @@ reservations can change supply after a lookup. Native expiry cleanup can lag the
 hold's deadline; a lookup may still subtract expired pending debits until cleanup
 reclaims them. Completion and query can deliver an older observation later.
 
+## Event details workflow
+
+Submit a `SeatReservation` Operation with `command` set to `get_event` and the
+canonical `event_id`. Poll `GET /operations/{id}` with the submitted Operation ID.
+The verified Operation tenant supplies the tenant half of the lookup key.
+Missing and foreign Events both return `event_unavailable`, including when the
+grant matches the requested Event ID. A non-null grant must include `get_event`
+in `commands` and specify the requested `event_id`.
+
+The owning tenant can read `creating`, `ready`, and `failed` Events. A success
+reports the Event ID, state, reservation timeout in seconds, and configured
+capacity for every class. For example, the Operation Result can be
+
+```json
+{
+  "type": "SUCCESS",
+  "payload": {
+    "event_id": "00000000-0000-0000-0000-000000000001",
+    "state": "ready",
+    "timeout_seconds": 300,
+    "classes": { "general": 100, "premium": 25 }
+  }
+}
+```
+
+Submission uses the tenant-scoped ready cache or a strongly consistent Event
+read. It sends the bounded `SUCCESS` Result as the Body of a message to the
+Seat Reservation completion queue, with the original command as Context. The
+lookup performs no Event writes, ledger allocation, or native dispatch.
+Use [`check_seats`](#availability-workflow) for live seat availability.
+
+Completion validates the exact Result fields and the Event ID against Context,
+then uses the guarded Operation-only update. The first valid saved Result
+preserves the observed state even if the Event changes before query or a
+subsequent retry. A new Operation can observe a later state.
+
 ## Commands
 
 Every public Body is exactly one object with these required fields. There are no
@@ -394,6 +435,7 @@ optional fields, tenant overrides, routes, flags, ledger or native account IDs.
 | `reserve_seats` | `event_id`: canonical UUID; `class`: one tag; `quantity`: positive u32 |
 | `confirm_seats` | `event_id`: canonical UUID; `pending_id`: native ID string |
 | `check_seats` | `event_id`: canonical UUID |
+| `get_event` | `event_id`: canonical UUID |
 
 Unknown or missing fields, wrong types, nulls and decoded duplicate keys are
 errors. Reserve accepts one scalar class, never arrays or class Maps. Confirm
@@ -438,13 +480,14 @@ Public Results contain the existing `type`/`payload` wrapper:
 | Reserve | `event_id`, `class`, `quantity`, `reservation_id` |
 | Confirm | `event_id`, `reservation_id` (the input pending ID) |
 | Check | `event_id`, `classes` mapping every tag to `total` and `available` integers |
+| Get Event | `event_id`, `state`, `timeout_seconds`, `classes` mapping every tag to its configured capacity |
 
 Failure payloads contain only `code`: `invalid_request`, `event_unavailable`,
 `unknown_class`, `event_not_ready`, `event_failed`, `insufficient_seats`,
 `reservation_expired`, `invalid_reservation`, or `operation_rejected`.
 Serializing a Result does not interpret or certify native execution evidence.
 
-`admit` validates the complete command and measures its actual public Body,
+Native admission validates the complete command and measures its actual public Body,
 Context, native input, compact shared envelope, complete public success Result,
 and logical Event before external effects. Creation uses maximum-width synthetic
 IDs and ledger for this proof, then discards them. Other commands need matching
@@ -610,8 +653,9 @@ resets. The existing domain and composed tests remain socket-free.
 
 | Area | Required scenarios |
 | --- | --- |
-| Admission and messages | All four schemas, decoded duplicates, normalized numbers, UTF-8/tag/ID limits, exact/over byte bounds and transport escaping; invalid input has no allocation, Event write or native dispatch; trusted tenant and explicit Context survive normal and diagnostic hops. |
+| Admission and messages | All five schemas, decoded duplicates, normalized numbers, UTF-8/tag/ID limits, exact/over byte bounds and transport escaping; invalid input has no allocation, Event write or native dispatch; trusted tenant and explicit Context survive normal and diagnostic hops. |
 | Ownership and cache | Missing/foreign equivalence; authorization before readiness/class disclosure, including cache hits; ready-only entries, full 1 MiB accounting, LRU eviction, oversized-entry bypass and request-arena independence; balances remain uncached. |
+| Event details | Owner lookup in all states, exact public projection at maximum class count, no native effects, command and Event-scoped grant enforcement, malformed completion rejection, and immutable Result across retries and Event state changes. |
 | Allocation and Event insertion | Independent and shared bindings, default/explicit selection, bounds/exhaustion, wrong returned IDs and backing-storage ownership; absent-only setup at 1000, first allocation 1001, explicit uncertainty and no guessed allocation; races resolve to saved Event identities and reconstruct intact initialization chains. |
 | Accounting and observations | Initial funding and account bounds; concurrent all-or-nothing reservations and class independence; full confirmation from every class with inherited debit and effective already-posted success; tenant/Event/credit/ledger/code mismatches before and after posting; expiry without renewal, delayed success and conservative availability after expiry. |
 | Completion and persistence | Exact native families/counts/positions/aliases/fields; invalid evidence creates no public Result; identity/state/absent-Result guards without hash comparison; immutable winners, delayed admission failures, atomic ready/success or failed/failure, coherent readback and contradictory pairs. |

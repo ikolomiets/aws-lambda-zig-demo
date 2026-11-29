@@ -44,6 +44,7 @@ pub const Backend = struct {
     diagnostics: [capacity][]const u8 = undefined,
     operation_item: ?[]const events.Attribute = null,
     operation_id: u128 = 1,
+    event_read_key: ?seat.EventKey = null,
     read_error: ?anyerror = null,
     fail_next_send: ?anyerror = null,
     fail_next_update: ?anyerror = null,
@@ -72,13 +73,16 @@ pub const Backend = struct {
             return self.operation_item;
         }
         try std.testing.expectEqualStrings("Events", request.table_name);
-        const expected = try events.read_request(arena, "Events", &.{
+        const key = self.event_read_key orelse seat.EventKey{
             .tenant = self.event.tenant,
             .event_id = self.event.event_id,
-        });
+        };
+        const expected = try events.read_request(arena, "Events", &key);
         try std.testing.expectEqualDeep(expected.key, request.key);
         self.effects.event_reads += 1;
         if (self.read_error) |err| return err;
+        if (key.event_id != self.event.event_id) return null;
+        if (!std.mem.eql(u8, key.tenant, self.event.tenant)) return null;
         return try events.encode_item(arena, &self.event);
     }
 

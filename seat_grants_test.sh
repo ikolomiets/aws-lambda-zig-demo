@@ -14,10 +14,10 @@ zig build build-paseto. The stack must expose /auth/paseto/exchange.
 
 Tests exchanging an unrestricted token with inherited and shorter expirations,
 and checks that equal expiration and a restricted source token are rejected.
-Creates a new Event with two general seats and places a five-minute hold on
-one seat using the exchanged token. Checks that malformed grants, Event
-mismatches, and disallowed commands are rejected. Prints the reservation JSON
-when all checks pass.
+Creates a new Event with two general seats, reads its details, and places a
+five-minute hold on one seat using the exchanged token for both commands.
+Checks that malformed grants, Event mismatches, and disallowed commands are
+rejected. Prints the reservation JSON when all checks pass.
 USAGE
     exit 0
 fi
@@ -152,7 +152,7 @@ owner_exp="$(jq -er '.exp | strings' <<< "$owner_claims")" || fail 'missing sour
 shorter_exp="$(jq -er '.exp | fromdateiso8601 - 60 | todateiso8601' <<< "$owner_claims")" ||
     fail 'could not calculate shorter expiration'
 grant="$(jq -cn --arg event_id "$event_id" \
-    '{SeatReservation:{command:"reserve_seat",event_id:$event_id}}')"
+    '{SeatReservation:{commands:["get_event","reserve_seats"],event_id:$event_id}}')"
 exchange_body="$(jq -cn --argjson grant "$grant" '{processor_grants:$grant}')"
 shorter_body="$(jq -c --arg exp "$shorter_exp" '.exp = $exp' <<< "$exchange_body")"
 equal_body="$(jq -c --arg exp "$owner_exp" '.exp = $exp' <<< "$exchange_body")"
@@ -169,6 +169,15 @@ expect_success "$event_id" "$created"
 jq -e --arg event_id "$event_id" '.result.payload == {event_id:$event_id}' \
     >/dev/null <<< "$created" || fail "invalid creation Result for Event $event_id"
 unset owner_token
+
+details_operation_id="$(new_uuid)" || fail 'could not generate Event details Operation UUID'
+details_body="$(jq -cn --arg event_id "$event_id" '{command:"get_event",event_id:$event_id}')"
+printf 'Reading Event %s (Operation %s)\n' "$event_id" "$details_operation_id" >&2
+details="$(submit_and_wait "$details_operation_id" "$reservation_token" "$details_body")"
+expect_success "$details_operation_id" "$details"
+jq -e --arg event_id "$event_id" '
+    .result.payload == {event_id:$event_id,state:"ready",timeout_seconds:300,classes:{general:2}}
+' >/dev/null <<< "$details" || fail "invalid Event details Result for Operation $details_operation_id"
 
 reservation_operation_id="$(new_uuid)" || fail 'could not generate reservation Operation UUID'
 reserve_body="$(jq -cn --arg event_id "$event_id" \

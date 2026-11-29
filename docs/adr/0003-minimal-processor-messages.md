@@ -14,7 +14,7 @@ claim as typed JSON, and emits null Context. Tenant retains its 1–64-byte UTF-
 fields, duplicate decoded keys and invalid metadata are rejected. Intake owns the envelope metadata.
 Operation identity and public Result schemas are independent of the grant.
 Grant interpretation belongs to the selected processor. Seat submission applies
-[reservation grants](../SEAT_RESERVATION.md#rejection-workflow) during admission.
+[command- and Event-scoped grants](../SEAT_RESERVATION.md#rejection-workflow) during admission.
 
 Incoming `result_queue` overrides the processor's default result destination. Each processor
 chooses its outgoing route independently; TigerBeetle currently omits it. Public intake exposes

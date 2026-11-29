@@ -135,12 +135,15 @@ header. The request body is a JSON object with a required `processor_grants` fie
 and an optional `exp` field.
 
 ```json
-{"processor_grants":{"SeatReservation":{"command":"reserve_seat","event_id":"00000000-0000-0000-0000-000000000002"}}}
+{"processor_grants":{"SeatReservation":{"commands":["get_event","check_seats","reserve_seats"],"event_id":"00000000-0000-0000-0000-000000000002"}}}
 ```
 
 The endpoint accepts a current token with absent or null Processor Grants. It copies
 the verified `sub` into the issued token. The new `processor_grants` claim may be
 any JSON value, including null. The selected processor interprets the claim.
+The example grants Event details, seat availability, and reservation commands
+for the specified Event UUID, subject to the tenant ownership check in the
+[Seat Reservation grant contract](SEAT_RESERVATION.md#rejection-workflow).
 
 Omitting `exp` preserves the current token's expiration claim. A supplied `exp`
 must be an RFC 3339 string in the same format accepted for signed claims, later
