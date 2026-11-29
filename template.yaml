@@ -20,6 +20,13 @@ Parameters:
     Type: String
     Default: query-lambda
     Description: Name of the operation query Lambda function.
+  AuthenticationFunctionName:
+    Type: String
+    Default: authentication-lambda
+    MinLength: 1
+    MaxLength: 64
+    AllowedPattern: '^[A-Za-z0-9_-]+$'
+    Description: Name of the Authentication Lambda function.
   SubmissionThrottlingRateLimit:
     Type: Number
     Default: 10
@@ -553,6 +560,7 @@ Resources:
   AuthenticationFunction:
     Type: AWS::Serverless::Function
     Properties:
+      FunctionName: !Ref AuthenticationFunctionName
       Description: Issues Operations PASETOs for GitHub sign-in and Processor Grants exchange.
       CodeUri: zig-out/packages/authentication-lambda.zip
       Runtime: provided.al2023

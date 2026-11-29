@@ -10,7 +10,8 @@ readonly stack_name="aws-lambda-zig-demo"
 
 usage() {
     cat <<'EOF'
-Usage: ./lambda_logs.sh intake|query|tiger-beetle-processor|tiger-beetle-completion-processor
+Usage: ./lambda_logs.sh intake|query|authentication
+                       |tiger-beetle-processor|tiger-beetle-completion-processor
                        |seat-reservation-processor|seat-reservation-completion-processor
 
 Download one Lambda's logs and append new CloudWatch events to
@@ -33,7 +34,7 @@ need_command() {
 
 case "$#" in
     1) ;;
-    *) fail "specify exactly one Lambda: intake, query, tiger-beetle-processor, tiger-beetle-completion-processor, seat-reservation-processor, or seat-reservation-completion-processor" ;;
+    *) fail "specify exactly one Lambda: intake, query, authentication, tiger-beetle-processor, tiger-beetle-completion-processor, seat-reservation-processor, or seat-reservation-completion-processor" ;;
 esac
 case "$1" in
     execution) fail "execution is retired; use tiger-beetle-processor" ;;
@@ -48,6 +49,9 @@ case "$1" in
     query)
         readonly function_output_key="QueryFunctionName"
         ;;
+    authentication)
+        readonly function_output_key="AuthenticationFunctionName"
+        ;;
     tiger-beetle-processor)
         readonly function_output_key="TigerBeetleProcessorName"
         ;;
@@ -60,7 +64,7 @@ case "$1" in
     seat-reservation-completion-processor)
         readonly function_output_key="SeatReservationCompletionProcessorName"
         ;;
-    *) fail "unknown Lambda: $1; use --help to list all six functions" ;;
+    *) fail "unknown Lambda: $1; use --help to list supported functions" ;;
 esac
 
 need_command aws
@@ -104,6 +108,7 @@ cleanup() {
 trap cleanup EXIT
 
 readonly response_file="$temporary_dir/response.json"
+readonly aws_error_file="$temporary_dir/aws-error.log"
 readonly selected_events_file="$temporary_dir/selected-events.json"
 readonly rendered_events_file="$temporary_dir/rendered-events.log"
 
@@ -149,15 +154,23 @@ if [ -s "$log_file" ]; then
 fi
 
 printf '==> Downloading %s logs from %s\n' "$function_name" "$AWS_REGION"
-aws logs filter-log-events \
+# Keep the service error code in a predictable format across AWS CLI versions.
+if AWS_CLI_ERROR_FORMAT=legacy aws logs filter-log-events \
     --log-group-name "$log_group_name" \
     --start-time "$start_time" \
     --start-from-head \
     --query events \
     --output json \
     --no-cli-pager \
-    >"$response_file" ||
-    fail "failed to download $log_group_name; run: aws sso login --profile $AWS_PROFILE"
+    >"$response_file" 2>"$aws_error_file"; then
+    cat "$aws_error_file" >&2
+elif grep -Eq '^(aws: \[ERROR\]: )?An error occurred \(ResourceNotFoundException\) when calling the FilterLogEvents operation:' "$aws_error_file"; then
+    printf 'No log group found for %s (%s). Lambda normally creates it on first invocation.\n' "$function_name" "$log_group_name"
+    exit 0
+else
+    cat "$aws_error_file" >&2
+    fail "failed to download $log_group_name"
+fi
 
 jq \
     --argjson cursor_epoch_ms "$cursor_epoch_ms" \

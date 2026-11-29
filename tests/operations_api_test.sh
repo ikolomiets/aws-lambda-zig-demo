@@ -65,7 +65,12 @@ absent "$api" 'DefaultRouteSettings:'
 
 template="$REPOSITORY_ROOT/template.yaml"
 template_section() {
-    sed -n "/^  $1:/,/^  [A-Za-z]/p" "$template" | sed '$d'
+    awk -v key="  $1:" -v section="${2:-}" '
+        found && /^([A-Za-z]|  [A-Za-z])/ { exit }
+        /^[A-Za-z]/ { in_section = (section == "" || $0 == (section ":")) }
+        in_section && $0 == key { found = 1 }
+        found { print }
+    ' "$template"
 }
 absent "$(cat "$template")" 'EnableGitHubExchange'
 absent "$(cat "$template")" 'GitHubExchangeEnabled'
@@ -115,7 +120,7 @@ for auth_route in "${auth_routes[@]}"; do
     case "$method" in get) method=GET ;; post) method=POST ;; esac
     contains_line "$grant" "      SourceArn: !Sub $source_arn/$method$path"
 done
-[ "$(grep -Fc 'FunctionName: !Ref AuthenticationFunction' "$template")" -eq 7 ] ||
+[ "$(grep -Fxc '      FunctionName: !Ref AuthenticationFunction' "$template")" -eq 7 ] ||
     fail_test 'expected exactly seven invocation grants for authentication'
 
 contains_line "$(cat "$template")" '  OperationsBrowserCorsEnabled: !Not [!Equals [!Ref OperationsBrowserOrigins, ""]]'
@@ -155,6 +160,7 @@ YAML
 auth_function="$(template_section AuthenticationFunction)"
 contains_line "$auth_function" '    Type: AWS::Serverless::Function'
 absent "$auth_function" 'Condition:'
+contains_line "$auth_function" '      FunctionName: !Ref AuthenticationFunctionName'
 contains_line "$auth_function" '      CodeUri: zig-out/packages/authentication-lambda.zip'
 contains_line "$auth_function" '      Handler: bootstrap'
 expected_auth_permissions="$(cat <<'YAML'
@@ -190,8 +196,12 @@ YAML
 )"
 [ "$(sed -n '/^        Variables:/,$p' <<<"$auth_function" | sed '1d;/^$/d')" = "$expected_auth_environment" ] ||
     fail_test 'authentication environment must contain only the public configuration and secret references'
-absent "$(template_section AuthenticationFunctionName)" 'Condition:'
-contains_line "$(template_section AuthenticationFunctionName)" '    Value: !Ref AuthenticationFunction'
+auth_name_parameter="$(template_section AuthenticationFunctionName Parameters)"
+contains_line "$auth_name_parameter" '    Type: String'
+contains_line "$auth_name_parameter" '    Default: authentication-lambda'
+auth_name_output="$(template_section AuthenticationFunctionName Outputs)"
+absent "$auth_name_output" 'Condition:'
+contains_line "$auth_name_output" '    Value: !Ref AuthenticationFunction'
 for setting in \
     'SubmissionThrottlingRateLimit 10' 'SubmissionThrottlingBurstLimit 20' \
     'QueryThrottlingRateLimit 50' 'QueryThrottlingBurstLimit 100'

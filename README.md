@@ -569,13 +569,16 @@ cannot overwrite the first terminal Result.
 
 `lambda_logs.sh` downloads one Lambda's CloudWatch events into a root-level
 file named after the deployed function. The stack name is fixed as
-`aws-lambda-zig-demo`; choose the explicit intake, query, TigerBeetle processor, or Completion processor output:
+`aws-lambda-zig-demo`. Pass the selector for the Lambda you want to inspect.
 
 ```sh
 ./lambda_logs.sh intake
 ./lambda_logs.sh query
+./lambda_logs.sh authentication
 ./lambda_logs.sh tiger-beetle-processor
 ./lambda_logs.sh tiger-beetle-completion-processor
+./lambda_logs.sh seat-reservation-processor
+./lambda_logs.sh seat-reservation-completion-processor
 ```
 
 The helper uses `AWS_PROFILE` and `AWS_REGION`, defaulting to `dev` and
@@ -584,6 +587,9 @@ The helper uses `AWS_PROFILE` and `AWS_REGION`, defaulting to `dev` and
 ```sh
 AWS_PROFILE=dev AWS_REGION=ca-central-1 ./lambda_logs.sh intake
 ```
+
+Lambda creates its default log group on first invocation. If the group is
+missing, the helper reports it and exits successfully.
 
 When the log file is absent or empty, the helper downloads all events retained
 in `/aws/lambda/<function-name>`. On later runs, it reads the final event's UTC
@@ -858,7 +864,7 @@ and response bodies, query strings, and client IP addresses are excluded. See
 - `src/paseto_cli.zig`: host PASETO v4.public CLI and its tests.
 - `persistence.sh`: stack-aware persistence command and credential setup.
 - `queue.sh`: stack-aware queue command and credential setup.
-- `lambda_logs.sh`: explicit six-handler CloudWatch log download helper.
+- `lambda_logs.sh`: CloudWatch log download helper for all seven Lambdas.
 - `build.zig`: Zig build graph for the seven bootstraps, local commands, and tests.
 - `build.zig.zon`: package metadata and pinned dependencies.
 - `template.yaml`: SAM template for the Operations API, seven Lambdas, four queue mappings, and optional EC2 WireGuard gateway.

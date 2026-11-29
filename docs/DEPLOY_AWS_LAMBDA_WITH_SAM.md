@@ -779,17 +779,18 @@ The template defaults to:
 ```text
 intake-lambda
 query-lambda
+authentication-lambda
 tiger-beetle-processor
 tiger-beetle-completion-processor
 seat-reservation-processor
 seat-reservation-completion-processor
 ```
 
-They are controlled by `IntakeFunctionName`, `QueryFunctionName`,
+They are controlled by `IntakeFunctionName`, `QueryFunctionName`, `AuthenticationFunctionName`,
 `TigerBeetleProcessorName`, `TigerBeetleCompletionProcessorName`,
-`SeatReservationProcessorName`, and `SeatReservationCompletionProcessorName`. Before
-updating an existing stack, resolve the current intake physical name and reuse
-it exactly:
+`SeatReservationProcessorName`, and `SeatReservationCompletionProcessorName`.
+Before updating an existing stack, resolve the current intake physical name and
+reuse it exactly:
 
 ```sh
 intake_function_name="$(
@@ -1877,6 +1878,15 @@ Changing route rate or burst parameters also requires full deployment; a code-on
 sync does not apply gateway configuration.
 Adding or changing access-log resources, delivery permissions, retention, or the
 stage log format also requires a full stack update.
+
+Applying `AuthenticationFunctionName` to a stack with a generated function
+name requires a full stack update. CloudFormation replaces the Authentication
+Lambda and updates the API Gateway integrations and invocation permissions.
+With the default name, new invocations log to `/aws/lambda/authentication-lambda`
+and `./lambda_logs.sh authentication` downloads them to `authentication-lambda.log`.
+Use the previous function's log group for entries from before the update.
+[CloudFormation function name replacement](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-lambda-function.html#cfn-lambda-function-functionname)
+
 Establish the seven-function stack with a full deployment first. The helper
 requires the seat and authentication function-name outputs before building or
 syncing. Run `./check.sh` separately before deployment for the repository test
@@ -2012,8 +2022,7 @@ aws cloudformation describe-stacks \
   --region ca-central-1
 ```
 
-`lambda_logs.sh` resolves the explicit intake, query, TigerBeetle processor, or Completion processor
-function-name output.
+`lambda_logs.sh` resolves the selected Lambda's physical name from its stack output.
 `persistence.sh` resolves the `OperationsTable` physical resource, while
 `queue.sh` resolves the queue logical resource ID supplied by the caller. These
 data-plane names are intentionally not public stack outputs. Normal local
@@ -2767,17 +2776,19 @@ Run the stack-aware log helper with an explicit Lambda selection:
 ```sh
 ./lambda_logs.sh intake
 ./lambda_logs.sh query
+./lambda_logs.sh authentication
 ./lambda_logs.sh tiger-beetle-processor
 ./lambda_logs.sh tiger-beetle-completion-processor
 ./lambda_logs.sh seat-reservation-processor
 ./lambda_logs.sh seat-reservation-completion-processor
 ```
 
-The stack name is fixed as `aws-lambda-zig-demo`. The helper resolves
-`IntakeFunctionName`, `QueryFunctionName`, `TigerBeetleProcessorName`, or
+The stack name is fixed as `aws-lambda-zig-demo`. The helper resolves the
+selected function's name from `IntakeFunctionName`, `QueryFunctionName`,
+`AuthenticationFunctionName`, `TigerBeetleProcessorName`,
 `TigerBeetleCompletionProcessorName`, `SeatReservationProcessorName`, or
-`SeatReservationCompletionProcessorName` and writes a root-level file named after that
-function, such as `intake-lambda.log`. It uses only the standard
+`SeatReservationCompletionProcessorName`. It writes a root-level file named
+after the deployed function, such as `intake-lambda.log`. It uses the standard
 `AWS_PROFILE` and `AWS_REGION` environment variables, defaulting to `dev` and
 `ca-central-1`:
 
@@ -2785,10 +2796,11 @@ function, such as `intake-lambda.log`. It uses only the standard
 AWS_PROFILE=dev AWS_REGION=ca-central-1 ./lambda_logs.sh intake
 ```
 
-The first run downloads all retained events from
-`/aws/lambda/<function-name>`. Subsequent runs parse the final event header,
-then query beginning with the following millisecond. Event headers contain a
-UTC timestamp without a timezone suffix:
+Lambda creates `/aws/lambda/<function-name>` on first invocation. If the group
+is missing, the helper reports it and exits successfully. The first download
+from an existing group reads all retained events. Subsequent runs parse the
+final event header, then query beginning with the following millisecond. Event
+headers contain a UTC timestamp without a timezone suffix:
 
 ```text
 2026-08-09T19:21:14.335 message
