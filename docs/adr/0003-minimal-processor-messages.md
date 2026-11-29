@@ -12,7 +12,9 @@ so execution is independent of an Operation snapshot and supports another proces
 Intake derives tenant from the verified PASETO subject, forwards the signed `processor_grants`
 claim as typed JSON, and emits null Context. Tenant retains its 1–64-byte UTF-8 contract. Unknown
 fields, duplicate decoded keys and invalid metadata are rejected. Intake owns the envelope metadata.
-Operation identity and public Results are independent of the grant.
+Operation identity and public Result schemas are independent of the grant.
+Grant interpretation belongs to the selected processor. Seat submission applies
+[reservation grants](../SEAT_RESERVATION.md#rejection-workflow) during admission.
 
 Incoming `result_queue` overrides the processor's default result destination. Each processor
 chooses its outgoing route independently; TigerBeetle currently omits it. Public intake exposes

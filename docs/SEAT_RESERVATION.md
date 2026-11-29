@@ -126,13 +126,20 @@ the original Body, null Context, and verified Processor Grants or null. SAM conf
 the existing native route.
 
 Each seat invocation accepts exactly one SQS record. Submission rejects incoming
-Result Queue overrides and non-null incoming Context. Seat admission uses the verified
-tenant and existing Event rules regardless of the grant value. Native dispatch and local
-rejection emit null Processor Grants. Whole-request schema and
-size admission precedes any allocation, Event write or native dispatch. Invalid
-requests produce `invalid_request`. Missing and foreign Events both produce
-`event_unavailable`; only owned Events disclose `event_not_ready`, `event_failed`
-or, when ready, `unknown_class`. Transient reads remain retryable.
+Result Queue overrides and non-null incoming Context. A null `processor_grants`
+value uses standard seat admission. A non-null value must be an object with
+exactly `commands` set to `["reserve_seats"]` and `event_id` set to a canonical
+UUID string. It permits only a `reserve_seats` command for that Event.
+Submission checks the grant after parsing the command and before looking up
+the Event. Seat admission also checks the verified tenant, Event readiness, and
+seat class. Native dispatch and local rejection emit null Processor Grants.
+
+Whole-request schema and size admission precedes any allocation, Event write or
+native dispatch. Invalid requests produce `invalid_request`, including requests
+with a malformed grant or a command or Event ID outside the grant. Missing and
+foreign Events both produce `event_unavailable`. Only owned Events disclose
+`event_not_ready`, `event_failed` or, when ready, `unknown_class`. Transient
+reads remain retryable.
 
 A local failure goes only to the configured `SeatReservationCompletionQueue`:
 

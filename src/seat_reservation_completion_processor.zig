@@ -447,7 +447,7 @@ fn submit_test_confirmation(arena: Allocator, body: []const u8, backend: anytype
         .tenant = "tenant-a",
         .body = try seat.parse_value(arena, body, messages.body_size_max),
         .context = .null,
-        .processor_grants = .{ .string = "opaque-grant" },
+        .processor_grants = .null,
     });
     const response = try submission.handle_invocation(
         arena,
@@ -561,6 +561,85 @@ test "confirmation schema rejects unknown fields before metadata reads or ID gen
     try std.testing.expect(dispatched.processor_grants == .null);
     try std.testing.expectEqual(seat.FailureCode.invalid_request, try seat.local_failure(&dispatched.body));
     try backend.expect_effects(.{ .send_attempts = 1, .published = 1 });
+}
+
+test "seat submission enforces reservation grants before Event lookup" {
+    const event_id = "00112233-4455-6677-8899-aabbccddeeff";
+    const event_field = "\"event_id\":\"" ++ event_id ++ "\"";
+    const reserve = "{\"command\":\"reserve_seats\"," ++ event_field ++
+        ",\"class\":\"a\",\"quantity\":1}";
+    const matching_grant = "{\"commands\":[\"reserve_seats\"]," ++ event_field ++ "}";
+    const cases = [_]struct {
+        grant: []const u8 = matching_grant,
+        body: []const u8 = reserve,
+        event_state: seat.EventState = .ready,
+        event_reads: usize = 0,
+        failure: ?seat.FailureCode = .invalid_request,
+    }{
+        .{ .event_reads = 1, .failure = null },
+        .{ .event_state = .creating, .event_reads = 1, .failure = .event_not_ready },
+        .{ .grant = "{\"commands\":[\"reserve_seats\"]," ++
+            "\"event_id\":\"00000000-0000-0000-0000-000000000002\"}" },
+        .{ .body = "{\"command\":\"create_event\",\"classes\":{\"a\":1},\"timeout_seconds\":30}" },
+        .{ .body = "{\"command\":\"confirm_seats\"," ++ event_field ++ ",\"pending_id\":\"123\"}" },
+        .{ .body = "{\"command\":\"check_seats\"," ++ event_field ++ "}" },
+        .{ .grant = "\"opaque-grant\"" },
+        .{ .grant = "{" ++ event_field ++ "}" },
+        .{ .grant = "{\"commands\":[\"reserve_seats\"]}" },
+        .{ .grant = "{\"commands\":[\"reserve_seats\"]," ++ event_field ++ ",\"extra\":true}" },
+        .{ .grant = "{\"commands\":\"reserve_seats\"," ++ event_field ++ "}" },
+        .{ .grant = "{\"commands\":[]," ++ event_field ++ "}" },
+        .{ .grant = "{\"commands\":[\"reserve_seats\",\"check_seats\"]," ++ event_field ++ "}" },
+        .{ .grant = "{\"commands\":[\"reserve_seat\"]," ++ event_field ++ "}" },
+        .{ .grant = "{\"commands\":[true]," ++ event_field ++ "}" },
+        .{ .grant = "{\"commands\":[\"reserve_seats\"],\"event_id\":1}" },
+        .{ .grant = "{\"commands\":[\"reserve_seats\"]," ++
+            "\"event_id\":\"00112233-4455-6677-8899-AABBCCDDEEFF\"}" },
+    };
+    for (cases) |case| {
+        var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer storage.deinit();
+        const arena = storage.allocator();
+        var backend: test_support.Backend = .{
+            .allocator = arena,
+            .event = try test_support.ready_event(arena),
+        };
+        backend.event.event_id = try seat.canonical_uuid(event_id);
+        backend.event.state = case.event_state;
+        const input = try messages.encode(arena, &.{
+            .operation_id = 5,
+            .tenant = "tenant-a",
+            .body = try seat.parse_value(arena, case.body, messages.body_size_max),
+            .context = .null,
+            .processor_grants = try seat.parse_value(
+                arena,
+                case.grant,
+                messages.processor_grants_size_max,
+            ),
+        });
+        const response = try submission.handle_invocation(
+            arena,
+            try test_support.sqs_event(arena, "reservation-grant", input),
+            &.{ .events_table = "Events", .native_queue = "native", .completion_queue = "completion" },
+            &backend,
+        );
+        try std.testing.expectEqualStrings("{\"batchItemFailures\":[]}", response);
+        try backend.expect_effects(.{
+            .event_reads = case.event_reads,
+            .generated = @intFromBool(case.failure == null),
+            .send_attempts = 1,
+            .published = 1,
+        });
+        const output = backend.outputs[0];
+        const message = try messages.decode(arena, output.body);
+        try std.testing.expect(message.processor_grants == .null);
+        if (case.failure) |failure| {
+            try std.testing.expectEqualStrings("completion", output.queue);
+            try std.testing.expectEqual(failure, try seat.local_failure(&message.body));
+        } else {
+            try std.testing.expectEqualStrings("native", output.queue);
+        }
+    }
 }
 
 test "seat diagnostics retain correlation while suppressing untrusted or grant-bearing previews" {

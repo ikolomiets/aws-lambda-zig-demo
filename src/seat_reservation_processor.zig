@@ -428,6 +428,28 @@ const Admission = union(enum) {
     accepted: struct { command: seat.Command, event: ?seat.Event },
 };
 
+fn validate_processor_grant(
+    grant: *const std.json.Value,
+    command: *const seat.Command,
+) error{ InvalidProcessorGrant, ProcessorGrantMismatch }!void {
+    if (grant.* == .null) return;
+    seat.exact_fields(grant, &.{ "commands", "event_id" }) catch
+        return error.InvalidProcessorGrant;
+
+    const commands = grant.object.get("commands").?;
+    if (commands != .array) return error.InvalidProcessorGrant;
+    if (commands.array.items.len != 1) return error.InvalidProcessorGrant;
+    const allowed = seat.string_value(commands.array.items[0]) catch
+        return error.InvalidProcessorGrant;
+    if (!std.mem.eql(u8, allowed, "reserve_seats")) return error.InvalidProcessorGrant;
+
+    const event_id_text = seat.string_value(grant.object.get("event_id").?) catch
+        return error.InvalidProcessorGrant;
+    const event_id = seat.canonical_uuid(event_id_text) catch return error.InvalidProcessorGrant;
+    if (command.* != .reserve_seats) return error.ProcessorGrantMismatch;
+    if (command.reserve_seats.event_id != event_id) return error.ProcessorGrantMismatch;
+}
+
 fn admission(
     arena: Allocator,
     message: *const messages.Message,
@@ -442,6 +464,9 @@ fn admission(
     };
     const command = seat.command_from_value(arena, &message.body) catch |err| {
         if (err == error.OutOfMemory) return err;
+        return .{ .rejected = .{ .code = .invalid_request, .reason = @errorName(err) } };
+    };
+    validate_processor_grant(&message.processor_grants, &command) catch |err| {
         return .{ .rejected = .{ .code = .invalid_request, .reason = @errorName(err) } };
     };
     const event_id: ?u128 = switch (command) {
