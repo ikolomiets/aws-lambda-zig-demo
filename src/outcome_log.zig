@@ -103,7 +103,7 @@ pub fn recognized_command(value: *const std.json.Value) ?[]const u8 {
     const command = value.object.get("command") orelse return null;
     if (command != .string) return null;
     const commands = [_][]const u8{
-        "create_event", "reserve_seats", "confirm_seats", "check_seats", "get_event",
+        "create_event", "reserve_seats", "confirm_seats", "check_seats", "get_event", "get_events",
     };
     for (commands) |name| {
         if (std.mem.eql(u8, name, command.string)) return name;

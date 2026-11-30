@@ -16,6 +16,7 @@ pub const Phase = enum { submission, completion };
 
 pub const EffectCounts = struct {
     event_reads: usize = 0,
+    event_queries: usize = 0,
     operation_reads: usize = 0,
     generated: usize = 0,
     send_attempts: usize = 0,
@@ -28,6 +29,13 @@ pub const EffectCounts = struct {
     insertions: usize = 0,
     transaction_writes: usize = 0,
     transaction_reads: usize = 0,
+};
+
+pub const QueryPage = struct {
+    items: []const seat.Event = &.{},
+    start_id: ?u128 = null,
+    next_id: ?u128 = null,
+    err: ?anyerror = null,
 };
 
 pub const Backend = struct {
@@ -45,6 +53,8 @@ pub const Backend = struct {
     operation_item: ?[]const events.Attribute = null,
     operation_id: u128 = 1,
     event_read_key: ?seat.EventKey = null,
+    query_tenant: []const u8 = "tenant-a",
+    query_pages: []const QueryPage = &.{},
     read_error: ?anyerror = null,
     fail_next_send: ?anyerror = null,
     fail_next_update: ?anyerror = null,
@@ -90,6 +100,42 @@ pub const Backend = struct {
         std.debug.assert(self.effects.generated < capacity);
         self.effects.generated += 1;
         return 123 + self.effects.generated;
+    }
+
+    pub fn query(
+        self: *Backend,
+        arena: Allocator,
+        request: dynamodb.QueryInput,
+    ) !dynamodb.QueryOutput {
+        try std.testing.expectEqualStrings("Events", request.table_name);
+        try std.testing.expectEqualStrings("#tenant = :tenant", request.key_condition_expression.?);
+        try std.testing.expectEqualStrings("tenant", request.expression_attribute_names.?[0].value);
+        try std.testing.expectEqualStrings(self.query_tenant, request.expression_attribute_values.?[0].value.s.?);
+        try std.testing.expect(request.consistent_read.? and request.scan_index_forward.?);
+        try std.testing.expectEqual(seat.events_count_max, request.limit.?);
+        const index = self.effects.event_queries;
+        self.effects.event_queries += 1;
+        const page = if (self.query_pages.len > 0) self.query_pages[index] else QueryPage{};
+        if (page.start_id) |id| {
+            const expected = try events.read_request(arena, "Events", &.{
+                .tenant = self.query_tenant,
+                .event_id = id,
+            });
+            try std.testing.expectEqualDeep(expected.key, request.exclusive_start_key.?);
+        } else {
+            try std.testing.expectEqual(null, request.exclusive_start_key);
+        }
+        if (page.err) |err| return err;
+        const items = try arena.alloc([]const events.Attribute, page.items.len);
+        for (items, page.items) |*item, *event| item.* = try events.encode_item(arena, event);
+        const next_key = if (page.next_id) |id|
+            (try events.read_request(arena, "Events", &.{
+                .tenant = self.query_tenant,
+                .event_id = id,
+            })).key
+        else
+            null;
+        return .{ .items = items, .last_evaluated_key = next_key };
     }
 
     pub fn send(self: *Backend, _: Allocator, queue: []const u8, body: []const u8) !void {

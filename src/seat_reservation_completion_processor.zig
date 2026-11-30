@@ -328,16 +328,22 @@ fn complete_event_details(
         if (err == error.OutOfMemory) return err;
         return error.InvalidEventDetails;
     };
-    if (command != .get_event) return error.InvalidEventDetails;
     seat.exact_fields(&message.body, &.{ "type", "payload" }) catch
         return error.InvalidEventDetails;
     const result_type = seat.string_value(message.body.object.get("type").?) catch
         return error.InvalidEventDetails;
     if (!std.mem.eql(u8, result_type, "SUCCESS")) return error.InvalidEventDetails;
     const payload = message.body.object.get("payload").?;
-    const event_id = seat.validate_get_event_payload(&payload) catch
-        return error.InvalidEventDetails;
-    if (event_id != command.get_event) return error.InvalidEventDetails;
+    switch (command) {
+        .get_event => |expected_id| {
+            const event_id = seat.validate_get_event_payload(&payload) catch
+                return error.InvalidEventDetails;
+            if (event_id != expected_id) return error.InvalidEventDetails;
+        },
+        .get_events => seat.validate_get_events_payload(&payload) catch
+            return error.InvalidEventDetails,
+        else => return error.InvalidEventDetails,
+    }
     const result: operation.Completion = .{ .success = payload };
     return finalize_operation(arena, message, &result, options, trace, backend);
 }
@@ -379,7 +385,9 @@ fn complete_native(
         if (err == error.OutOfMemory) return err;
         return error.InvalidNativeEvidence;
     };
-    if (context.command == .get_event) return error.InvalidEventDetails;
+    if (context.command == .get_event or context.command == .get_events) {
+        return error.InvalidEventDetails;
+    }
     if (context.command != .create_event) {
         return complete_ready(arena, message, &context, options, trace, backend);
     }
@@ -623,6 +631,278 @@ fn submit_test_get_event(
         options,
         backend,
     );
+}
+
+test "get_events completes an empty tenant list" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var backend: test_support.Backend = .{
+        .allocator = arena,
+        .event = try test_support.ready_event(arena),
+    };
+    try std.testing.expectEqualStrings(seat_ack, try submit_test_get_event(
+        arena,
+        "tenant-a",
+        "{\"command\":\"get_events\"}",
+        &get_event_submission_options,
+        &backend,
+    ));
+    try std.testing.expectEqualStrings("completion", backend.outputs[0].queue);
+    try std.testing.expectEqualStrings(seat_ack, try handle_invocation(
+        arena,
+        try test_support.sqs_event(arena, "get-events", backend.outputs[0].body),
+        &get_event_completion_options,
+        &backend,
+    ));
+    try std.testing.expectEqualStrings(
+        "{\"type\":\"SUCCESS\",\"payload\":{\"events\":[]}}",
+        backend.writes[0].result,
+    );
+    try backend.expect_effects(.{
+        .event_queries = 1,
+        .send_attempts = 1,
+        .published = 1,
+        .update_attempts = 1,
+        .completed = 1,
+    });
+}
+
+const get_events_body = "{\"command\":\"get_events\"}";
+
+test "get_events selects 100 by descending ledger and UUID across DynamoDB pages" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const base = try test_support.ready_event(arena);
+    var rows: [102]seat.Event = undefined;
+    for (&rows, 1..) |*row, id| {
+        row.* = base;
+        row.event_id = id;
+        row.ledger = @intCast(10 + id);
+    }
+    rows[1].ledger = 1_000;
+    rows[1].state = .failed;
+    rows[101].ledger = 1_000;
+    rows[101].state = .creating;
+    var backend: test_support.Backend = .{
+        .allocator = arena,
+        .event = base,
+        .query_pages = &.{
+            .{ .items = rows[0..100], .next_id = 100 },
+            .{ .items = rows[100..], .start_id = 100 },
+        },
+    };
+    try std.testing.expectEqualStrings(seat_ack, try submit_test_get_event(
+        arena,
+        "tenant-a",
+        get_events_body,
+        &get_event_submission_options,
+        &backend,
+    ));
+    try std.testing.expectEqualStrings("completion", backend.outputs[0].queue);
+    try std.testing.expectEqualStrings(seat_ack, try handle_invocation(
+        arena,
+        try test_support.sqs_event(arena, "get-events", backend.outputs[0].body),
+        &get_event_completion_options,
+        &backend,
+    ));
+    const stored = try operation.parseCompletionJSON(arena, backend.writes[0].result);
+    try seat.validate_get_events_payload(&stored.success);
+    const listed = (try seat.required(&stored.success, "events")).array.items;
+    try std.testing.expectEqual(100, listed.len);
+    try std.testing.expectEqual(102, try seat.validate_get_event_payload(&listed[0]));
+    try std.testing.expectEqualStrings("creating", (try seat.required(&listed[0], "state")).string);
+    try std.testing.expectEqual(2, try seat.validate_get_event_payload(&listed[1]));
+    try std.testing.expectEqualStrings("failed", (try seat.required(&listed[1], "state")).string);
+    for (listed[2..], 0..) |*entry, index| {
+        try std.testing.expectEqual(101 - index, try seat.validate_get_event_payload(entry));
+        try std.testing.expectEqualStrings("ready", (try seat.required(entry, "state")).string);
+        try std.testing.expectEqual(10, (try seat.required(entry, "classes")).object.get("a").?.integer);
+    }
+    try backend.expect_effects(.{
+        .event_queries = 2,
+        .send_attempts = 1,
+        .published = 1,
+        .update_attempts = 1,
+        .completed = 1,
+    });
+}
+
+test "get_events retries incomplete queries and sends and preserves the first saved list" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const base = try test_support.ready_event(arena);
+    var backend: test_support.Backend = .{
+        .allocator = arena,
+        .event = base,
+        .fail_next_send = error.AWSFailure,
+        .query_pages = &.{
+            .{ .items = &.{base}, .next_id = base.event_id },
+            .{ .start_id = base.event_id, .err = error.AWSFailure },
+            .{ .items = &.{base} },
+            .{ .items = &.{base} },
+            .{},
+        },
+    };
+    const options = &get_event_submission_options;
+    try std.testing.expectEqualStrings(get_event_retry, try submit_test_get_event(
+        arena,
+        "tenant-a",
+        get_events_body,
+        options,
+        &backend,
+    ));
+    try backend.expect_effects(.{ .event_queries = 2 });
+    try std.testing.expectEqualStrings(get_event_retry, try submit_test_get_event(
+        arena,
+        "tenant-a",
+        get_events_body,
+        options,
+        &backend,
+    ));
+    try std.testing.expectEqualStrings(seat_ack, try submit_test_get_event(
+        arena,
+        "tenant-a",
+        get_events_body,
+        options,
+        &backend,
+    ));
+    try std.testing.expectEqualStrings(seat_ack, try handle_invocation(
+        arena,
+        try test_support.sqs_event(arena, "get-events", backend.outputs[0].body),
+        &get_event_completion_options,
+        &backend,
+    ));
+    backend.operation_item = try test_support.stored_operation(arena, backend.writes[0].result);
+    backend.fail_next_update = error.ConditionalCheckFailed;
+    try std.testing.expectEqualStrings(seat_ack, try submit_test_get_event(
+        arena,
+        "tenant-a",
+        get_events_body,
+        options,
+        &backend,
+    ));
+    var observer = logging.TestObserver.init(arena);
+    var completion_options = get_event_completion_options;
+    completion_options.logger = observer.logger();
+    try std.testing.expectEqualStrings(seat_ack, try handle_invocation(
+        arena,
+        try test_support.sqs_event(arena, "get-events", backend.outputs[1].body),
+        &completion_options,
+        &backend,
+    ));
+    try std.testing.expectEqualStrings("get_events", observer.records.items[0].command.?);
+    try std.testing.expectEqualStrings("winner_observed", observer.records.items[0].outcome);
+    try std.testing.expectEqualStrings("SUCCESS", observer.records.items[0].result_type.?);
+    try backend.expect_effects(.{
+        .event_queries = 5,
+        .send_attempts = 3,
+        .published = 2,
+        .update_attempts = 2,
+        .completed = 1,
+        .operation_reads = 1,
+    });
+}
+
+test "get_events rejects filters and Event-scoped grants before querying" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var backend: test_support.Backend = .{
+        .allocator = arena,
+        .event = try test_support.ready_event(arena),
+    };
+    for ([_][]const u8{
+        "{\"command\":\"get_events\",\"tenant\":\"tenant-b\"}",
+        "{\"command\":\"get_events\",\"limit\":10}",
+        get_events_body,
+    }, 0..) |body, index| {
+        const grant = "{\"SeatReservation\":{\"commands\":[\"get_event\"],\"event_id\":\"" ++
+            get_event_id ++ "\"}}";
+        const envelope = try messages.encode(arena, &.{
+            .operation_id = 1,
+            .tenant = "tenant-a",
+            .body = try seat.parse_value(arena, body, operation.body_size_max),
+            .context = .null,
+            .processor_grants = if (index == 2)
+                try seat.parse_value(arena, grant, messages.processor_grants_size_max)
+            else
+                .null,
+        });
+        try std.testing.expectEqualStrings(seat_ack, try submission.handle_invocation(
+            arena,
+            try test_support.sqs_event(arena, "get-events", envelope),
+            &get_event_submission_options,
+            &backend,
+        ));
+        const output = try messages.decode(arena, backend.outputs[index].body);
+        try std.testing.expectEqual(.invalid_request, try seat.local_failure(&output.body));
+    }
+    try backend.expect_effects(.{ .send_attempts = 3, .published = 3 });
+}
+
+test "get_events discards a foreign query row and a cursor that fails to advance" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const base = try test_support.ready_event(arena);
+    var foreign = base;
+    foreign.tenant = "tenant-b";
+    var backend: test_support.Backend = .{
+        .allocator = arena,
+        .event = base,
+        .query_pages = &.{
+            .{ .items = &.{foreign} },
+            .{ .items = &.{base}, .next_id = base.event_id },
+            .{ .start_id = base.event_id, .next_id = base.event_id },
+        },
+    };
+    for (0..2) |_| {
+        try std.testing.expectEqualStrings(get_event_retry, try submit_test_get_event(
+            arena,
+            "tenant-a",
+            get_events_body,
+            &get_event_submission_options,
+            &backend,
+        ));
+    }
+    try backend.expect_effects(.{ .event_queries = 3 });
+}
+
+test "get_events completion rejects invalid lists" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var backend: test_support.Backend = .{
+        .allocator = arena,
+        .event = try test_support.ready_event(arena),
+    };
+    const entry = "{\"event_id\":\"" ++ get_event_id ++
+        "\",\"state\":\"ready\",\"timeout_seconds\":30,\"classes\":{\"a\":1}}";
+    const cases = [_][]const u8{
+        "{\"events\":[],\"cursor\":\"hidden\"}",
+        "{\"events\":[" ++ entry ++ "," ++ entry ++ "]}",
+        "{\"events\":[{\"event_id\":\"" ++ get_event_id ++ "\"}]}",
+        entry,
+    };
+    for (cases) |payload| {
+        const result = try std.fmt.allocPrint(arena, "{{\"type\":\"SUCCESS\",\"payload\":{s}}}", .{payload});
+        const envelope = try messages.encode(arena, &.{
+            .operation_id = 1,
+            .tenant = "tenant-a",
+            .body = try seat.parse_value(arena, result, messages.body_size_max),
+            .context = try seat.parse_value(arena, get_events_body, messages.context_size_max),
+        });
+        try std.testing.expectEqualStrings(seat_ack, try handle_invocation(
+            arena,
+            try test_support.sqs_event(arena, "get-events", envelope),
+            &get_event_completion_options,
+            &backend,
+        ));
+    }
+    try backend.expect_effects(.{ .report_attempts = cases.len, .reports = cases.len });
 }
 
 test "get_event returns only public metadata for every owned Event state" {

@@ -4,7 +4,7 @@
 
 This document is the maintained specification for the exact Operation name
 `SeatReservation`. Authenticated callers use the existing asynchronous intake
-and query interface to create tenant-owned Seat Events, look up Event details,
+and query interface to create tenant-owned Seat Events, read and list Event details,
 reserve quantities, confirm holds, and inspect availability. TigerBeetle supplies
 balance enforcement and pending-transfer expiry.
 
@@ -69,7 +69,7 @@ The pure [seat domain module](../src/seat_reservation.zig) defines typed command
 Context, public Results, native input serialization, and pre-effect size admission.
 It performs no AWS transport, queue publication, or native calls. The
 [shared persistence module](../src/seat_reservation_persistence.zig) owns
-authoritative Event reads, absent-only insertion and saved-winner resolution,
+authoritative Event reads and listing, absent-only insertion and saved-winner resolution,
 atomic creation finalization, and coherent pair readback. Shared
 [Operation persistence](../src/operation_persistence.zig) constructs guarded
 Operation updates; seat completion orchestrates Operation-only writes and winner
@@ -79,7 +79,7 @@ The independent [ledger counter](../src/ledger_counter.zig) and host
 allocate ledger values from them.
 The [submission](../src/seat_reservation_processor.zig) and
 [completion](../src/seat_reservation_completion_processor.zig) handlers implement
-local Event lookups and rejections, native Event creation, reservations, confirmations,
+local Event reads and rejections, native Event creation, reservations, confirmations,
 and availability observations through authenticated intake and query. Native client
 access and its callback thread remain in TigerBeetle Processor. These boundaries use the existing
 small effect adapters and shared SQS sender without a generic workflow framework.
@@ -424,6 +424,28 @@ then uses the guarded Operation-only update. The first valid saved Result
 preserves the observed state even if the Event changes before query or a
 subsequent retry. A new Operation can observe a later state.
 
+## Event listing workflow
+
+Submit a `SeatReservation` Operation with `{"command":"get_events"}` and poll
+`GET /operations/{id}`. The verified Operation tenant selects the Events.
+The command requires an unscoped token with absent or null Processor Grants.
+
+A successful Result has `type` set to `SUCCESS` and a `payload` with one `events`
+array. Each entry contains the [public Event details](#event-details-workflow)
+for a `creating`, `ready`, or `failed` Event. Events sort by numeric `ledger`
+descending, with descending Event UUID for ties. The list contains the first
+100 entries in that order, or the largest whole prefix that fits the 96 KiB
+complete Result limit. A tenant with no Events receives an empty array. The
+response has no continuation token.
+
+Submission queries the tenant partition with strongly consistent reads. It
+follows DynamoDB page keys internally because the table's sort key is the Event
+UUID. Read cost grows with tenant history. A failed query, invalid returned data,
+or insufficient time to fetch another page triggers retry without publishing a
+partial list. The listing bypasses the ready-Event cache and performs no Event
+writes or native work. Completion validates the list and saves the first valid
+Result through the guarded Operation-only update.
+
 ## Commands
 
 Every public Body is exactly one object with these required fields. There are no
@@ -436,6 +458,7 @@ optional fields, tenant overrides, routes, flags, ledger or native account IDs.
 | `confirm_seats` | `event_id`: canonical UUID; `pending_id`: native ID string |
 | `check_seats` | `event_id`: canonical UUID |
 | `get_event` | `event_id`: canonical UUID |
+| `get_events` | None |
 
 Unknown or missing fields, wrong types, nulls and decoded duplicate keys are
 errors. Reserve accepts one scalar class, never arrays or class Maps. Confirm
@@ -481,6 +504,7 @@ Public Results contain the existing `type`/`payload` wrapper:
 | Confirm | `event_id`, `reservation_id` (the input pending ID) |
 | Check | `event_id`, `classes` mapping every tag to `total` and `available` integers |
 | Get Event | `event_id`, `state`, `timeout_seconds`, `classes` mapping every tag to its configured capacity |
+| Get Events | `events` array of public Event details |
 
 Failure payloads contain only `code`: `invalid_request`, `event_unavailable`,
 `unknown_class`, `event_not_ready`, `event_failed`, `insufficient_seats`,
@@ -653,9 +677,10 @@ resets. The existing domain and composed tests remain socket-free.
 
 | Area | Required scenarios |
 | --- | --- |
-| Admission and messages | All five schemas, decoded duplicates, normalized numbers, UTF-8/tag/ID limits, exact/over byte bounds and transport escaping; invalid input has no allocation, Event write or native dispatch; trusted tenant and explicit Context survive normal and diagnostic hops. |
+| Admission and messages | All six schemas, decoded duplicates, normalized numbers, UTF-8/tag/ID limits, exact/over byte bounds and transport escaping; invalid input has no allocation, Event write or native dispatch; trusted tenant and explicit Context survive normal and diagnostic hops. |
 | Ownership and cache | Missing/foreign equivalence; authorization before readiness/class disclosure, including cache hits; ready-only entries, full 1 MiB accounting, LRU eviction, oversized-entry bypass and request-arena independence; balances remain uncached. |
 | Event details | Owner lookup in all states, exact public projection at maximum class count, no native effects, command and Event-scoped grant enforcement, malformed completion rejection, and immutable Result across retries and Event state changes. |
+| Event listing | Tenant isolation and unscoped grants, empty Results, ledger and UUID order across DynamoDB pages, count and serialized byte bounds, retry without partial publication, and immutable completion. |
 | Allocation and Event insertion | Independent and shared bindings, default/explicit selection, bounds/exhaustion, wrong returned IDs and backing-storage ownership; absent-only setup at 1000, first allocation 1001, explicit uncertainty and no guessed allocation; races resolve to saved Event identities and reconstruct intact initialization chains. |
 | Accounting and observations | Initial funding and account bounds; concurrent all-or-nothing reservations and class independence; full confirmation from every class with inherited debit and effective already-posted success; tenant/Event/credit/ledger/code mismatches before and after posting; expiry without renewal, delayed success and conservative availability after expiry. |
 | Completion and persistence | Exact native families/counts/positions/aliases/fields; invalid evidence creates no public Result; identity/state/absent-Result guards without hash comparison; immutable winners, delayed admission failures, atomic ready/success or failed/failure, coherent readback and contradictory pairs. |

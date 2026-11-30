@@ -23,6 +23,8 @@ pub const Options = struct {
     native_queue: []const u8 = "",
     response_allocator: ?Allocator = null,
     ready_cache: ?*events.ReadyCache = null,
+    query_allocator: ?Allocator = null,
+    deadline_ms: u64 = 0,
 };
 pub const Stage = enum { submission, completion };
 pub const diagnostic_size_max = 8192;
@@ -54,6 +56,8 @@ fn handler(context: lambda.Context, input: []const u8) ![]const u8 {
     const adapter = runtime orelse return error.NotInitialized;
     var options = adapter.options;
     options.logger.request_id = context.request.id;
+    options.query_allocator = context.gpa;
+    options.deadline_ms = context.request.deadline_ms;
     return adapter.invoke(adapter.backend, context.arena, input, &options);
 }
 
@@ -141,6 +145,7 @@ const Runtime = struct {
 const RuntimeEffects = struct {
     resources: *Runtime,
     trace: *logging.Context,
+    deadline_ms: u64,
     pub fn get(
         self: *RuntimeEffects,
         arena: Allocator,
@@ -160,8 +165,31 @@ const RuntimeEffects = struct {
         return response.item;
     }
 
+    pub fn query(
+        self: *RuntimeEffects,
+        arena: Allocator,
+        request: dynamodb.QueryInput,
+    ) !dynamodb.QueryOutput {
+        if (self.deadline_ms != 0) {
+            const now_ms = std.Io.Clock.real.now(self.resources.io).toMilliseconds();
+            const response_margin_ms = 1000;
+            if (now_ms + response_margin_ms >= self.deadline_ms) {
+                return error.EventQueryDeadline;
+            }
+        }
+        var diagnostic: dynamodb.ServiceError = undefined;
+        return self.resources.events.client.query(
+            arena,
+            request,
+            .{ .diagnostic = &diagnostic },
+        ) catch |err| {
+            self.trace.aws_error(err, &diagnostic);
+            if (err == error.ServiceError) diagnostic.deinit();
+            return error.AWSFailure;
+        };
+    }
+
     pub fn send(self: *RuntimeEffects, arena: Allocator, queue: []const u8, body: []const u8) !void {
-        self.trace.record.stage = if (std.mem.eql(u8, queue, self.resources.native_queue)) "native_publish" else "rejection_publish";
         return self.resources.sender.send_observed(arena, queue, body, self.trace);
     }
 
@@ -215,7 +243,11 @@ pub fn handle_invocation(
     const record = &event.records[0];
     trace.record.sqs_message_id = record.message_id;
     const retry = if (comptime @TypeOf(backend) == *Runtime) scoped: {
-        var effects: RuntimeEffects = .{ .resources = backend, .trace = &trace };
+        var effects: RuntimeEffects = .{
+            .resources = backend,
+            .trace = &trace,
+            .deadline_ms = options.deadline_ms,
+        };
         break :scoped process_record(arena, record.message_id, record.body, options, &trace, &effects);
     } else process_record(arena, record.message_id, record.body, options, &trace, backend);
     const should_retry = retry catch |err| failed: {
@@ -271,7 +303,19 @@ fn process_record(
     const rejection = switch (decision) {
         .rejected => |rejection| rejection,
         .get_event => |*event| {
-            try publish_event_details(arena, &message, event, options, trace, backend);
+            try publish_local_success(arena, &message, &.{ .get_event = event }, options, trace, backend);
+            return false;
+        },
+        .get_events => {
+            trace.record.stage = "events_query";
+            const entries = try events.list_events(
+                arena,
+                options.query_allocator orelse arena,
+                options.events_table,
+                message.tenant,
+                backend,
+            );
+            try publish_local_success(arena, &message, &.{ .get_events = entries }, options, trace, backend);
             return false;
         },
         .accepted => |*accepted| {
@@ -287,7 +331,7 @@ fn process_record(
                     trace,
                     backend,
                 ),
-                .get_event => unreachable,
+                .get_event, .get_events => unreachable,
             };
             const published = dispatch catch |err| {
                 if (err == error.InvalidItem or err == error.EventConflict) {
@@ -337,16 +381,16 @@ fn publish_rejection(
     trace.finish(.WARN, "rejection_publish", "rejected", rejection.reason);
 }
 
-fn publish_event_details(
+fn publish_local_success(
     arena: Allocator,
     message: *const messages.Message,
-    event: *const seat.Event,
+    success: *const seat.Success,
     options: *const Options,
     trace: *logging.Context,
     backend: anytype,
 ) !void {
     trace.record.stage = "result_encode";
-    const result = try seat.encode_result(arena, &.{ .success = .{ .get_event = event } });
+    const result = try seat.encode_result(arena, &.{ .success = success.* });
     const output = try messages.encode(arena, &.{
         .operation_id = message.operation_id,
         .tenant = message.tenant,
@@ -404,7 +448,7 @@ fn dispatch_native(
     const attempt_id = switch (command.*) {
         .reserve_seats, .confirm_seats => try backend.generate_id(),
         .create_event, .check_seats => 0,
-        .get_event => unreachable,
+        .get_event, .get_events => unreachable,
     };
     trace.record.stage = "native_encode";
     const body = try seat.encode_native_body(arena, &.{
@@ -470,6 +514,7 @@ const Rejection = struct { code: seat.FailureCode, reason: []const u8 };
 const Admission = union(enum) {
     rejected: Rejection,
     get_event: seat.Event,
+    get_events,
     accepted: struct { command: seat.Command, event: ?seat.Event },
 };
 
@@ -498,7 +543,7 @@ fn validate_processor_grant(
             return error.InvalidProcessorGrant;
         switch (allowed) {
             .get_event, .check_seats, .reserve_seats => {},
-            .create_event, .confirm_seats => return error.InvalidProcessorGrant,
+            .create_event, .confirm_seats, .get_events => return error.InvalidProcessorGrant,
         }
         if (requested_command == allowed) command_matches = true;
     }
@@ -530,6 +575,7 @@ fn admission(
     validate_processor_grant(&message.processor_grants, &command) catch |err| {
         return .{ .rejected = .{ .code = .invalid_request, .reason = @errorName(err) } };
     };
+    if (command == .get_events) return .get_events;
     var saved: ?seat.Event = null;
     if (seat.command_event_id(&command)) |id| {
         trace.record.stage = "event_read";
@@ -699,4 +745,112 @@ test "runtime integration: seat submission reports malformed SQS input and recov
     try run_runtime_test(&fixture, &script);
     try fixture.expect_recovery();
     try fixture.backend.expect_effects(.{ .event_reads = 1, .generated = 1, .send_attempts = 1, .published = 1 });
+}
+
+test "runtime integration: seat submission queries DynamoDB with the tenant and cursor" {
+    if (comptime !runtime_tests_enabled) return error.SkipZigTest;
+    const io = std.testing.io;
+    const loopback: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try loopback.listen(io, .{ .mode = .stream });
+    defer listener.deinit(io);
+
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var first = try test_support.ready_event(arena);
+    first.event_id = 1;
+    var second = first;
+    second.event_id = 2;
+    second.ledger += 1;
+    const key = try events.read_request(arena, "Events", &.{ .tenant = first.tenant, .event_id = first.event_id });
+    const key_json = try aws.json.jsonStringify(key.key, arena);
+    const first_json = try aws.json.jsonStringify(try events.encode_item(arena, &first), arena);
+    const second_json = try aws.json.jsonStringify(try events.encode_item(arena, &second), arena);
+    const pages = [2][]const u8{
+        try std.fmt.allocPrint(arena, "{{\"Items\":[{s}],\"LastEvaluatedKey\":{s}}}", .{ first_json, key_json }),
+        try std.fmt.allocPrint(arena, "{{\"Items\":[{s}]}}", .{second_json}),
+    };
+    var peer = try io.concurrent(serve_events_query, .{ &listener, io, &pages });
+    defer peer.cancel(io) catch {};
+
+    var environment = std.process.Environ.Map.init(arena);
+    defer environment.deinit();
+    try environment.put("AWS_ACCESS_KEY_ID", "fixture");
+    try environment.put("AWS_SECRET_ACCESS_KEY", "fixture");
+    try environment.put("AWS_EC2_METADATA_DISABLED", "true");
+    try environment.put("AWS_CONFIG_FILE", "/dev/null");
+    try environment.put("AWS_SHARED_CREDENTIALS_FILE", "/dev/null");
+    try environment.put("EVENTS_TABLE_NAME", "Events");
+    var resources: Runtime = undefined;
+    resources.io = io;
+    resources.config = try aws.Config.load(arena, io, &environment, .{
+        .region = "ca-central-1",
+        .endpoint_url = try std.fmt.allocPrint(arena, "http://{f}", .{listener.socket.address}),
+        .max_attempts = 1,
+    });
+    defer resources.config.deinit();
+    try resources.events.init(arena, &resources.config, &environment);
+    defer resources.events.deinit();
+    var trace = logging.Context.init(.{}, .seat_submission);
+    var effects: RuntimeEffects = .{ .resources = &resources, .trace = &trace, .deadline_ms = 0 };
+    const listed = try events.list_events(arena, std.testing.allocator, "Events", first.tenant, &effects);
+    try peer.await(io);
+    try std.testing.expectEqual(2, listed.len);
+    try std.testing.expectEqual(second.event_id, listed[0].event_id);
+    try std.testing.expectEqual(first.event_id, listed[1].event_id);
+    effects.deadline_ms = 1;
+    try std.testing.expectError(error.EventQueryDeadline, events.list_events(arena, std.testing.allocator, "Events", first.tenant, &effects));
+}
+
+fn serve_events_query(
+    listener: *std.Io.net.Server,
+    io: std.Io,
+    pages: *const [2][]const u8,
+) !void {
+    for (pages, 0..) |page, index| {
+        const connection = try listener.accept(io);
+        defer connection.close(io);
+        var input: [4096]u8 = undefined;
+        var output: [1024]u8 = undefined;
+        var reader = connection.reader(io, &input);
+        var writer = connection.writer(io, &output);
+        var server: std.http.Server = .init(&reader.interface, &writer.interface);
+        var request = try server.receiveHead();
+        try std.testing.expectEqual(.POST, request.head.method);
+        try std.testing.expectEqualStrings("/", request.head.target);
+        var headers = request.iterateHeaders();
+        var target: ?[]const u8 = null;
+        while (headers.next()) |header| {
+            if (std.ascii.eqlIgnoreCase(header.name, "x-amz-target")) target = header.value;
+        }
+        try std.testing.expectEqualStrings("DynamoDB_20120810.Query", target orelse return error.MissingTarget);
+        var body_buffer: [4096]u8 = undefined;
+        const length = request.head.content_length orelse return error.MissingRequestBody;
+        if (length > body_buffer.len) return error.OversizedRequestBody;
+        const body_reader = try request.readerExpectContinue(&body_buffer);
+        const parsed = try std.json.parseFromSlice(
+            std.json.Value,
+            std.testing.allocator,
+            try body_reader.take(@intCast(length)),
+            .{},
+        );
+        defer parsed.deinit();
+        const object = parsed.value.object;
+        try std.testing.expectEqualStrings("Events", object.get("TableName").?.string);
+        try std.testing.expectEqualStrings("#tenant = :tenant", object.get("KeyConditionExpression").?.string);
+        try std.testing.expect(object.get("ConsistentRead").?.bool);
+        const tenant = object.get("ExpressionAttributeValues").?.object.get(":tenant").?;
+        try std.testing.expectEqualStrings("tenant-a", tenant.object.get("S").?.string);
+        const start = object.get("ExclusiveStartKey");
+        if (index == 0) {
+            try std.testing.expectEqual(null, start);
+        } else {
+            const id = start.?.object.get("event_id").?.object.get("S").?.string;
+            try std.testing.expectEqual(1, try seat.canonical_uuid(id));
+        }
+        try request.respond(page, .{
+            .keep_alive = false,
+            .extra_headers = &.{.{ .name = "Content-Type", .value = "application/x-amz-json-1.0" }},
+        });
+    }
 }

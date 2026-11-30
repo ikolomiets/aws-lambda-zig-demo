@@ -469,7 +469,7 @@ redrive policy. Existing native mappings retain batch sizes 10 and 1.
 
 | Function | Table permissions | Queue permissions |
 | --- | --- | --- |
-| Seat submission | `GetItem`/`PutItem` on Events; `GetItem`/`UpdateItem` on the selected counter table | Poll seat submissions; send native work and seat completions |
+| Seat submission | `GetItem`/`PutItem`/`Query` on Events; `GetItem`/`UpdateItem` on the selected counter table | Poll seat submissions; send native work and seat completions |
 | Seat completion | `GetItem`/`UpdateItem` on Events and Operations | Poll seat completions |
 
 Polling grants `sqs:ReceiveMessage`, `sqs:DeleteMessage` and
@@ -611,6 +611,13 @@ Seat Reservation completion handler before the updated submission handler. The
 completion handler accepts the new Event details success Body alongside the existing
 messages. If rolling back, stop new `get_event` submissions and drain their queued
 and in-flight work, including completions, before reverting the completion handler.
+
+For [`get_events`](SEAT_RESERVATION.md#event-listing-workflow), apply the Events
+table's new Query permission through a full SAM deployment. Enable callers
+after both Seat Reservation handlers and submission IAM are current. When
+updating function code separately, activate completion support before the
+submission handler. For rollback, stop new list submissions and drain queued
+and in-flight list work, including completions, before reverting completion support.
 
 Per-message routing does not expand IAM: the template still permits the executor to send only to
 CompletionQueue. Adding an internal processor destination requires an explicit send grant and
@@ -3010,18 +3017,18 @@ TigerBeetle processor itself has no DynamoDB permissions.
 ### Seat Event metadata utility
 
 The host `events` utility reads and inserts Event metadata in `SeatEventsTable`.
-The `events.sh` wrapper submits public creation, reservation, confirmation and
-availability Operations and reads metadata from the selected stack. SAM provisions
-the table without TTL independently of Operations.
+The `events.sh` wrapper submits Seat Reservation Operations for creation, Event
+details and listing, reservations, confirmations, and availability. Its `read`
+command reads metadata from DynamoDB. SAM provisions the table without TTL
+independently of Operations.
 
 The table requires separate String keys `tenant` (partition) and `event_id`
 (sort), without TTL. The direct binary uses the pinned SDK's standard AWS
 credentials, profile, Region and endpoint configuration. Authenticate the
 selected identity before table commands; it needs table-scoped `dynamodb:PutItem`
-and `dynamodb:GetItem`. Wrapper execution needs AWS CLI credential export;
-creation, reservations, confirmations and availability checks additionally need
-`cloudformation:DescribeStacks` to discover `OperationsApiUrl` and a valid
-`PASETO_TOKEN`. Wrapper reads need
+and `dynamodb:GetItem`. Wrapper execution needs AWS CLI credential export.
+Processor commands need a valid `PASETO_TOKEN` and, when `--api-url` is omitted,
+`cloudformation:DescribeStacks` to discover `OperationsApiUrl`. Direct wrapper reads need
 `cloudformation:DescribeStackResource` and `dynamodb:GetItem`. These are operator
 permissions; this utility adds no Lambda IAM or SAM resources.
 
@@ -3077,8 +3084,8 @@ or without a session token, and disables EC2 metadata discovery.
 
 For HTTP commands, `--api-url https://api.example.com` before the command selects
 an existing custom-domain HTTPS origin instead of discovering `OperationsApiUrl`.
-The option applies to creation, availability checks, reservations and confirmations,
-including all Operation polling. The origin accepts an optional trailing slash
+The option applies to all processor commands and their Operation polling.
+The origin accepts an optional trailing slash
 and no credentials, path prefix, query string, or fragment. It must already map
 to the selected stack's API and stage at the root. AWS credential/profile handling
 is unchanged; the wrapper does not configure DNS, certificates, or API mappings.
@@ -3094,10 +3101,9 @@ If credential export fails for a profile configured with `sso_session` or legacy
 [`aws sso login`](https://docs.aws.amazon.com/cli/latest/reference/sso/login.html)
 once using the same profile selection, then retries export once. Login can open
 the browser and require you to complete sign-in. Login instructions and progress
-go to stderr; stdout retains the command's JSON output. This recovery applies to
-`create`, `read`, `check_seats`, `reserve_seat` and `confirm_seats`. Non-SSO export
-failures, failed login and a failed retry exit `2` before resource discovery or
-Operation submission.
+go to stderr; stdout retains the command's JSON output. All wrapper commands
+use this recovery. Non-SSO export failures, failed login and a failed retry exit
+`2` before resource discovery or Operation submission.
 
 Wrapper creation takes required, repeatable `--class TAG=COUNT` arguments instead
 of stdin JSON. There are no default seat classes or counts. It accepts 1–31
@@ -3125,6 +3131,19 @@ It prints the intake Operation JSON and does not wait for initialization.
 completion. Retry uncertain requests with the same UUID, classes, and timeout.
 For administrative metadata insertion with supplied ledger/account IDs, invoke
 `zig-out/bin/events create` directly with the JSON document shown above.
+
+Wrapper `get_event` requires `--event-id UUID` and returns
+[public Event details](SEAT_RESERVATION.md#event-details-workflow). Wrapper
+`get_events` takes no command options and returns the
+[tenant's Event list](SEAT_RESERVATION.md#event-listing-workflow) in descending
+ledger order, with up to 100 entries and no client pagination. Both use the
+tenant from `PASETO_TOKEN`. The list requires a token without Processor Grants.
+With AWS credentials and `PASETO_TOKEN` already exported:
+
+```sh
+./events.sh get_event --event-id 00000000-0000-0000-0000-000000000001
+./events.sh get_events
+```
 
 Wrapper availability checks require `--event-id` and accept the shared profile,
 Region and stack selectors. `PASETO_TOKEN` supplies the tenant; `--tenant` is
@@ -3198,13 +3217,13 @@ and Context decoders reject `class`; they do not accept both schemas. Existing E
 metadata and pending reservations need no migration, and previously completed
 Operations keep their original Results, including any saved `class` field.
 
-Each check, reservation or confirmation generates a fresh Operation UUID,
-independently of the Event UUID. The handler derives the tenant from the verified
+Each Event details request, list, check, reservation or confirmation generates
+a fresh Operation UUID independently of any Event UUID. The handler derives the tenant from the verified
 token. The wrapper takes that tenant from the authenticated intake response and
 verifies it on subsequent query responses, without decoding token
 claims or sending a tenant override in the public Body. No host binary is
-required. `OperationsApiUrl` is resolved and validated as an HTTPS origin before
-submission; the wrapper constructs both routes from it.
+required. The wrapper validates the selected HTTPS origin and constructs both
+routes from it before submission.
 
 After submission, the wrapper immediately queries the new Operation and waits
 one second between subsequent reads while its state is `SUBMITTED`. It has no
@@ -3220,7 +3239,8 @@ inspect an uncertain request. The wrapper does not automatically resubmit uncert
 requests. Running `reserve_seat` again creates a new Operation and may reserve
 additional seats; inspect the reported Operation UUID before deciding to repeat it.
 
-Wrapper reads require explicit `--tenant` and `--event-id` arguments. The tenant
+`./events.sh read` returns persisted Event metadata directly from DynamoDB.
+It requires explicit `--tenant` and `--event-id` arguments. The tenant
 contains 1–64 UTF-8 bytes. Reads use AWS IAM for metadata access and do not parse
 or require `PASETO_TOKEN`. They resolve the `SeatEventsTable` logical resource
 through CloudFormation's `describe-stack-resource`, export `EVENTS_TABLE_NAME`,

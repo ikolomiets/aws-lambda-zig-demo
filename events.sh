@@ -23,6 +23,8 @@ Usage:
   events.sh create --class TAG=COUNT [--class TAG=COUNT ...]
                    [--timeout-seconds SECONDS] [--event-id UUID]
   events.sh read --tenant TENANT --event-id UUID
+  events.sh get_event --event-id UUID
+  events.sh get_events
   events.sh check_seats --event-id UUID
   events.sh reserve_seat --event-id UUID --class TAG --quantity COUNT
   events.sh confirm_seats --event-id UUID --reservation-id ID
@@ -39,9 +41,18 @@ Commands:
     timeout are positive u32.
 
   read
-    Returns persisted Event metadata using the prebuilt zig-out/bin/events.
+    Returns persisted Event metadata directly from DynamoDB.
+    Uses the prebuilt zig-out/bin/events.
     Requires explicit --tenant and --event-id.
     AWS credentials authorize metadata reads.
+
+  get_event
+    Returns public details for --event-id through a SeatReservation Operation.
+    PASETO_TOKEN supplies the tenant.
+
+  get_events
+    Lists up to 100 public Event details in descending ledger order.
+    Takes no command options and requires PASETO_TOKEN without Processor Grants.
 
   check_seats
     Requires --event-id and PASETO_TOKEN, which supplies the tenant.
@@ -60,9 +71,9 @@ Commands:
     Tenant overrides are rejected; the verified token supplies the tenant.
 
 Operation output:
-  Checks, reservations and confirmations submit a fresh Operation, then query
-  every second until COMPLETED. Polling has no overall limit and requires no
-  host binary.
+  Event details, lists, checks, reservations and confirmations submit a fresh
+  Operation, then query every second until COMPLETED. Polling has no overall
+  limit and requires no host binary.
 
   Each query prints its Operation; the final one includes its SUCCESS or
   FAILURE result. Either terminal result exits 0.
@@ -72,9 +83,9 @@ Operation output:
 
 HTTP endpoint:
   --api-url URL selects an existing HTTPS origin instead of OperationsApiUrl
-  for create, check_seats, reserve_seat and confirm_seats. Supply it before
-  the command. The origin must map to the selected stack's API and stage at
-  the root. The read command uses DynamoDB directly and rejects this option.
+  for processor commands. Supply it before the command. The origin must
+  map to the selected stack's API and stage at the root. The read command uses
+  DynamoDB directly and rejects this option.
 
 AWS configuration:
   Options override the environment. Selection order:
@@ -99,7 +110,7 @@ while [ "$#" -gt 0 ]; do
             value="$2"; shift 2 ;;
         --profile=*|--region=*|--stack-name=*|--api-url=*)
             value="${option#*=}"; option="${option%%=*}"; shift ;;
-        create|read|check_seats|reserve_seat|confirm_seats) break ;;
+        create|read|get_event|get_events|check_seats|reserve_seat|confirm_seats) break ;;
         *) fail 'invalid invocation; use --help' ;;
     esac
     [ -n "$value" ] || fail 'wrapper option values must be nonempty'
@@ -127,6 +138,9 @@ if [ -n "$operations_api_url" ]; then
 fi
 
 event_id= tenant= timeout_seconds=300 classes='{}' class_count=0 seat_class= quantity= reservation_id=
+if [ "$command_name" = get_events ] && [ "$#" -ne 0 ]; then
+    fail 'get_events takes no command options'
+fi
 while [ "$#" -gt 0 ]; do
     option="$1"
     case "$command_name:$option" in
@@ -150,7 +164,7 @@ while [ "$#" -gt 0 ]; do
         --tenant)
             if [ "$command_name" = check_seats ]; then continue; fi
             [ "$command_name" = read ] && [ -z "$tenant" ] ||
-                fail '--tenant is accepted once for read only; create, reserve_seat and confirm_seats use PASETO_TOKEN'
+                fail '--tenant is accepted once for read only'
             tenant="$value"
             printf '%s' "$tenant" | jq -Rse 'utf8bytelength >= 1 and utf8bytelength <= 64' \
                 >/dev/null || fail 'tenant must contain 1-64 UTF-8 bytes' ;;
@@ -221,7 +235,9 @@ else
         [ -n "$tenant" ] && [ -n "$event_id" ] || fail 'read requires --tenant and --event-id'
         [ -x "$root/zig-out/bin/events" ] || fail 'missing executable: run zig build build-events first'
     else
-        [ -n "$event_id" ] || fail "$command_name requires --event-id"
+        if [ "$command_name" != get_events ]; then
+            [ -n "$event_id" ] || fail "$command_name requires --event-id"
+        fi
         if [ "$command_name" = reserve_seat ]; then
             [ -n "$seat_class" ] && [ -n "$quantity" ] ||
                 fail 'reserve_seat requires --class and --quantity'
@@ -239,9 +255,13 @@ else
                 --arg pending "$reservation_id" \
                 '{id:$id,name:"SeatReservation",body:{command:"confirm_seats",event_id:$event,
                     pending_id:$pending}}')"
+        elif [ "$command_name" = get_events ]; then
+            request="$(jq -cn --arg id "$operation_id" \
+                '{id:$id,name:"SeatReservation",body:{command:"get_events"}}')"
         else
             request="$(jq -cn --arg id "$operation_id" --arg event "$event_id" \
-                '{id:$id,name:"SeatReservation",body:{command:"check_seats",event_id:$event}}')"
+                --arg command "$command_name" \
+                '{id:$id,name:"SeatReservation",body:{command:$command,event_id:$event}}')"
         fi
     fi
 fi
@@ -312,13 +332,18 @@ stack_url() {
 
 expected_tenant=null
 http_operation() {
-    local method="$1" url="$2" body="${3:-}" response status
+    local method="$1" url="$2" body="${3:-}" response status max_response_size=65536
+    if [ "$command_name" = get_events ] && [ "$method" = GET ]; then
+        # Match operation.output_size_max (Result, Body, and Operation fields).
+        max_response_size=104448
+    fi
     # Keep the bearer token out of process arguments and temporary files.
     response="$(
         {
             printf 'url = %s\n' "$(printf '%s' "$url" | jq -Rs .)"
             printf 'request = "%s"\nsilent\nshow-error\nconnect-timeout = 5\nmax-time = 30\n' "$method"
-            printf 'max-filesize = 65536\nproto = "=https"\nwrite-out = "\\n%%{http_code}"\n'
+            printf 'max-filesize = %s\nproto = "=https"\nwrite-out = "\\n%%{http_code}"\n' \
+                "$max_response_size"
             printf 'header = %s\n' "$(printf 'Authorization: Bearer %s' "$owner_token" | jq -Rs .)"
             if [ -n "$body" ]; then
                 printf 'header = "Content-Type: application/json"\ndata = %s\n' \

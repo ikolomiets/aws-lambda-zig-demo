@@ -351,12 +351,15 @@ clock. The Query case freezes only the handler's cache clock to keep the
 one-second cache valid between scripted invocations.
 
 Both Seat Reservation handlers use the same
-[test support](../../tests/seat_test_support.zig). Their six cases
+[test support](../../tests/seat_test_support.zig). Their six event-loop cases
 exercise ready-Event cache reuse across warm invocations, submission publication
 retry, Completion retry after an uncertain write with authoritative submitted-state
 readback, and malformed-SQS error reporting followed by successful processing.
 Captured publications, writes and logs use test-owned memory so assertions remain
 valid after invocation arena resets.
+An additional loopback DynamoDB peer verifies the seat submission SDK Query
+request, including tenant, consistency and pagination keys, and the returned
+ledger order.
 
 The authentication cases drive the real entry point with simulated secrets and
 storage. The loopback GitHub peer checks direct exchange, zero-scope device

@@ -839,7 +839,7 @@ Resources:
               Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes]
               Resource: !GetAtt SeatReservationQueue.Arn
             - Effect: Allow
-              Action: [dynamodb:GetItem, dynamodb:PutItem]
+              Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:Query]
               Resource: !GetAtt SeatEventsTable.Arn
             - Effect: Allow
               Action: [dynamodb:GetItem, dynamodb:UpdateItem]

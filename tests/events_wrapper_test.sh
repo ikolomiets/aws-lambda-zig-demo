@@ -6,7 +6,8 @@ trap 'rm -rf -- "$TEST_DIR"' EXIT
 mkdir -p "$TEST_DIR/repo/zig-out/bin" "$TEST_DIR/bin"
 cp "$REPOSITORY_ROOT/events.sh" "$TEST_DIR/repo/"
 while IFS= read -r key; do unset "$key"; done < <(compgen -e | sed -n '/^AWS_/p')
-unset PROFILE REGION STACK_NAME PASETO_TOKEN PASETO_FOREIGN_TOKEN PASETO_PRIVATE_KEY
+unset PROFILE REGION STACK_NAME OPERATIONS_API_URL
+unset PASETO_TOKEN PASETO_FOREIGN_TOKEN PASETO_PRIVATE_KEY
 export AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null
 export PATH="$TEST_DIR/bin:$PATH" AWS_CALLS="$TEST_DIR/aws-calls" REQUEST_FILE="$TEST_DIR/request"
 export HTTP_CALLS="$TEST_DIR/http-calls" SLEEP_CALLS="$TEST_DIR/sleep-calls" QUERY_COUNT="$TEST_DIR/query-count"
@@ -105,10 +106,17 @@ case "$method" in
         status="${QUERY_HTTP_STATUS:-200}" ;;
     *) exit 96 ;;
 esac
-jq -c --arg state "$state" --arg tenant "$tenant" --arg type "${RESULT_TYPE:-SUCCESS}" \
+response="$(jq -c --arg state "$state" --arg tenant "$tenant" --arg type "${RESULT_TYPE:-SUCCESS}" \
     --arg code "${RESULT_CODE:-event_unavailable}" \
     --arg id "${QUERY_OPERATION_ID:-}" --arg name "${QUERY_OPERATION_NAME:-SeatReservation}" \
-    --argjson missing "${MISSING_RESULT:-false}" '
+    --argjson missing "${MISSING_RESULT:-false}" --argjson large "${LARGE_EVENT_LIST:-false}" '
+    def details($event): {event_id:$event,state:"ready",timeout_seconds:300,classes:{general:100}};
+    def event_list:
+        if $large then
+            [range(100;0;-1) as $n
+                | details("00000000-0000-0000-0000-" + ("0" * 12 + ($n|tostring))[-12:])
+                | .classes = ([range(7) | {key:(tostring + ("\"" * 50)),value:100}] | from_entries)]
+        else [] end;
     {id:.id,name:.name,tenant:$tenant,state:$state} +
     (if $state == "COMPLETED" and ($missing|not) then
         {result:{type:$type,payload:(if $type == "FAILURE" then {code:$code}
@@ -116,13 +124,18 @@ jq -c --arg state "$state" --arg tenant "$tenant" --arg type "${RESULT_TYPE:-SUC
                 {event_id:.body.event_id,class:.body.class,quantity:.body.quantity,reservation_id:"123"}
             elif .body.command == "confirm_seats" then
                 {event_id:.body.event_id,reservation_id:.body.pending_id}
+            elif .body.command == "get_event" then details(.body.event_id)
+            elif .body.command == "get_events" then {events:event_list}
             else {event_id:.body.event_id,classes:{general:{total:100,available:97}}} end)}}
      else {} end)
     | if $state == "COMPLETED" then
         .name = $name | if $id != "" then .id = $id else . end
       else . end
-    ' "$REQUEST_FILE"
-printf '%s\n' "$status"
+    ' "$REQUEST_FILE")"
+max_response_size="$(printf '%s\n' "$config" | sed -n 's/^max-filesize = //p')"
+export LC_ALL=C
+[ "$((${#response} + 1))" -le "$max_response_size" ] || exit 63
+printf '%s\n%s\n' "$response" "$status"
 MOCK
 cat >"$TEST_DIR/bin/sleep" <<'MOCK'
 #!/usr/bin/env bash
@@ -133,7 +146,7 @@ MOCK
 chmod +x "$TEST_DIR/bin/aws" "$TEST_DIR/bin/curl" "$TEST_DIR/bin/sleep"
 
 # Help and bad invocations require no credentials, binary, or cloud discovery.
-for args in help create read check_seats reserve_seat confirm_seats; do
+for args in help create read get_event get_events check_seats reserve_seat confirm_seats; do
     if [ "$args" = help ]; then run_events --help >/dev/null
     else run_events "$args" --help >/dev/null; fi
 done
@@ -162,6 +175,15 @@ reject create --class general=3 --tenant=override
 reject --profile= create --class general=3
 reject --region --stack-name stack create --class general=3
 reject read --event-id "$EVENT_ID"
+reject get_event
+reject get_event --event-id invalid
+reject get_event --event-id "$EVENT_ID" --tenant fixture-owner
+reject get_event --event-id "$EVENT_ID" --event-id "$EVENT_ID"
+reject get_events --event-id "$EVENT_ID"
+reject get_events --tenant fixture-owner
+reject get_events --limit=100
+PASETO_TOKEN= reject get_event --event-id "$EVENT_ID"
+PASETO_TOKEN= reject get_events
 reject check_seats
 reject check_seats --tenant fixture-owner
 reject check_seats --event-id bad
@@ -268,13 +290,42 @@ contains "$calls" OperationsApiUrl
 contains "$calls" '--stack-name check-stack'
 case "$calls" in *describe-stack-resource*) fail_test 'check read Event metadata' ;; esac
 
+# The processor reads use fresh Operations and the list can exceed 64 KiB.
+: >"$AWS_CALLS"
+: >"$HTTP_CALLS"
+output="$(SUBMITTED_READS=0 run_events get_event --event-id "$EVENT_ID")"
+jq -e --arg event "$EVENT_ID" '.name == "SeatReservation" and .id != $event and
+    .body == {command:"get_event",event_id:$event}' "$REQUEST_FILE" >/dev/null
+printf '%s\n' "$output" | jq -e --arg event "$EVENT_ID" --arg id "$(jq -r .id "$REQUEST_FILE")" '
+    .id == $id and .state == "COMPLETED" and .result ==
+    {type:"SUCCESS",payload:{event_id:$event,state:"ready",timeout_seconds:300,classes:{general:100}}}
+' >/dev/null
+contains "$(cat "$HTTP_CALLS")" "GET https://operations.invalid/operations/$(jq -r .id "$REQUEST_FILE")"
+
+output="$(SUBMITTED_READS=0 LARGE_EVENT_LIST=true run_events get_events)"
+jq -e '.name == "SeatReservation" and .body == {command:"get_events"}' "$REQUEST_FILE" >/dev/null
+[ "$(printf '%s' "$output" | wc -c | tr -d ' ')" -gt 65536 ] ||
+    fail_test 'the list fixture did not exceed the original download limit'
+printf '%s\n' "$output" | jq -e '.state == "COMPLETED" and .result.type == "SUCCESS" and
+    (.result.payload.events | length == 100 and
+        .[0].event_id == "00000000-0000-0000-0000-000000000100" and
+        .[-1].event_id == "00000000-0000-0000-0000-000000000001")' >/dev/null
+case "$(cat "$AWS_CALLS")" in *SeatEventsTable*) fail_test 'processor reads used direct table access' ;; esac
+
+output="$(SUBMITTED_READS=0 run_events get_events)"
+printf '%s\n' "$output" | jq -e '.result == {type:"SUCCESS",payload:{events:[]}}' >/dev/null
+output="$(SUBMITTED_READS=0 RESULT_TYPE=FAILURE run_events get_event --event-id "$EVENT_ID")"
+printf '%s\n' "$output" | jq -e \
+    '.state == "COMPLETED" and .result == {type:"FAILURE",payload:{code:"event_unavailable"}}' >/dev/null
+
 # Every HTTP command uses the explicit origin for submission and all polling.
-for command_name in create check_seats reserve_seat confirm_seats; do
+for command_name in create get_event get_events check_seats reserve_seat confirm_seats; do
     command_args=("$command_name" --event-id "$EVENT_ID")
     api_arguments=(--api-url https://custom-api.invalid)
     case "$command_name" in
         create) command_args+=(--class general=3)
             api_arguments=(--api-url=https://custom-api.invalid/) ;;
+        get_events) command_args=(get_events) ;;
         reserve_seat) command_args+=(--class general --quantity 2) ;;
         confirm_seats) command_args+=(--reservation-id 123)
             api_arguments=(--api-url=https://custom-api.invalid/) ;;

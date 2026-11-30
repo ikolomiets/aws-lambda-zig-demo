@@ -7,6 +7,7 @@ pub const class_count_max = 31;
 pub const tag_size_max = 54;
 pub const event_size_max = 16 * 1024;
 pub const item_size_max = 32 * 1024;
+pub const events_count_max = 100;
 pub const supply_max: u64 = 133_143_986_145;
 pub const native_id_max: u128 = std.math.maxInt(u128) - 1;
 
@@ -53,6 +54,7 @@ pub const Command = union(enum) {
     confirm_seats: ConfirmSeats,
     check_seats: u128,
     get_event: u128,
+    get_events,
 
     pub fn jsonStringify(command: Command, json: anytype) !void {
         try write_command(json, &command, null);
@@ -171,6 +173,7 @@ pub fn validate_completion(completion: *const operation.Completion) !void {
 
 fn validate_success_payload(payload: *const std.json.Value) !void {
     if (payload.* != .object) return error.InvalidRequest;
+    if (payload.object.contains("events")) return validate_get_events_payload(payload);
     if (payload.object.contains("state")) {
         _ = try validate_get_event_payload(payload);
         return;
@@ -218,6 +221,21 @@ pub fn validate_get_event_payload(payload: *const std.json.Value) !u128 {
     return event_id;
 }
 
+pub fn validate_get_events_payload(payload: *const std.json.Value) !void {
+    try exact_fields(payload, &.{"events"});
+    const list = try required(payload, "events");
+    if (list != .array) return error.InvalidSeatResult;
+    if (list.array.items.len > events_count_max) return error.InvalidSeatResult;
+    var ids: [events_count_max]u128 = undefined;
+    for (list.array.items, 0..) |*entry, index| {
+        const id = try validate_get_event_payload(entry);
+        if (std.mem.findScalar(u128, ids[0..index], id) != null) {
+            return error.InvalidSeatResult;
+        }
+        ids[index] = id;
+    }
+}
+
 pub const Availability = struct { tag: Tag, total: u32, available: u32 };
 pub const Success = union(enum) {
     create_event: u128,
@@ -225,6 +243,7 @@ pub const Success = union(enum) {
     confirm_seats: ConfirmSeats,
     check_seats: struct { event_id: u128, classes: []const Availability },
     get_event: *const Event,
+    get_events: []const Event,
 };
 pub const Result = union(enum) {
     success: Success,
@@ -270,19 +289,53 @@ fn write_success(json: anytype, success: *const Success) !void {
             }
             try json.endObject();
         },
-        .get_event => |event| {
-            try uuid_field(json, "event_id", event.event_id);
-            try field(json, "state", @tagName(event.state));
-            try field(json, "timeout_seconds", event.timeout_seconds);
-            try json.objectField("classes");
-            try json.beginObject();
-            for (event.classes) |*class| try field(json, class.tag.slice(), class.total);
-            try json.endObject();
+        .get_event => |event| try (EventDetails{ .event = event }).write_fields(json),
+        .get_events => |entries| {
+            try json.objectField("events");
+            try json.beginArray();
+            for (entries) |*event| try json.write(EventDetails{ .event = event });
+            try json.endArray();
         },
     }
 }
 
+const EventDetails = struct {
+    event: *const Event,
+
+    pub fn jsonStringify(details: EventDetails, json: anytype) !void {
+        try json.beginObject();
+        try details.write_fields(json);
+        try json.endObject();
+    }
+
+    fn write_fields(details: EventDetails, json: anytype) !void {
+        const event = details.event;
+        try uuid_field(json, "event_id", event.event_id);
+        try field(json, "state", @tagName(event.state));
+        try field(json, "timeout_seconds", event.timeout_seconds);
+        try json.objectField("classes");
+        try json.beginObject();
+        for (event.classes) |*class| try field(json, class.tag.slice(), class.total);
+        try json.endObject();
+    }
+};
+
+fn fitting_events(entries: []const Event) ![]const Event {
+    if (entries.len > events_count_max) return error.InvalidSeatResult;
+    // Account for the complete Result using the same compact serializers as publication.
+    const empty: Result = .{ .success = .{ .get_events = &.{} } };
+    var size = try bounded_size(empty, operation.result_size_max);
+    for (entries, 0..) |*event, index| {
+        try validate_event(event);
+        size += try bounded_size(EventDetails{ .event = event }, operation.result_size_max);
+        if (index > 0) size += 1; // Array separator.
+        if (size > operation.result_size_max) return entries[0..index];
+    }
+    return entries;
+}
+
 pub fn encode_result(arena: Allocator, result: *const Result) ![]const u8 {
+    var output = result.*;
     if (result.* == .success) switch (result.success) {
         .create_event => {},
         .reserve_seats => |*reserve| {
@@ -303,8 +356,9 @@ pub fn encode_result(arena: Allocator, result: *const Result) ![]const u8 {
             }
         },
         .get_event => |event| try validate_event(event),
+        .get_events => |entries| output.success.get_events = try fitting_events(entries),
     };
-    return encode_bounded(arena, result.*, operation.result_size_max);
+    return encode_bounded(arena, output, operation.result_size_max);
 }
 
 /// The exact native input serializer is also used for pre-effect size admission.
@@ -363,7 +417,7 @@ pub const NativeBody = struct {
             },
             .reserve_seats, .confirm_seats => try write_seat_transfer(json, &body),
             .check_seats => {},
-            .get_event => unreachable,
+            .get_event, .get_events => unreachable,
         }
         try json.endArray();
         try json.objectField("lookup_accounts");
@@ -478,7 +532,9 @@ fn write_seat_transfer(json: anytype, body: *const NativeBody) !void {
 }
 
 pub fn encode_native_body(arena: Allocator, body: *const NativeBody) ![]const u8 {
-    if (body.command.* == .get_event) return error.InvalidNativeCommand;
+    if (body.command.* == .get_event or body.command.* == .get_events) {
+        return error.InvalidNativeCommand;
+    }
     try validate_command(body.command);
     try validate_event(body.event);
     try validate_command_event(body.command, body.event);
@@ -785,6 +841,7 @@ fn validate_command_event(command: *const Command, event: *const Event) !void {
         .check_seats, .get_event => |id| if (id != event.event_id) {
             return error.EventUnavailable;
         },
+        .get_events => return error.InvalidNativeCommand,
     }
 }
 
@@ -825,7 +882,7 @@ pub fn admit(
     saved: ?*const Event,
     options: *const AdmissionOptions,
 ) !AdmissionSizes {
-    if (command.* == .get_event) return error.InvalidNativeCommand;
+    if (command.* == .get_event or command.* == .get_events) return error.InvalidNativeCommand;
     try operation.validateTenant(options.tenant);
     const public_body = try encode_command(arena, command);
     var candidate: Event = undefined;
@@ -876,7 +933,7 @@ pub fn admit(
 
 pub fn command_event_id(command: *const Command) ?u128 {
     return switch (command.*) {
-        .create_event => null,
+        .create_event, .get_events => null,
         .reserve_seats => |reserve| reserve.event_id,
         .confirm_seats => |confirm| confirm.event_id,
         .check_seats, .get_event => |id| id,
@@ -934,7 +991,7 @@ fn admission_result(
             .event_id = id,
             .classes = availability[0..event.classes.len],
         } },
-        .get_event => unreachable,
+        .get_event, .get_events => unreachable,
     } };
     return encode_result(arena, &result);
 }
@@ -986,6 +1043,10 @@ pub fn command_from_value(arena: Allocator, value: *const std.json.Value) !Comma
             .pending_id = try native_id(try string_value(try required(value, "pending_id"))),
         } };
     }
+    if (std.mem.eql(u8, name, "get_events")) {
+        try exact_fields(value, &.{"command"});
+        return .get_events;
+    }
     const get_event = std.mem.eql(u8, name, "get_event");
     if (get_event or std.mem.eql(u8, name, "check_seats")) {
         try exact_fields(value, &.{ "command", "event_id" });
@@ -1026,7 +1087,7 @@ pub fn validate_command(command: *const Command) !void {
         .confirm_seats => |*confirm| {
             try validate_native_id(confirm.pending_id);
         },
-        .check_seats, .get_event => {},
+        .check_seats, .get_event, .get_events => {},
     }
 }
 
@@ -1276,6 +1337,7 @@ fn write_command(json: anytype, command: *const Command, reservation_id: ?u128) 
             try id_field(json, "pending_id", confirm.pending_id);
         },
         .check_seats, .get_event => |id| try uuid_field(json, "event_id", id),
+        .get_events => {},
     }
     try json.endObject();
 }
@@ -1385,6 +1447,45 @@ test "seat Results validate exact fields and native IDs" {
         try invalid.object.put(allocator, "pending_id", .{ .string = "1" });
         try std.testing.expectError(error.InvalidFields, validate_completion(&.{ .success = invalid }));
     }
+}
+
+test "get_events preserves the largest whole prefix that fits the Result with escaped tags" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var classes: [class_count_max]Class = undefined;
+    for (&classes, 0..) |*class, index| {
+        var tag: [tag_size_max]u8 = @splat('"');
+        tag[0] = @intCast('A' + index);
+        class.* = .{ .tag = try Tag.init(&tag), .total = std.math.maxInt(u32) };
+    }
+    const fixture = try admission_event(arena, &.{
+        .classes = &classes,
+        .timeout_seconds = std.math.maxInt(u32),
+    }, &.{ .operation_id = 1, .tenant = "tenant-a", .result_queue = "completion" });
+    var entries: [events_count_max]Event = undefined;
+    for (&entries, 0..) |*entry, index| {
+        entry.* = fixture;
+        entry.event_id = entries.len - index;
+    }
+    const encoded = try encode_result(arena, &.{ .success = .{ .get_events = &entries } });
+    const parsed = try operation.parseCompletionJSON(arena, encoded);
+    try validate_completion(&parsed);
+    const list = (try required(&parsed.success, "events")).array.items;
+    try std.testing.expect(list.len > 0 and list.len < events_count_max);
+    for (list, 0..) |*entry, index| {
+        try std.testing.expectEqual(entries[index].event_id, try validate_get_event_payload(entry));
+        try std.testing.expectEqual(
+            std.math.maxInt(u32),
+            (try required(entry, "classes")).object.get(classes[0].tag.slice()).?.integer,
+        );
+    }
+    const next = try std.json.Stringify.valueAlloc(
+        arena,
+        EventDetails{ .event = &entries[list.len] },
+        .{},
+    );
+    try std.testing.expect(encoded.len + 1 + next.len > operation.result_size_max);
 }
 
 test "31 maximum classes pass real serialization admission before generated identities" {

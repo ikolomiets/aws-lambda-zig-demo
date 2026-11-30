@@ -273,6 +273,119 @@ pub fn read_event(
     return event;
 }
 
+/// The base table is ordered by UUID. Read its tenant partition to find the highest ledgers.
+pub fn list_events(
+    arena: Allocator,
+    scratch_allocator: Allocator,
+    table: []const u8,
+    tenant: []const u8,
+    backend: anytype,
+) ![]const seat.Event {
+    try validate_table_name(table);
+    try operation.validateTenant(tenant);
+    const owned_tenant = try arena.dupe(u8, tenant);
+    var page_arena = std.heap.ArenaAllocator.init(scratch_allocator);
+    defer page_arena.deinit();
+    var candidates: EventCandidates = .{};
+    var cursor: ?u128 = null;
+    while (true) {
+        const page = page_arena.allocator();
+        const start_key = if (cursor) |id|
+            (try read_request(page, table, &.{ .tenant = tenant, .event_id = id })).key
+        else
+            null;
+        const response = try backend.query(page, .{
+            .table_name = table,
+            .key_condition_expression = "#tenant = :tenant",
+            .expression_attribute_names = &.{.{ .key = "#tenant", .value = "tenant" }},
+            .expression_attribute_values = &.{string_attribute(":tenant", tenant)},
+            .exclusive_start_key = start_key,
+            .consistent_read = true,
+            .scan_index_forward = true,
+            .limit = seat.events_count_max,
+        });
+        const items = response.items orelse &.{};
+        if (items.len > seat.events_count_max) return error.InvalidQueryPage;
+        var previous = cursor;
+        for (items) |item| {
+            const event = try decode_item(page, item);
+            if (!std.mem.eql(u8, event.tenant, tenant)) return error.InvalidItem;
+            if (previous) |id| {
+                if (event.event_id <= id) return error.InvalidQueryPage;
+            }
+            previous = event.event_id;
+            try candidates.add(arena, &event, owned_tenant);
+        }
+        const next_key = response.last_evaluated_key orelse break;
+        if (next_key.len == 0) break;
+        const next = try query_cursor(next_key, tenant);
+        if (cursor) |id| {
+            if (next <= id) return error.InvalidQueryPage;
+        }
+        if (items.len != 0 and next != previous.?) return error.InvalidQueryPage;
+        cursor = next;
+        _ = page_arena.reset(.free_all);
+    }
+    const result = try arena.alloc(seat.Event, candidates.count);
+    for (result, candidates.ordered[0..candidates.count]) |*event, slot| event.* = slot.event;
+    return result;
+}
+
+fn query_cursor(attributes: []const Attribute, tenant: []const u8) !u128 {
+    try exact_attributes(attributes, &.{ "tenant", "event_id" });
+    const cursor_tenant = try string_value(try attribute_value(attributes, "tenant"));
+    if (!std.mem.eql(u8, cursor_tenant, tenant)) return error.InvalidQueryPage;
+    const id = try string_value(try attribute_value(attributes, "event_id"));
+    return seat.canonical_uuid(id) catch return error.InvalidQueryPage;
+}
+
+const EventCandidates = struct {
+    const Slot = struct {
+        event: seat.Event,
+        classes: [seat.class_count_max]seat.EventClass,
+    };
+
+    ordered: [seat.events_count_max]*Slot = undefined,
+    count: usize = 0,
+
+    fn add(
+        self: *EventCandidates,
+        arena: Allocator,
+        event: *const seat.Event,
+        tenant: []const u8,
+    ) !void {
+        std.debug.assert(self.count <= self.ordered.len);
+        std.debug.assert(event.classes.len <= seat.class_count_max);
+        const ordered = self.ordered[0..self.count];
+        var index: usize = 0;
+        while (index < ordered.len and !newer_event(event, &ordered[index].event)) : (index += 1) {}
+        if (index == self.ordered.len) return;
+        // Reuse the displaced slot so retaining the top 100 never accumulates row allocations.
+        const slot = if (self.count == self.ordered.len)
+            self.ordered[self.count - 1]
+        else fresh: {
+            const slot = try arena.create(Slot);
+            self.count += 1;
+            break :fresh slot;
+        };
+        std.mem.copyBackwards(
+            *Slot,
+            self.ordered[index + 1 .. self.count],
+            self.ordered[index .. self.count - 1],
+        );
+        @memcpy(slot.classes[0..event.classes.len], event.classes);
+        slot.event = event.*;
+        slot.event.tenant = tenant;
+        slot.event.classes = slot.classes[0..event.classes.len];
+        self.ordered[index] = slot;
+    }
+};
+
+fn newer_event(left: *const seat.Event, right: *const seat.Event) bool {
+    if (left.ledger != right.ledger) return left.ledger > right.ledger;
+    return left.event_id > right.event_id;
+}
+
 /// Each cache belongs to one process and one immutable Events table binding.
 /// Creation and transactional pair reads remain authoritative and bypass this path.
 pub fn read_cached_event(
