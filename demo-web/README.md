@@ -250,9 +250,12 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory demo-web
 ```
 
 Open `http://127.0.0.1:8000/`. Live sign-in requires the registered HTTPS
-callback and allowed origin.
+callback and allowed origin. The account lookup controls stay disabled until
+sign-in completes. After submitting a lookup, use **Check Operation** to
+refresh its state and see the Result when it completes.
 
-The demo bundles the [upstream WOFF2] for Barlow Condensed SemiBold under the
+The demo follows the [design system](design-system.md) and bundles the
+[upstream WOFF2] for Barlow Condensed SemiBold under the
 [SIL Open Font License](assets/OFL.txt).
 
 [upstream WOFF2]: https://github.com/jpt/barlow/blob/main/fonts/woff2/BarlowCondensed-SemiBold.woff2

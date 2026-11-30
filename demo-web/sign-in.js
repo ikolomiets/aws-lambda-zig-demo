@@ -5,22 +5,26 @@ const callbackFields = ["code", "state", "error"];
 const maximumAccountId = (1n << 128n) - 2n;
 const idleMessage = "Your Operations credential stays in this tab.";
 
+const signInPrompt = document.querySelector("#sign-in-prompt");
 const signInButton = document.querySelector("#sign-in");
 const signOutButton = document.querySelector("#sign-out");
 const openLookup = document.querySelector("#open-lookup");
-const sessionCell = document.querySelector(".session-cell");
+const sessionCell = document.querySelector("#session");
 const sessionState = document.querySelector("#session-state");
 const signInMessage = document.querySelector("#sign-in-message");
 const lookup = document.querySelector("#lookup");
 const lookupTitle = document.querySelector("#lookup-title");
 const lookupForm = document.querySelector("#lookup-form");
+const lookupFields = document.querySelector("#lookup-fields");
 const accountInput = document.querySelector("#account-id");
+const accountHelp = document.querySelector("#account-help");
 const submitButton = document.querySelector("#submit-lookup");
 const operationPanel = document.querySelector("#operation");
 const operationId = document.querySelector("#operation-id");
 const checkButton = document.querySelector("#check-operation");
 const retryButton = document.querySelector("#retry-lookup");
 const operationMessage = document.querySelector("#operation-message");
+const operationReadout = document.querySelector("#operation-readout");
 const operationResult = document.querySelector("#operation-result");
 
 let session = null;
@@ -36,27 +40,41 @@ class ApiError extends Error {
   }
 }
 
-function updateMessage(element, message, isError = false) {
+function updateStatus(element, message, state = "idle") {
+  element.parentElement.dataset.state = state;
   element.textContent = message;
-  element.toggleAttribute("data-error", isError);
 }
 
-function showSignIn(state, message, isError = false) {
-  sessionState.textContent = state;
-  updateMessage(signInMessage, message, isError);
+function showSignIn(label, message, state = "idle") {
+  sessionCell.dataset.state = state;
+  sessionState.textContent = label;
+  updateStatus(signInMessage, message, state);
+}
+
+function showAccountHelp(error) {
+  if (error) {
+    accountInput.setAttribute("aria-invalid", "true");
+    accountHelp.dataset.state = "rejected";
+    accountHelp.textContent = error;
+    return;
+  }
+  accountInput.removeAttribute("aria-invalid");
+  delete accountHelp.dataset.state;
+  accountHelp.textContent = session ? "Enter a decimal TigerBeetle account ID." : "Sign in to enable account lookup.";
 }
 
 function renderSession() {
   const signedIn = session !== null;
-  sessionCell.toggleAttribute("data-connected", signedIn);
+  signInPrompt.hidden = signedIn;
   signInButton.hidden = signedIn;
   signInButton.disabled = false;
   signOutButton.hidden = !signedIn;
   openLookup.hidden = !signedIn;
-  lookup.hidden = !signedIn;
+  lookupFields.disabled = !signedIn;
+  showAccountHelp();
 }
 
-function clearSession(message, focusSignIn = false) {
+function clearSession(message, focusSignIn = false, state = "idle") {
   clearTimeout(expiryTimer);
   session?.controller.abort();
   session = null;
@@ -64,13 +82,12 @@ function clearSession(message, focusSignIn = false) {
   operationBusy = false;
   operationId.textContent = "";
   operationResult.textContent = "";
-  operationResult.hidden = true;
-  updateMessage(operationMessage, "");
+  operationReadout.hidden = true;
+  updateStatus(operationMessage, "");
   lookupForm.reset();
-  accountInput.setCustomValidity("");
   renderOperation();
   renderSession();
-  showSignIn("Signed out", message);
+  showSignIn("Signed out", message, state);
   if (focusSignIn) signInButton.focus();
 }
 
@@ -83,7 +100,7 @@ function base64url(bytes) {
 
 async function beginSignIn() {
   signInButton.disabled = true;
-  showSignIn("Redirecting", "Opening GitHub sign-in through Operations…");
+  showSignIn("Redirecting", "Opening GitHub sign-in through Operations…", "processing");
   try {
     sessionStorage.removeItem(attemptKey);
     const state = base64url(crypto.getRandomValues(new Uint8Array(32)));
@@ -100,7 +117,7 @@ async function beginSignIn() {
     location.assign(authorize);
   } catch {
     signInButton.disabled = false;
-    showSignIn("Signed out", "Could not start sign-in. Open this page over HTTPS with tab storage enabled.", true);
+    showSignIn("Signed out", "Could not start sign-in. Open this page over HTTPS with tab storage enabled.", "rejected");
   }
 }
 
@@ -123,7 +140,7 @@ async function request(path, { method = "GET", body, token, signal } = {}) {
 }
 
 async function finishSignIn(params) {
-  showSignIn("Verifying", "Verifying your sign-in with Operations…");
+  showSignIn("Verifying", "Verifying your sign-in with Operations…", "processing");
   redemption = new AbortController();
   const { signal } = redemption;
   try {
@@ -139,15 +156,15 @@ async function finishSignIn(params) {
     const errors = params.getAll("error");
     if (!attempt || states.length !== 1 || states[0] !== attempt.state ||
         !/^[A-Za-z0-9_-]{43}$/.test(attempt.verifier)) {
-      showSignIn("Signed out", "This return does not match a sign-in in this tab. Start again here.", true);
+      showSignIn("Signed out", "This return does not match a sign-in in this tab. Start again here.", "rejected");
       return;
     }
     if (codes.length === 0 && errors.length === 1 && errors[0] === "access_denied") {
-      showSignIn("Signed out", "GitHub sign-in was declined. You can try again when ready.");
+      showSignIn("Signed out", "GitHub sign-in was declined. You can try again when ready.", "attention");
       return;
     }
     if (codes.length !== 1 || !/^[a-f0-9]{64}$/.test(codes[0]) || errors.length !== 0) {
-      showSignIn("Signed out", "The sign-in return is incomplete or invalid. Start sign-in again.", true);
+      showSignIn("Signed out", "The sign-in return is incomplete or invalid. Start sign-in again.", "rejected");
       return;
     }
     const grant = await request("/auth/github/redeem", {
@@ -167,14 +184,14 @@ async function finishSignIn(params) {
       expiresAt: Date.now() + lifetime,
       controller: new AbortController(),
     };
-    expiryTimer = setTimeout(() => clearSession("Your session expired. Sign in again to continue."), lifetime);
-    showSignIn("Signed in", "Your Operations session is ready.");
+    expiryTimer = setTimeout(() => clearSession("Your session expired. Sign in again to continue.", false, "attention"), lifetime);
+    showSignIn("Signed in", "Your Operations session is ready.", "accepted");
   } catch (error) {
     if (signal.aborted) return;
     const message = error.status === 410
       ? "This sign-in code expired or was already used. Start sign-in again."
       : "Could not complete sign-in with Operations. Start sign-in again.";
-    showSignIn("Signed out", message, true);
+    showSignIn("Signed out", message, "rejected");
   } finally {
     redemption = null;
     if (!signal.aborted) renderSession();
@@ -192,7 +209,7 @@ function renderOperation() {
 async function runOperation(method) {
   if (!session || !operation || operationBusy) return;
   if (Date.now() >= session.expiresAt) {
-    clearSession("Your session expired. Sign in again to continue.", true);
+    clearSession("Your session expired. Sign in again to continue.", true, "attention");
     return;
   }
 
@@ -202,7 +219,7 @@ async function runOperation(method) {
   const { id } = activeOperation.input;
   operationBusy = true;
   renderOperation();
-  updateMessage(operationMessage, submitting ? "Submitting the lookup…" : "Checking the Operation…");
+  updateStatus(operationMessage, submitting ? "Submitting the lookup…" : "Checking the Operation…", "processing");
 
   try {
     const view = await request(submitting ? "/operations" : `/operations/${id}`, {
@@ -217,15 +234,19 @@ async function runOperation(method) {
     }
     activeOperation.canRetry = false;
     operationResult.textContent = JSON.stringify(view, null, 2);
-    operationResult.hidden = false;
-    const message = view.state === "COMPLETED"
-      ? "The Operation completed. See its Result below."
-      : "The Operation is submitted. Check it again for Completion.";
-    updateMessage(operationMessage, message);
+    operationReadout.hidden = false;
+    if (view.state === "SUBMITTED") {
+      updateStatus(operationMessage, "Operation submitted. Check again for its Result.", "processing");
+    } else if (view.result?.type === "FAILURE") {
+      updateStatus(operationMessage, "Operation completed with a failure. See the Result below.", "rejected");
+    } else {
+      const state = view.result?.type === "SUCCESS" ? "accepted" : "idle";
+      updateStatus(operationMessage, "Operation completed. See the Result below.", state);
+    }
   } catch (error) {
     if (session !== activeSession) return;
     if (error.status === 401) {
-      clearSession("Operations rejected this session. Sign in again to continue.", true);
+      clearSession("Operations rejected this session. Sign in again to continue.", true, "rejected");
       return;
     }
     if (submitting) {
@@ -235,7 +256,7 @@ async function runOperation(method) {
     if (error.status === 404 && !submitting) message = "Operations could not find this Operation.";
     if (error.status === 429) message += " Wait before trying again.";
     if (submitting && activeOperation.canRetry) message += " Check the Operation or retry with the same UUID.";
-    updateMessage(operationMessage, message, true);
+    updateStatus(operationMessage, message, error.status === 429 ? "attention" : "rejected");
   } finally {
     if (session === activeSession) {
       operationBusy = false;
@@ -253,18 +274,29 @@ openLookup.addEventListener("click", (event) => {
 });
 checkButton.addEventListener("click", () => runOperation("GET"));
 retryButton.addEventListener("click", () => runOperation("POST"));
-accountInput.addEventListener("input", () => accountInput.setCustomValidity(""));
+accountInput.addEventListener("input", () => {
+  if (accountInput.hasAttribute("aria-invalid")) showAccountHelp();
+});
 
 lookupForm.addEventListener("submit", (event) => {
   event.preventDefault();
   if (!session || operationBusy) return;
-  if (!/^[1-9][0-9]{0,38}$/.test(accountInput.value) || BigInt(accountInput.value) > maximumAccountId) {
-    accountInput.setCustomValidity("Enter a valid TigerBeetle account ID with no leading zeros.");
-    accountInput.reportValidity();
+
+  const accountId = accountInput.value;
+  let error;
+  if (accountInput.validity.valueMissing) {
+    error = "Enter an account ID.";
+  } else if (!accountInput.validity.valid || accountId.startsWith("0")) {
+    error = "Enter a positive decimal ID with no leading zeros.";
+  } else if (BigInt(accountId) > maximumAccountId) {
+    error = "Use an ID below 2¹²⁸ − 1.";
+  }
+  if (error) {
+    showAccountHelp(error);
+    accountInput.focus();
     return;
   }
 
-  const accountId = accountInput.value;
   if (!operation?.canRetry || operation.accountId !== accountId) {
     operation = {
       accountId,
@@ -273,7 +305,7 @@ lookupForm.addEventListener("submit", (event) => {
     };
     operationId.textContent = operation.input.id;
     operationResult.textContent = "";
-    operationResult.hidden = true;
+    operationReadout.hidden = true;
   }
   runOperation("POST");
 });
