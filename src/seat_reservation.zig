@@ -170,10 +170,13 @@ pub fn validate_completion(completion: *const operation.Completion) !void {
 }
 
 fn validate_success_payload(payload: *const std.json.Value) !void {
-    _ = try canonical_uuid(try string_value(try required(payload, "event_id")));
+    if (payload.* != .object) return error.InvalidRequest;
     if (payload.object.contains("state")) {
         _ = try validate_get_event_payload(payload);
-    } else if (payload.object.contains("classes")) {
+        return;
+    }
+    _ = try canonical_uuid(try string_value(try required(payload, "event_id")));
+    if (payload.object.contains("classes")) {
         try exact_fields(payload, &.{ "event_id", "classes" });
         const classes = try required(payload, "classes");
         if (classes != .object) return error.InvalidSeatResult;

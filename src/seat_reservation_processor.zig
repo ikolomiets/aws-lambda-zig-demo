@@ -269,7 +269,7 @@ fn process_record(
         return err;
     };
     const rejection = switch (decision) {
-        .rejected => |code| code,
+        .rejected => |rejection| rejection,
         .get_event => |*event| {
             try publish_event_details(arena, &message, event, options, trace, backend);
             return false;
@@ -301,6 +301,20 @@ fn process_record(
             return false;
         },
     };
+    try publish_rejection(arena, sqs_id, input, &message, rejection, options, trace, backend);
+    return false;
+}
+
+fn publish_rejection(
+    arena: Allocator,
+    sqs_id: []const u8,
+    input: []const u8,
+    message: *const messages.Message,
+    rejection: Rejection,
+    options: *const Options,
+    trace: *logging.Context,
+    backend: anytype,
+) !void {
     trace.record.failure_code = @tagName(rejection.code);
     trace.record.reason = rejection.reason;
     trace.record.stage = "rejection_encode";
@@ -315,13 +329,12 @@ fn process_record(
     }) catch |err| {
         if (err == error.OutOfMemory) return err;
         trace.finish(.ERROR, trace.record.stage, "acknowledged_invalid", @errorName(err));
-        diagnose(arena, .submission, @errorName(err), sqs_id, input, &message, backend);
-        return false;
+        diagnose(arena, .submission, @errorName(err), sqs_id, input, message, backend);
+        return;
     };
     trace.record.stage = "rejection_publish";
     try backend.send(arena, options.completion_queue, output);
     trace.finish(.WARN, "rejection_publish", "rejected", rejection.reason);
-    return false;
 }
 
 fn publish_event_details(
@@ -452,8 +465,10 @@ fn insert_event(
     return events.insert(arena, options.events_table, &candidate, backend);
 }
 
+const Rejection = struct { code: seat.FailureCode, reason: []const u8 };
+
 const Admission = union(enum) {
-    rejected: struct { code: seat.FailureCode, reason: []const u8 },
+    rejected: Rejection,
     get_event: seat.Event,
     accepted: struct { command: seat.Command, event: ?seat.Event },
 };
