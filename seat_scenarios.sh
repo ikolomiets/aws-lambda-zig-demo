@@ -403,20 +403,30 @@ stage='unauthenticated public requests'
 http POST "$intake_url" '' '{}' 401
 new_uuid; http GET "${query_url%/}/$UUID" '' '' 401
 counter before; before="$HIGH_WATER"
-submit create '{"command":"create_event","classes":{"general":3,"premium":2},"timeout_seconds":300}' "$owner" "$owner_token"
+sale_now="$(date +%s)"
+sale_start=$((sale_now - 60))
+sale_end=$((sale_now + 3600))
+create_body="$(jq -cn --argjson start "$sale_start" --argjson end "$sale_end" '
+    {command:"create_event",classes:{general:3,premium:2},timeout_seconds:300,
+        description:"Seat workflow scenario",sale_starts_at:$start,sale_ends_at:$end}' )"
+submit create "$create_body" "$owner" "$owner_token"
 event_id="$(printf '%s' "$OPERATION" | jq -r .id)"
 stage='persistent Event inspection'
 command_run events read --tenant "$owner" --event-id "$event_id"
 parse_json
-check_json 'fields(["tenant","event_id","ledger","timeout_seconds","capacity_account_id","allocation_account_id","state","classes"]) and
+check_json 'fields(["tenant","event_id","ledger","timeout_seconds","capacity_account_id","allocation_account_id","state","classes",
+        "description","created_at","sale_starts_at","sale_ends_at"]) and
     .tenant == $tenant and .event_id == $event and .state == "ready" and .timeout_seconds == 300 and
+    .description == "Seat workflow scenario" and (.created_at|uint) and
+    .sale_starts_at == $start and .sale_ends_at == $end and
     (.ledger|uint and . > $before and . <= 4294967295) and
     (.capacity_account_id|native_id) and (.allocation_account_id|native_id) and
     (.classes|fields(["general","premium"])) and
     all(.classes[]; fields(["total","tb_account_id"]) and (.total|uint) and (.tb_account_id|native_id)) and
     .classes.general.total == 3 and .classes.premium.total == 2' \
     'Event identity, readiness, ledger or class configuration mismatch' \
-    --arg tenant "$owner" --arg event "$event_id" --argjson before "$before"
+    --arg tenant "$owner" --arg event "$event_id" --argjson before "$before" \
+    --argjson start "$sale_start" --argjson end "$sale_end"
 save event "$JSON"
 ledger="$(printf '%s' "$JSON" | jq -r .ledger)"
 counter after

@@ -263,7 +263,7 @@ test "Events help requires neither credentials nor a backend" {
 }
 
 const fixture_json =
-    \\{"tenant":"tenant-a","event_id":"00000000-0000-0000-0000-000000000001","ledger":1001,"timeout_seconds":30,"capacity_account_id":"1","allocation_account_id":"2","state":"creating","classes":{"a":{"total":10,"tb_account_id":"3"}}}
+    \\{"tenant":"tenant-a","event_id":"00000000-0000-0000-0000-000000000001","ledger":1001,"timeout_seconds":30,"description":"Matinée","created_at":0,"sale_starts_at":0,"sale_ends_at":4500000000,"capacity_account_id":"1","allocation_account_id":"2","state":"creating","classes":{"a":{"total":10,"tb_account_id":"3"}}}
 ;
 const create_arguments = [_][]const u8{
     "events",

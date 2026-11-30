@@ -124,8 +124,13 @@ _Avoid_: Native Request, Operation Result, Completion batch
 
 **Seat Event**:
 A tenant-owned offering with a configured number of seats in each Seat Class and a reservation
-time limit. Only its owning tenant may reserve, confirm, or check its seats.
+time limit. It has a description, a creation time, and a Seat Sale Window. Only its owning
+tenant may reserve, confirm, or check its seats.
 _Avoid_: Operation, native event
+
+**Seat Sale Window**:
+The period when a ready Seat Event accepts confirmations, from the sale start up to the sale
+end. Reservations close one reservation time limit before the sale end.
 
 **Seat Class**:
 A tagged category of interchangeable seats with positive configured capacity within one Seat Event,

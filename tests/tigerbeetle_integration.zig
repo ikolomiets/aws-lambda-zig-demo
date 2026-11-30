@@ -1414,6 +1414,9 @@ test "Seat availability observes native funding holds posting and eventual expir
         .capacity_account_id = accounts[0].id,
         .allocation_account_id = accounts[1].id,
         .timeout_seconds = 1,
+        .description = "Native matinée",
+        .created_at = 0,
+        .sale_window = .{ .starts_at = 0, .ends_at = 4_500_000_000 },
         .classes = &.{.{
             .tag = try seat.Tag.init("general"),
             .total = 10,
@@ -1473,6 +1476,9 @@ fn reservation_event(
         .capacity_account_id = ns.id(8301),
         .allocation_account_id = ns.id(8302),
         .timeout_seconds = timeout_seconds,
+        .description = "Native matinée",
+        .created_at = 0,
+        .sale_window = .{ .starts_at = 0, .ends_at = 4_500_000_000 },
         .classes = classes,
         .state = .creating,
     };
@@ -1482,6 +1488,8 @@ fn reservation_event(
             .{ .tag = classes[1].tag, .total = 3 },
         },
         .timeout_seconds = timeout_seconds,
+        .description = event.description,
+        .sale_window = event.sale_window,
     } };
     const message = try native_seat_result(arena, client, &event, &command, 0);
     try std.testing.expect(try seat.creation_result(arena, &message.body, &event) == .success);

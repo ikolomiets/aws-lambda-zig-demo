@@ -110,7 +110,8 @@ response="$(jq -c --arg state "$state" --arg tenant "$tenant" --arg type "${RESU
     --arg code "${RESULT_CODE:-event_unavailable}" \
     --arg id "${QUERY_OPERATION_ID:-}" --arg name "${QUERY_OPERATION_NAME:-SeatReservation}" \
     --argjson missing "${MISSING_RESULT:-false}" --argjson large "${LARGE_EVENT_LIST:-false}" '
-    def details($event): {event_id:$event,state:"ready",timeout_seconds:300,classes:{general:100}};
+    def details($event): {event_id:$event,state:"ready",timeout_seconds:300,classes:{general:100},
+        description:"Matinée",created_at:1,sale_starts_at:0,sale_ends_at:4500000000};
     def event_list:
         if $large then
             [range(100;0;-1) as $n
@@ -153,6 +154,7 @@ done
 [ ! -s "$AWS_CALLS" ] || fail_test 'help contacted AWS'
 reject create
 reject create --class general=3
+sale_args=(--description 'Matinée' --sale-starts-at 0 --sale-ends-at 4500000000)
 export PASETO_TOKEN=v4.public.fixture
 contains "$(run_events --help)" '--api-url'
 reject --api-url
@@ -169,7 +171,13 @@ for class in general general=0 general=-1 general=1.5 general=4294967296 capacit
     reject create --class "$class"
 done
 reject create --class general=3 --class general=4
-reject create --class general=3 --timeout-seconds=0
+reject create --class general=3 --timeout-seconds=0 "${sale_args[@]}"
+reject create --class general=3 --description=x --sale-starts-at=2 --sale-ends-at=2
+reject create --class general=3 --description=x --sale-starts-at=-1 --sale-ends-at=2
+reject create --class general=3 --description=x --sale-starts-at=0 --sale-ends-at=1.5
+reject create --class general=3 --description=x --sale-starts-at=0 --sale-ends-at=9007199254740992
+reject create --class general=3 --description=x "${sale_args[@]}"
+reject create --class general=3 --description="$(printf '%0513d' 0)" --sale-starts-at=0 --sale-ends-at=2
 reject create --class general=3 --event-id=bad
 reject create --class general=3 --tenant=override
 reject --profile= create --class general=3
@@ -250,19 +258,22 @@ reject check_seats --event-id "$EVENT_ID" --reservation-id 123
 reject reserve_seat --event-id "$EVENT_ID" --class general --quantity 2 --reservation-id 123
 
 # Creation has no host-binary prerequisite and uses explicit classes, with no stdin.
-output="$(run_events create --class general=100 --class premium=25 --event-id "$EVENT_ID" </dev/null)"
+output="$(run_events create --class general=100 --class premium=25 --event-id "$EVENT_ID" "${sale_args[@]}" </dev/null)"
 printf '%s' "$output" | jq -e --arg id "$EVENT_ID" \
     '.id == $id and .tenant == "fixture-owner" and .state == "SUBMITTED"' >/dev/null
 jq -e --arg id "$EVENT_ID" '. == {id:$id,name:"SeatReservation",body:{command:"create_event",
-    classes:{general:100,premium:25},timeout_seconds:300}}' "$REQUEST_FILE" >/dev/null
+    classes:{general:100,premium:25},timeout_seconds:300,description:"Matinée",
+    sale_starts_at:0,sale_ends_at:4500000000}}' "$REQUEST_FILE" >/dev/null
 calls="$(cat "$AWS_CALLS")"
 contains "$calls" 'configure export-credentials --format process'
 contains "$calls" 'profile= region=ca-central-1'
 case "$calls" in *--profile*) fail_test 'default chain forced a profile' ;; esac
 case "$calls" in *'sso login'*) fail_test 'valid credentials triggered SSO login' ;; esac
 
-output="$(run_events create --class='A=B=7' --class='é=2' --timeout-seconds=600)"
+output="$(run_events create --class='A=B=7' --class='é=2' --timeout-seconds=600 \
+    --description=$'Line one\nLine two\n' --sale-starts-at=0 --sale-ends-at=4500000000)"
 jq -e '.body.classes == {"A=B":7,"é":2} and .body.timeout_seconds == 600 and
+    .body.description == "Line one\nLine two\n" and
     (.id|test("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"))' \
     "$REQUEST_FILE" >/dev/null
 
@@ -298,7 +309,8 @@ jq -e --arg event "$EVENT_ID" '.name == "SeatReservation" and .id != $event and
     .body == {command:"get_event",event_id:$event}' "$REQUEST_FILE" >/dev/null
 printf '%s\n' "$output" | jq -e --arg event "$EVENT_ID" --arg id "$(jq -r .id "$REQUEST_FILE")" '
     .id == $id and .state == "COMPLETED" and .result ==
-    {type:"SUCCESS",payload:{event_id:$event,state:"ready",timeout_seconds:300,classes:{general:100}}}
+    {type:"SUCCESS",payload:{event_id:$event,state:"ready",timeout_seconds:300,classes:{general:100},
+        description:"Matinée",created_at:1,sale_starts_at:0,sale_ends_at:4500000000}}
 ' >/dev/null
 contains "$(cat "$HTTP_CALLS")" "GET https://operations.invalid/operations/$(jq -r .id "$REQUEST_FILE")"
 
@@ -323,7 +335,7 @@ for command_name in create get_event get_events check_seats reserve_seat confirm
     command_args=("$command_name" --event-id "$EVENT_ID")
     api_arguments=(--api-url https://custom-api.invalid)
     case "$command_name" in
-        create) command_args+=(--class general=3)
+        create) command_args+=(--class general=3 "${sale_args[@]}")
             api_arguments=(--api-url=https://custom-api.invalid/) ;;
         get_events) command_args=(get_events) ;;
         reserve_seat) command_args+=(--class general --quantity 2) ;;
@@ -609,10 +621,10 @@ contains "$calls" 'profile=cli-profile region=cli-region'
 
 for fault in BAD_CREDENTIALS CURL_FAILURE BAD_RESPONSE; do
     if output="$(env "$fault=true" bash "$TEST_DIR/repo/events.sh" create \
-        --class general=3 --event-id "$EVENT_ID" 2>&1)"; then fail_test "accepted $fault"; fi
+        --class general=3 --event-id "$EVENT_ID" "${sale_args[@]}" 2>&1)"; then fail_test "accepted $fault"; fi
     case "$output" in *v4.public.fixture*|*fixture-secret*) fail_test 'failure disclosed credentials' ;; esac
 done
-if output="$(HTTP_STATUS=401 run_events create --class general=3 --event-id "$EVENT_ID" 2>&1)"; then
+if output="$(HTTP_STATUS=401 run_events create --class general=3 --event-id "$EVENT_ID" "${sale_args[@]}" 2>&1)"; then
     fail_test 'accepted rejected token'
 fi
 contains "$output" 'HTTP 401'

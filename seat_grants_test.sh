@@ -163,8 +163,13 @@ expect_exchange_rejection "$owner_token" "$equal_body" 400 bad_request 'exchange
 expect_exchange_rejection "$reservation_token" "$exchange_body" 403 access_denied 'exchange of a restricted token'
 
 printf 'Creating Event %s\n' "$event_id" >&2
-created="$(submit_and_wait "$event_id" "$owner_token" \
-    '{"command":"create_event","classes":{"general":2},"timeout_seconds":300}')"
+sale_now="$(date +%s)"
+sale_start=$((sale_now - 60))
+sale_end=$((sale_now + 3600))
+create_body="$(jq -cn --argjson start "$sale_start" --argjson end "$sale_end" '
+    {command:"create_event",classes:{general:2},timeout_seconds:300,
+        description:"Seat grants scenario",sale_starts_at:$start,sale_ends_at:$end}' )"
+created="$(submit_and_wait "$event_id" "$owner_token" "$create_body")"
 expect_success "$event_id" "$created"
 jq -e --arg event_id "$event_id" '.result.payload == {event_id:$event_id}' \
     >/dev/null <<< "$created" || fail "invalid creation Result for Event $event_id"
@@ -175,8 +180,10 @@ details_body="$(jq -cn --arg event_id "$event_id" '{command:"get_event",event_id
 printf 'Reading Event %s (Operation %s)\n' "$event_id" "$details_operation_id" >&2
 details="$(submit_and_wait "$details_operation_id" "$reservation_token" "$details_body")"
 expect_success "$details_operation_id" "$details"
-jq -e --arg event_id "$event_id" '
-    .result.payload == {event_id:$event_id,state:"ready",timeout_seconds:300,classes:{general:2}}
+jq -e --arg event_id "$event_id" --argjson start "$sale_start" --argjson end "$sale_end" '
+    .result.payload as $payload | ($payload.created_at | type == "number" and . >= 0) and
+    $payload == {event_id:$event_id,state:"ready",timeout_seconds:300,classes:{general:2},
+        description:"Seat grants scenario",created_at:$payload.created_at,sale_starts_at:$start,sale_ends_at:$end}
 ' >/dev/null <<< "$details" || fail "invalid Event details Result for Operation $details_operation_id"
 
 reservation_operation_id="$(new_uuid)" || fail 'could not generate reservation Operation UUID'

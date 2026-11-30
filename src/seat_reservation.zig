@@ -5,6 +5,9 @@ const Allocator = std.mem.Allocator;
 
 pub const class_count_max = 31;
 pub const tag_size_max = 54;
+pub const description_size_max = 512;
+// Exact in clients that represent JSON numbers as IEEE 754 doubles.
+pub const timestamp_max: operation.UnixSeconds = (1 << 53) - 1;
 pub const event_size_max = 16 * 1024;
 pub const item_size_max = 32 * 1024;
 pub const events_count_max = 100;
@@ -45,7 +48,21 @@ pub const Tag = struct {
 };
 
 pub const Class = struct { tag: Tag, total: u32 };
-pub const CreateEvent = struct { classes: []const Class, timeout_seconds: u32 };
+pub const SaleWindow = struct {
+    starts_at: operation.UnixSeconds,
+    ends_at: operation.UnixSeconds,
+
+    pub fn validate(window: SaleWindow) !void {
+        if (window.starts_at < 0 or window.ends_at > timestamp_max or
+            window.starts_at >= window.ends_at) return error.InvalidSaleWindow;
+    }
+};
+pub const CreateEvent = struct {
+    classes: []const Class,
+    timeout_seconds: u32,
+    description: []const u8,
+    sale_window: SaleWindow,
+};
 pub const ReserveSeats = struct { event_id: u128, class: Tag, quantity: u32 };
 pub const ConfirmSeats = struct { event_id: u128, pending_id: u128 };
 pub const Command = union(enum) {
@@ -69,6 +86,9 @@ pub const Event = struct {
     event_id: u128,
     ledger: u32,
     timeout_seconds: u32,
+    description: []const u8,
+    created_at: operation.UnixSeconds,
+    sale_window: SaleWindow,
     capacity_account_id: u128,
     allocation_account_id: u128,
     classes: []const EventClass,
@@ -80,6 +100,7 @@ pub const Event = struct {
         try uuid_field(json, "event_id", event.event_id);
         try field(json, "ledger", event.ledger);
         try field(json, "timeout_seconds", event.timeout_seconds);
+        try write_event_metadata(json, &event);
         try id_field(json, "capacity_account_id", event.capacity_account_id);
         try id_field(json, "allocation_account_id", event.allocation_account_id);
         try field(json, "state", @tagName(event.state));
@@ -143,6 +164,7 @@ pub const FailureCode = enum {
     unknown_class,
     event_not_ready,
     event_failed,
+    outside_sale_window,
     insufficient_seats,
     reservation_expired,
     invalid_reservation,
@@ -154,7 +176,7 @@ pub fn local_failure(body: *const std.json.Value) !FailureCode {
     try exact_fields(body, &.{"code"});
     const code = std.meta.stringToEnum(FailureCode, try string_value(try required(body, "code"))) orelse return error.InvalidLocalFailure;
     return switch (code) {
-        .invalid_request, .event_unavailable, .unknown_class, .event_not_ready, .event_failed => code,
+        .invalid_request, .event_unavailable, .unknown_class, .event_not_ready, .event_failed, .outside_sale_window => code,
         else => error.InvalidLocalFailure,
     };
 }
@@ -173,9 +195,9 @@ pub fn validate_completion(completion: *const operation.Completion) !void {
 
 fn validate_success_payload(payload: *const std.json.Value) !void {
     if (payload.* != .object) return error.InvalidRequest;
-    if (payload.object.contains("events")) return validate_get_events_payload(payload);
+    if (payload.object.contains("events")) return validate_event_list(payload, true);
     if (payload.object.contains("state")) {
-        _ = try validate_get_event_payload(payload);
+        _ = try validate_event_details(payload, true);
         return;
     }
     _ = try canonical_uuid(try string_value(try required(payload, "event_id")));
@@ -206,7 +228,21 @@ fn validate_success_payload(payload: *const std.json.Value) !void {
 }
 
 pub fn validate_get_event_payload(payload: *const std.json.Value) !u128 {
-    try exact_fields(payload, &.{ "event_id", "state", "timeout_seconds", "classes" });
+    return validate_event_details(payload, false);
+}
+
+fn validate_event_details(payload: *const std.json.Value, allow_legacy: bool) !u128 {
+    if (allow_legacy and payload.* == .object and payload.object.count() == 4) {
+        try exact_fields(payload, &.{ "event_id", "state", "timeout_seconds", "classes" });
+    } else {
+        try exact_fields(payload, &.{
+            "event_id",    "state",      "timeout_seconds", "classes",
+            "description", "created_at", "sale_starts_at",  "sale_ends_at",
+        });
+        try validate_description(try string_value(try required(payload, "description")));
+        _ = try unix_seconds(try required(payload, "created_at"));
+        try (try parse_sale_window(payload)).validate();
+    }
     const event_id = try canonical_uuid(try string_value(try required(payload, "event_id")));
     const state = try string_value(try required(payload, "state"));
     if (std.meta.stringToEnum(EventState, state) == null) return error.InvalidSeatResult;
@@ -222,13 +258,17 @@ pub fn validate_get_event_payload(payload: *const std.json.Value) !u128 {
 }
 
 pub fn validate_get_events_payload(payload: *const std.json.Value) !void {
+    return validate_event_list(payload, false);
+}
+
+fn validate_event_list(payload: *const std.json.Value, allow_legacy: bool) !void {
     try exact_fields(payload, &.{"events"});
     const list = try required(payload, "events");
     if (list != .array) return error.InvalidSeatResult;
     if (list.array.items.len > events_count_max) return error.InvalidSeatResult;
     var ids: [events_count_max]u128 = undefined;
     for (list.array.items, 0..) |*entry, index| {
-        const id = try validate_get_event_payload(entry);
+        const id = try validate_event_details(entry, allow_legacy);
         if (std.mem.findScalar(u128, ids[0..index], id) != null) {
             return error.InvalidSeatResult;
         }
@@ -313,12 +353,20 @@ const EventDetails = struct {
         try uuid_field(json, "event_id", event.event_id);
         try field(json, "state", @tagName(event.state));
         try field(json, "timeout_seconds", event.timeout_seconds);
+        try write_event_metadata(json, event);
         try json.objectField("classes");
         try json.beginObject();
         for (event.classes) |*class| try field(json, class.tag.slice(), class.total);
         try json.endObject();
     }
 };
+
+fn write_event_metadata(json: anytype, event: *const Event) !void {
+    try field(json, "description", event.description);
+    try field(json, "created_at", event.created_at);
+    try field(json, "sale_starts_at", event.sale_window.starts_at);
+    try field(json, "sale_ends_at", event.sale_window.ends_at);
+}
 
 fn fitting_events(entries: []const Event) ![]const Event {
     if (entries.len > events_count_max) return error.InvalidSeatResult;
@@ -846,13 +894,16 @@ fn validate_command_event(command: *const Command, event: *const Event) !void {
 }
 
 /// Compares the immutable configuration of a creation command or Event candidate.
-/// Generated ledger/account IDs belong to the saved winner and are not compared.
+/// Generated identities and creation time belong to the saved winner.
 pub fn validate_configuration(requested: anytype, saved: *const Event) !void {
     comptime std.debug.assert(@TypeOf(requested) == *const CreateEvent or
         @TypeOf(requested) == *const Event);
     std.debug.assert(requested.classes.len <= class_count_max);
     std.debug.assert(saved.classes.len <= class_count_max);
     if (requested.timeout_seconds != saved.timeout_seconds) return error.EventConflict;
+    if (!std.mem.eql(u8, requested.description, saved.description)) return error.EventConflict;
+    if (requested.sale_window.starts_at != saved.sale_window.starts_at) return error.EventConflict;
+    if (requested.sale_window.ends_at != saved.sale_window.ends_at) return error.EventConflict;
     if (requested.classes.len != saved.classes.len) return error.EventConflict;
     for (requested.classes, saved.classes) |*input, *stored| {
         if (input.total != stored.total) return error.EventConflict;
@@ -864,6 +915,7 @@ pub const AdmissionOptions = struct {
     operation_id: u128,
     tenant: []const u8,
     result_queue: []const u8,
+    now: operation.UnixSeconds,
 };
 pub const AdmissionSizes = struct {
     public_body: usize,
@@ -901,6 +953,17 @@ pub fn admit(
         .failed => return error.EventFailed,
         .ready => {},
     };
+    if (command.* == .reserve_seats or command.* == .confirm_seats) {
+        const sale = event.sale_window;
+        if (options.now < sale.starts_at or options.now >= sale.ends_at) {
+            return error.OutsideSaleWindow;
+        }
+        // The range check keeps this subtraction nonnegative and within i64.
+        std.debug.assert(options.now >= 0);
+        if (command.* == .reserve_seats and sale.ends_at - options.now <= event.timeout_seconds) {
+            return error.OutsideSaleWindow;
+        }
+    }
     const attempt_id = if (command.* == .confirm_seats and
         command.confirm_seats.pending_id == native_id_max) native_id_max - 1 else native_id_max;
     const context = try encode_context(
@@ -963,6 +1026,9 @@ fn admission_event(
         .event_id = options.operation_id,
         .ledger = std.math.maxInt(u32),
         .timeout_seconds = create.timeout_seconds,
+        .description = create.description,
+        .created_at = options.now,
+        .sale_window = create.sale_window,
         .capacity_account_id = native_id_max,
         .allocation_account_id = native_id_max - 1,
         .classes = classes,
@@ -1008,7 +1074,9 @@ pub fn command_from_value(arena: Allocator, value: *const std.json.Value) !Comma
     if (value.* != .object) return error.InvalidRequest;
     const name = try string_value(try required(value, "command"));
     if (std.mem.eql(u8, name, "create_event")) {
-        try exact_fields(value, &.{ "command", "classes", "timeout_seconds" });
+        try exact_fields(value, &.{
+            "command", "classes", "timeout_seconds", "description", "sale_starts_at", "sale_ends_at",
+        });
         const classes_value = try required(value, "classes");
         if (classes_value != .object) return error.InvalidClasses;
         try validate_class_count(classes_value.object.count());
@@ -1024,6 +1092,8 @@ pub fn command_from_value(arena: Allocator, value: *const std.json.Value) !Comma
         const command: Command = .{ .create_event = .{
             .classes = classes,
             .timeout_seconds = try positive_u32(try required(value, "timeout_seconds")),
+            .description = try string_value(try required(value, "description")),
+            .sale_window = try parse_sale_window(value),
         } };
         try validate_command(&command);
         return command;
@@ -1070,6 +1140,8 @@ pub fn validate_command(command: *const Command) !void {
     switch (command.*) {
         .create_event => |*create| {
             if (create.timeout_seconds == 0) return error.InvalidNumber;
+            try validate_description(create.description);
+            try create.sale_window.validate();
             try validate_class_count(create.classes.len);
             var supply: u64 = 0;
             for (create.classes, 0..) |*class, index| {
@@ -1127,6 +1199,24 @@ pub fn positive_u32(value: std.json.Value) !u32 {
     }
 }
 
+fn unix_seconds(value: std.json.Value) !operation.UnixSeconds {
+    if (value != .integer) return error.InvalidTimestamp;
+    if (value.integer < 0 or value.integer > timestamp_max) return error.InvalidTimestamp;
+    return value.integer;
+}
+
+fn parse_sale_window(value: *const std.json.Value) !SaleWindow {
+    return .{
+        .starts_at = try unix_seconds(try required(value, "sale_starts_at")),
+        .ends_at = try unix_seconds(try required(value, "sale_ends_at")),
+    };
+}
+
+fn validate_description(description: []const u8) !void {
+    if (description.len == 0 or description.len > description_size_max or
+        !std.unicode.utf8ValidateSlice(description)) return error.InvalidDescription;
+}
+
 pub fn decode_event(arena: Allocator, input: []const u8) !Event {
     const value = try parse_value(arena, input, event_size_max);
     try exact_fields(
@@ -1136,6 +1226,10 @@ pub fn decode_event(arena: Allocator, input: []const u8) !Event {
             "event_id",
             "ledger",
             "timeout_seconds",
+            "description",
+            "created_at",
+            "sale_starts_at",
+            "sale_ends_at",
             "capacity_account_id",
             "allocation_account_id",
             "state",
@@ -1164,6 +1258,9 @@ pub fn decode_event(arena: Allocator, input: []const u8) !Event {
         .event_id = try canonical_uuid(try string_value(try required(&value, "event_id"))),
         .ledger = try positive_u32(try required(&value, "ledger")),
         .timeout_seconds = try positive_u32(try required(&value, "timeout_seconds")),
+        .description = try string_value(try required(&value, "description")),
+        .created_at = try unix_seconds(try required(&value, "created_at")),
+        .sale_window = try parse_sale_window(&value),
         .capacity_account_id = try native_id(try string_value(try required(
             &value,
             "capacity_account_id",
@@ -1190,6 +1287,9 @@ pub fn validate_key(key: *const EventKey) !void {
 
 pub fn validate_event(event: *const Event) !void {
     try operation.validateTenant(event.tenant);
+    try validate_description(event.description);
+    if (event.created_at < 0 or event.created_at > timestamp_max) return error.InvalidTimestamp;
+    try event.sale_window.validate();
     if (event.ledger == 0 or event.timeout_seconds == 0) return error.InvalidNumber;
     try validate_native_id(event.capacity_account_id);
     try validate_native_id(event.allocation_account_id);
@@ -1232,6 +1332,7 @@ pub fn clone_event(arena: Allocator, event: *const Event) !Event {
     try validate_event(event);
     var copy = event.*;
     copy.tenant = try arena.dupe(u8, event.tenant);
+    copy.description = try arena.dupe(u8, event.description);
     copy.classes = try arena.dupe(EventClass, event.classes);
     return copy;
 }
@@ -1325,6 +1426,9 @@ fn write_command(json: anytype, command: *const Command, reservation_id: ?u128) 
             for (create.classes) |*class| try field(json, class.tag.slice(), class.total);
             try json.endObject();
             try field(json, "timeout_seconds", create.timeout_seconds);
+            try field(json, "description", create.description);
+            try field(json, "sale_starts_at", create.sale_window.starts_at);
+            try field(json, "sale_ends_at", create.sale_window.ends_at);
         },
         .reserve_seats => |*reserve| {
             try uuid_field(json, "event_id", reserve.event_id);
@@ -1346,13 +1450,13 @@ test "creation preserves decoded tags and orders classes by unsigned UTF-8 bytes
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const command = try decode_command(arena.allocator(),
-        \\{"command":"create_event","classes":{"é":2,"a":3," A ":4},"timeout_seconds":5}
+        \\{"command":"create_event","classes":{"é":2,"a":3," A ":4},"timeout_seconds":5,"description":"Matinée","sale_starts_at":0,"sale_ends_at":4500000000}
     );
     try std.testing.expectEqualStrings(" A ", command.create_event.classes[0].tag.slice());
     try std.testing.expectEqualStrings("a", command.create_event.classes[1].tag.slice());
     try std.testing.expectEqualStrings("é", command.create_event.classes[2].tag.slice());
     try std.testing.expectEqualStrings(
-        \\{"command":"create_event","classes":{" A ":4,"a":3,"é":2},"timeout_seconds":5}
+        \\{"command":"create_event","classes":{" A ":4,"a":3,"é":2},"timeout_seconds":5,"description":"Matinée","sale_starts_at":0,"sale_ends_at":4500000000}
     , try encode_command(arena.allocator(), &command));
 }
 
@@ -1361,7 +1465,7 @@ test "commands reject decoded duplicates and scalar reserve admits one class onl
     defer arena.deinit();
     const allocator = arena.allocator();
     const invalid = [_][]const u8{
-        \\{"command":"create_event","classes":{"a":1,"\u0061":2},"timeout_seconds":1}
+        \\{"command":"create_event","classes":{"a":1,"\u0061":2},"timeout_seconds":1,"description":"Matinée","sale_starts_at":0,"sale_ends_at":4500000000}
         ,
         \\{"command":"check_seats","command":"check_seats","event_id":"00000000-0000-0000-0000-000000000000"}
         ,
@@ -1385,7 +1489,7 @@ test "event metadata round trips owned tenant tags and immutable account identit
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const input = try std.testing.allocator.dupe(u8,
-        \\{"tenant":"tenant-a","event_id":"00000000-0000-0000-0000-000000000001","ledger":1001,"timeout_seconds":30,"capacity_account_id":"1","allocation_account_id":"2","state":"creating","classes":{"a":{"total":10,"tb_account_id":"3"}}}
+        \\{"tenant":"tenant-a","event_id":"00000000-0000-0000-0000-000000000001","ledger":1001,"timeout_seconds":30,"description":"Matinée","created_at":0,"sale_starts_at":0,"sale_ends_at":4500000000,"capacity_account_id":"1","allocation_account_id":"2","state":"creating","classes":{"a":{"total":10,"tb_account_id":"3"}}}
     );
     defer std.testing.allocator.free(input);
     const event = try decode_event(arena.allocator(), input);
@@ -1394,6 +1498,45 @@ test "event metadata round trips owned tenant tags and immutable account identit
     try std.testing.expectEqual(@as(u128, 3), event.classes[0].tb_account_id);
     try std.testing.expectEqual(@as(u64, 10), try total_supply(&event));
     _ = try decode_event(arena.allocator(), try encode_event(arena.allocator(), &event));
+}
+
+test "new Event details require sale metadata and stored legacy Results remain valid" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const legacy =
+        \\{"event_id":"00000000-0000-0000-0000-000000000001","state":"ready","timeout_seconds":30,"classes":{"a":10}}
+    ;
+    const detail = try parse_value(arena, legacy, operation.result_size_max);
+    try validate_completion(&.{ .success = detail });
+    try std.testing.expectError(error.InvalidFields, validate_get_event_payload(&detail));
+    const list = try parse_value(arena, "{\"events\":[" ++ legacy ++ "]}", operation.result_size_max);
+    try validate_completion(&.{ .success = list });
+    try std.testing.expectError(error.InvalidFields, validate_get_events_payload(&list));
+}
+
+test "Event creation validates description and ordered whole Unix seconds" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const input =
+        \\{"command":"create_event","classes":{"a":1},"timeout_seconds":30,"description":"Matinée","sale_starts_at":0,"sale_ends_at":1}
+    ;
+    const command = try decode_command(arena, input);
+    try std.testing.expectEqualStrings("Matinée", command.create_event.description);
+    for ([_]std.json.Value{ .{ .integer = -1 }, .{ .float = 1.5 }, .{ .integer = timestamp_max + 1 } }) |bad| {
+        var invalid = try parse_value(arena, input, operation.body_size_max);
+        try invalid.object.put(arena, "sale_ends_at", bad);
+        try std.testing.expectError(error.InvalidTimestamp, command_from_value(arena, &invalid));
+    }
+    var invalid = command;
+    invalid.create_event.sale_window.starts_at = 1;
+    try std.testing.expectError(error.InvalidSaleWindow, validate_command(&invalid));
+    invalid = command;
+    for ([_][]const u8{ "", "\xff", &@as([description_size_max + 1]u8, @splat('a')) }) |bad| {
+        invalid.create_event.description = bad;
+        try std.testing.expectError(error.InvalidDescription, validate_command(&invalid));
+    }
 }
 
 test "reserve Context carries its attempt ID and confirmation carries only the pending ID" {
@@ -1462,7 +1605,9 @@ test "get_events preserves the largest whole prefix that fits the Result with es
     const fixture = try admission_event(arena, &.{
         .classes = &classes,
         .timeout_seconds = std.math.maxInt(u32),
-    }, &.{ .operation_id = 1, .tenant = "tenant-a", .result_queue = "completion" });
+        .description = "Matinée",
+        .sale_window = .{ .starts_at = 0, .ends_at = 4_500_000_000 },
+    }, &.{ .operation_id = 1, .tenant = "tenant-a", .result_queue = "completion", .now = 1 });
     var entries: [events_count_max]Event = undefined;
     for (&entries, 0..) |*entry, index| {
         entry.* = fixture;
@@ -1501,11 +1646,14 @@ test "31 maximum classes pass real serialization admission before generated iden
     const command: Command = .{ .create_event = .{
         .classes = &classes,
         .timeout_seconds = std.math.maxInt(u32),
+        .description = "Matinée",
+        .sale_window = .{ .starts_at = 0, .ends_at = 4_500_000_000 },
     } };
     const options: AdmissionOptions = .{
         .operation_id = std.math.maxInt(u128),
         .tenant = &@as([64]u8, @splat('\x00')),
         .result_queue = &@as([2048]u8, @splat('\"')),
+        .now = 1,
     };
     const sizes = try admit(allocator, &command, null, &options);
     try std.testing.expect(sizes.public_body <= 4096);
@@ -1562,7 +1710,7 @@ test "all commands enforce exact fields types numbers and canonical identifiers"
     defer arena.deinit();
     const allocator = arena.allocator();
     const bases = [_][]const u8{
-        \\{"command":"create_event","classes":{"a":1},"timeout_seconds":1}
+        \\{"command":"create_event","classes":{"a":1},"timeout_seconds":1,"description":"Matinée","sale_starts_at":0,"sale_ends_at":4500000000}
         ,
         \\{"command":"reserve_seats","event_id":"00000000-0000-0000-0000-000000000001","class":"a","quantity":1}
         ,
@@ -1671,12 +1819,12 @@ test "tag byte boundaries permit distinct Unicode spellings and exclude every co
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const command = try decode_command(arena.allocator(),
-        \\{"command":"create_event","classes":{"é":1,"é":1," A ":1,"a":1},"timeout_seconds":1}
+        \\{"command":"create_event","classes":{"é":1,"é":1," A ":1,"a":1},"timeout_seconds":1,"description":"Matinée","sale_starts_at":0,"sale_ends_at":4500000000}
     );
     try std.testing.expectEqual(@as(usize, 4), command.create_event.classes.len);
     try std.testing.expectEqualStrings("é", command.create_event.classes[2].tag.slice());
     try std.testing.expectError(error.InvalidTag, decode_command(arena.allocator(),
-        \\{"command":"create_event","classes":{"\u0063apacity":1},"timeout_seconds":1}
+        \\{"command":"create_event","classes":{"\u0063apacity":1},"timeout_seconds":1,"description":"Matinée","sale_starts_at":0,"sale_ends_at":4500000000}
     ));
 }
 
@@ -1732,9 +1880,10 @@ test "admission authorizes event identity before readiness and class existence" 
         .operation_id = 2,
         .tenant = "tenant-a",
         .result_queue = "https://sqs.example.invalid/results",
+        .now = 1,
     };
     var event = try decode_event(allocator,
-        \\{"tenant":"tenant-b","event_id":"00000000-0000-0000-0000-000000000001","ledger":1,"timeout_seconds":1,"capacity_account_id":"1","allocation_account_id":"2","state":"creating","classes":{"a":{"total":10,"tb_account_id":"3"}}}
+        \\{"tenant":"tenant-b","event_id":"00000000-0000-0000-0000-000000000001","ledger":1,"timeout_seconds":1,"description":"Matinée","created_at":0,"sale_starts_at":0,"sale_ends_at":4500000000,"capacity_account_id":"1","allocation_account_id":"2","state":"creating","classes":{"a":{"total":10,"tb_account_id":"3"}}}
     );
     try std.testing.expectError(error.EventUnavailable, admit(allocator, &request, null, &options));
     try std.testing.expectError(
@@ -1760,12 +1909,13 @@ test "reserve and full confirm serializers bind authorized accounts and exact pu
     defer arena.deinit();
     const allocator = arena.allocator();
     const event = try decode_event(allocator,
-        \\{"tenant":"tenant-a","event_id":"00000000-0000-0000-0000-000000000001","ledger":1001,"timeout_seconds":30,"capacity_account_id":"1","allocation_account_id":"2","state":"ready","classes":{"a":{"total":10,"tb_account_id":"3"}}}
+        \\{"tenant":"tenant-a","event_id":"00000000-0000-0000-0000-000000000001","ledger":1001,"timeout_seconds":30,"description":"Matinée","created_at":0,"sale_starts_at":0,"sale_ends_at":4500000000,"capacity_account_id":"1","allocation_account_id":"2","state":"ready","classes":{"a":{"total":10,"tb_account_id":"3"}}}
     );
     const options: AdmissionOptions = .{
         .operation_id = 2,
         .tenant = "tenant-a",
         .result_queue = "https://sqs.example.invalid/results",
+        .now = 1,
     };
     const reserve: Command = .{ .reserve_seats = .{
         .event_id = 1,
@@ -1824,7 +1974,12 @@ test "class count and normalized integers retain the accepted ceiling and number
             const text = try std.fmt.allocPrint(allocator, "class-{d:0>2}", .{index});
             class.* = .{ .tag = try Tag.init(text), .total = 1 };
         }
-        const command: Command = .{ .create_event = .{ .classes = classes, .timeout_seconds = 1 } };
+        const command: Command = .{ .create_event = .{
+            .classes = classes,
+            .timeout_seconds = 1,
+            .description = "Matinée",
+            .sale_window = .{ .starts_at = 0, .ends_at = 2 },
+        } };
         if (count == 0 or count == 32) {
             try std.testing.expectError(error.InvalidClasses, encode_command(allocator, &command));
         } else {
@@ -1833,7 +1988,7 @@ test "class count and normalized integers retain the accepted ceiling and number
         }
     }
     const parsed = try operation.parseInputJSON(allocator,
-        \\{"id":"00000000-0000-0000-0000-000000000001","name":"SeatReservation","body":{"command":"create_event","classes":{"a":1e0},"timeout_seconds":1.0}}
+        \\{"id":"00000000-0000-0000-0000-000000000001","name":"SeatReservation","body":{"command":"create_event","classes":{"a":1e0},"timeout_seconds":1.0,"description":"Matinée","sale_starts_at":0,"sale_ends_at":4500000000}}
     , .{ .tenant = "tenant-a", .now = 1 });
     const envelope = try processor_message.encode(allocator, &.{
         .operation_id = parsed.id,
@@ -1852,7 +2007,7 @@ test "metadata and Context accept exact raw boundaries and reject over-boundary 
     defer arena.deinit();
     const allocator = arena.allocator();
     const event_text =
-        \\{"tenant":"tenant-a","event_id":"00000000-0000-0000-0000-000000000001","ledger":1,"timeout_seconds":1,"capacity_account_id":"1","allocation_account_id":"2","state":"creating","classes":{"a":{"total":1,"tb_account_id":"3"}}}
+        \\{"tenant":"tenant-a","event_id":"00000000-0000-0000-0000-000000000001","ledger":1,"timeout_seconds":1,"description":"Matinée","created_at":0,"sale_starts_at":0,"sale_ends_at":4500000000,"capacity_account_id":"1","allocation_account_id":"2","state":"creating","classes":{"a":{"total":1,"tb_account_id":"3"}}}
     ;
     const raw_event = try allocator.alloc(u8, 16385);
     @memset(raw_event, ' ');

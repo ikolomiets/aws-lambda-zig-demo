@@ -83,8 +83,9 @@ JSON
             case "$command" in
                 create_event)
                     payload="$(jq -cn --arg id "$id" '{event_id:$id}')"
-                    jq -n --arg id "$id" --arg tenant "$tenant" '{
+                    jq -n --arg id "$id" --arg tenant "$tenant" --argjson body "$(jq -c .body <<< "$request")" '{
                         tenant:$tenant,event_id:$id,ledger:1001,timeout_seconds:300,
+                        description:$body.description,created_at:1,sale_starts_at:$body.sale_starts_at,sale_ends_at:$body.sale_ends_at,
                         capacity_account_id:"1",allocation_account_id:"2",state:"ready",
                         classes:{general:{total:3,tb_account_id:"3"},premium:{total:2,tb_account_id:"4"}}
                     }' >"$FIXTURE_DIR/event.json" ;;

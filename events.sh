@@ -21,6 +21,7 @@ Usage:
   events.sh [--profile PROFILE] [--region REGION] [--stack-name STACK] [--api-url URL]
             <command>
   events.sh create --class TAG=COUNT [--class TAG=COUNT ...]
+                   --description TEXT --sale-starts-at UNIX_SECONDS --sale-ends-at UNIX_SECONDS
                    [--timeout-seconds SECONDS] [--event-id UUID]
   events.sh read --tenant TENANT --event-id UUID
   events.sh get_event --event-id UUID
@@ -31,7 +32,8 @@ Usage:
 
 Commands:
   create
-    Requires explicit seat classes and counts and PASETO_TOKEN; no stdin JSON.
+    Requires explicit seat classes and counts, a description, UTC sale timestamps
+    in Unix seconds, and PASETO_TOKEN. No stdin JSON.
     Submits a SeatReservation create_event Operation to POST /operations at OperationsApiUrl.
     The verified token supplies the tenant; processors allocate the ledger
     and native IDs. Output is the submitted Operation, not readiness evidence.
@@ -138,6 +140,7 @@ if [ -n "$operations_api_url" ]; then
 fi
 
 event_id= tenant= timeout_seconds=300 classes='{}' class_count=0 seat_class= quantity= reservation_id=
+description= sale_starts_at= sale_ends_at=
 if [ "$command_name" = get_events ] && [ "$#" -ne 0 ]; then
     fail 'get_events takes no command options'
 fi
@@ -145,11 +148,13 @@ while [ "$#" -gt 0 ]; do
     option="$1"
     case "$command_name:$option" in
         *:--event-id|*:--tenant|*:--timeout-seconds|*:--quantity|*:--reservation-id|\
+        create:--description|create:--sale-starts-at|create:--sale-ends-at|\
         create:--class|reserve_seat:--class)
             [ "$#" -ge 2 ] && [[ "$2" != --* && "$2" != -h ]] ||
                 fail 'missing command option value'
             value="$2"; shift 2 ;;
         *:--event-id=*|*:--tenant=*|*:--timeout-seconds=*|*:--quantity=*|*:--reservation-id=*|\
+        create:--description=*|create:--sale-starts-at=*|create:--sale-ends-at=*|\
         create:--class=*|reserve_seat:--class=*)
             value="${option#*=}"; option="${option%%=*}"; shift ;;
         *) fail 'invalid command option; use --help' ;;
@@ -171,6 +176,15 @@ while [ "$#" -gt 0 ]; do
         --timeout-seconds)
             [ "$command_name" = create ] || fail '--timeout-seconds requires create'
             timeout_seconds="$value" ;;
+        --description)
+            [ -z "$description" ] || fail 'duplicate description'
+            description="$value" ;;
+        --sale-starts-at)
+            [ -z "$sale_starts_at" ] || fail 'duplicate sale start'
+            sale_starts_at="$value" ;;
+        --sale-ends-at)
+            [ -z "$sale_ends_at" ] || fail 'duplicate sale end'
+            sale_ends_at="$value" ;;
         --quantity)
             [ "$command_name" = reserve_seat ] && [ -z "$quantity" ] ||
                 fail '--quantity is accepted once for reserve_seat only'
@@ -220,6 +234,17 @@ unset PASETO_TOKEN PASETO_FOREIGN_TOKEN PASETO_PRIVATE_KEY
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [ "$command_name" = create ]; then
     [ "$class_count" -gt 0 ] || fail 'create requires at least one --class TAG=COUNT'
+    if [ -z "$description" ] || [ -z "$sale_starts_at" ] || [ -z "$sale_ends_at" ]; then
+        fail 'create requires --description, --sale-starts-at and --sale-ends-at'
+    fi
+    # The suffix preserves trailing newlines during the UTF-8 round trip.
+    description_check="$(jq -jen --arg text "$description" \
+        '$text | select(utf8bytelength <= 512) + "."')" &&
+        [ "$description_check" = "$description." ] || fail 'description must contain 1-512 UTF-8 bytes'
+    [[ "$sale_starts_at" =~ ^[0-9]+$ && "$sale_ends_at" =~ ^[0-9]+$ ]] &&
+        jq -en --arg start "$sale_starts_at" --arg end "$sale_ends_at" '
+            ($start|tonumber) < ($end|tonumber) and ($end|tonumber) <= 9007199254740991
+        ' >/dev/null 2>&1 || fail 'sale timestamps must be ordered nonnegative Unix seconds'
     [[ "$timeout_seconds" =~ ^[0-9]+$ ]] &&
         jq -en --arg n "$timeout_seconds" '$n|tonumber|. >= 1 and . <= 4294967295' \
             >/dev/null 2>&1 || fail 'timeout must be a positive u32 integer'
@@ -228,8 +253,11 @@ if [ "$command_name" = create ]; then
     fi
     operation_id="$event_id"
     request="$(jq -cn --arg id "$event_id" --argjson classes "$classes" \
-        --arg timeout "$timeout_seconds" '{id:$id,name:"SeatReservation",body:{
-            command:"create_event",classes:$classes,timeout_seconds:($timeout|tonumber)}}')"
+        --arg timeout "$timeout_seconds" --arg description "$description" \
+        --arg start "$sale_starts_at" --arg end "$sale_ends_at" \
+        '{id:$id,name:"SeatReservation",body:{command:"create_event",classes:$classes,
+            timeout_seconds:($timeout|tonumber),description:$description,
+            sale_starts_at:($start|tonumber),sale_ends_at:($end|tonumber)}}')"
 else
     if [ "$command_name" = read ]; then
         [ -n "$tenant" ] && [ -n "$event_id" ] || fail 'read requires --tenant and --event-id'

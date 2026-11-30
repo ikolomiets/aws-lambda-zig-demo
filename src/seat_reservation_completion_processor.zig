@@ -498,7 +498,58 @@ fn submit_test_confirmation(arena: Allocator, body: []const u8, backend: anytype
     return messages.decode(arena, backend.outputs[0].body);
 }
 
-test "confirmation flows through submission native evidence and completion" {
+test "seat submission checks both cutoffs before creating any native work" {
+    const reserve =
+        \\{"command":"reserve_seats","event_id":"00000000-0000-0000-0000-000000000001","class":"a","quantity":1}
+    ;
+    const confirm =
+        \\{"command":"confirm_seats","event_id":"00000000-0000-0000-0000-000000000001","pending_id":"123"}
+    ;
+    const cases = [_]struct {
+        now: operation.UnixSeconds,
+        end: operation.UnixSeconds = 200,
+        allowed: [2]bool,
+    }{
+        .{ .now = 99, .allowed = .{ false, false } },
+        .{ .now = 100, .allowed = .{ true, true } },
+        .{ .now = 169, .allowed = .{ true, true } },
+        .{ .now = 170, .allowed = .{ false, true } },
+        .{ .now = 199, .allowed = .{ false, true } },
+        .{ .now = 200, .allowed = .{ false, false } },
+        .{ .now = 100, .end = 130, .allowed = .{ false, true } },
+        .{ .now = 100, .end = 129, .allowed = .{ false, true } },
+    };
+    for (cases) |case| {
+        for ([_][]const u8{ reserve, confirm }, case.allowed) |body, allowed| {
+            var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer storage.deinit();
+            const arena = storage.allocator();
+            var backend: test_support.Backend = .{
+                .allocator = arena,
+                .event = try test_support.ready_event(arena),
+                .now_seconds = case.now,
+            };
+            backend.event.sale_window = .{ .starts_at = 100, .ends_at = case.end };
+            const input = try test_support.submission_message(arena, 1, body);
+            const response = try submission.handle_invocation(
+                arena,
+                try test_support.sqs_event(arena, "sale-window", input),
+                &.{ .events_table = "Events", .native_queue = "native", .completion_queue = "completion" },
+                &backend,
+            );
+            try std.testing.expectEqualStrings(seat_ack, response);
+            try std.testing.expectEqual(@as(usize, @intFromBool(allowed)), backend.effects.generated);
+            try std.testing.expectEqual(@as(usize, 1), backend.effects.published);
+            try std.testing.expectEqualStrings(if (allowed) "native" else "completion", backend.outputs[0].queue);
+            if (!allowed) {
+                const rejection = try messages.decode(arena, backend.outputs[0].body);
+                try std.testing.expectEqual(seat.FailureCode.outside_sale_window, try seat.local_failure(&rejection.body));
+            }
+        }
+    }
+}
+
+test "confirmation flows through submission native evidence and completion after closing" {
     const cases = [_]struct {
         status: []const u8,
         failure: ?seat.FailureCode = null,
@@ -524,6 +575,8 @@ test "confirmation flows through submission native evidence and completion" {
         defer storage.deinit();
         const arena = storage.allocator();
         var backend: test_support.Backend = .{ .allocator = arena, .event = try test_support.ready_event(arena) };
+        backend.event.sale_window.ends_at = 200;
+        backend.now_seconds = 199;
         const dispatched = try submit_test_confirmation(arena,
             \\{"command":"confirm_seats","event_id":"00000000-0000-0000-0000-000000000001","pending_id":"340282366920938463463374607431768211454"}
         , &backend);
@@ -552,7 +605,7 @@ test "confirmation flows through submission native evidence and completion" {
         const response = try handle_invocation(
             arena,
             try test_support.sqs_event(arena, "confirmation", completion),
-            &.{ .operations_table = "Operations", .events_table = "Events", .now = 1, .logger = observer.logger() },
+            &.{ .operations_table = "Operations", .events_table = "Events", .now = 201, .logger = observer.logger() },
             &backend,
         );
         try std.testing.expectEqualStrings("{\"batchItemFailures\":[]}", response);
@@ -941,7 +994,7 @@ test "get_event returns only public metadata for every owned Event state" {
         try std.testing.expectEqualStrings("tenant-a", backend.writes[0].tenant);
         try std.testing.expectEqualStrings("00000000-0000-0000-0000-000000000001", backend.writes[0].id);
         const expected = try std.fmt.allocPrint(arena,
-            \\{{"type":"SUCCESS","payload":{{"event_id":"{s}","state":"{s}","timeout_seconds":30,"classes":{{"a":10,"b":5}}}}}}
+            \\{{"type":"SUCCESS","payload":{{"event_id":"{s}","state":"{s}","timeout_seconds":30,"description":"Matinée","created_at":0,"sale_starts_at":0,"sale_ends_at":4500000000,"classes":{{"a":10,"b":5}}}}}}
         , .{ get_event_id, @tagName(state) });
         try std.testing.expectEqualStrings(expected, backend.writes[0].result);
         try backend.expect_effects(.{
@@ -1211,7 +1264,8 @@ test "seat submission enforces Processor Grants before tenant-scoped Event looku
         .{ .grant = "null", .event_reads = 1, .failure = null, .native_command = .reserve_seats },
         .{ .event_state = .creating, .event_reads = 1, .failure = .event_not_ready },
         .{ .grant = grant_prefix ++ "\"event_id\":\"00000000-0000-0000-0000-000000000002\"}}" },
-        .{ .body = "{\"command\":\"create_event\",\"classes\":{\"a\":1},\"timeout_seconds\":30}" },
+        .{ .body = "{\"command\":\"create_event\",\"classes\":{\"a\":1},\"timeout_seconds\":30," ++
+            "\"description\":\"Matinée\",\"sale_starts_at\":0,\"sale_ends_at\":4500000000}" },
         .{ .body = "{\"command\":\"confirm_seats\"," ++ event_field ++ ",\"pending_id\":\"123\"}" },
         .{ .body = check_seats },
         .{ .body = get_event },

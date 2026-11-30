@@ -193,6 +193,10 @@ const RuntimeEffects = struct {
         return self.resources.sender.send_observed(arena, queue, body, self.trace);
     }
 
+    pub fn now(self: *const RuntimeEffects) operation.UnixSeconds {
+        return std.Io.Clock.real.now(self.resources.io).toSeconds();
+    }
+
     pub fn allocate(self: *RuntimeEffects, arena: Allocator) !u32 {
         self.trace.record.stage = "ledger_allocate";
         return self.resources.counter.allocate_observed(arena, self.trace);
@@ -503,6 +507,9 @@ fn insert_event(
         .allocation_account_id = allocation,
         .classes = classes,
         .timeout_seconds = create.timeout_seconds,
+        .description = create.description,
+        .created_at = backend.now(),
+        .sale_window = create.sale_window,
         .state = .creating,
     };
     trace.record.stage = "event_insert";
@@ -601,10 +608,12 @@ fn admission(
         .operation_id = message.operation_id,
         .tenant = message.tenant,
         .result_queue = options.completion_queue,
+        .now = backend.now(),
     }) catch |err| return switch (err) {
         error.EventUnavailable => .{ .rejected = .{ .code = .event_unavailable, .reason = @errorName(err) } },
         error.EventNotReady => .{ .rejected = .{ .code = .event_not_ready, .reason = @errorName(err) } },
         error.EventFailed => .{ .rejected = .{ .code = .event_failed, .reason = @errorName(err) } },
+        error.OutsideSaleWindow => .{ .rejected = .{ .code = .outside_sale_window, .reason = @errorName(err) } },
         error.UnknownClass => .{ .rejected = .{ .code = .unknown_class, .reason = @errorName(err) } },
         error.OutOfMemory => err,
         else => .{ .rejected = .{ .code = .invalid_request, .reason = @errorName(err) } },

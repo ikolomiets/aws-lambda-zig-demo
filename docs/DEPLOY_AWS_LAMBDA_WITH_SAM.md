@@ -3059,7 +3059,7 @@ export EVENTS_TABLE_NAME='<events-table-name>' AWS_PROFILE=dev AWS_REGION=ca-cen
 
 cat <<'JSON' | zig-out/bin/events create \
   --tenant tenant-a --event-id 00000000-0000-0000-0000-000000000001
-{"tenant":"tenant-a","event_id":"00000000-0000-0000-0000-000000000001","ledger":1001,"timeout_seconds":300,"capacity_account_id":"1","allocation_account_id":"2","state":"creating","classes":{"general":{"total":100,"tb_account_id":"3"}}}
+{"tenant":"tenant-a","event_id":"00000000-0000-0000-0000-000000000001","ledger":1001,"timeout_seconds":300,"description":"Matinée","created_at":1785542400,"sale_starts_at":1788220800,"sale_ends_at":1796083200,"capacity_account_id":"1","allocation_account_id":"2","state":"creating","classes":{"general":{"total":100,"tb_account_id":"3"}}}
 JSON
 
 zig-out/bin/events read \
@@ -3067,7 +3067,8 @@ zig-out/bin/events read \
 ```
 
 A racing or uncertain insertion returns the validated saved winner, including
-its IDs, ledger and current state. Different classes or timeout
+its IDs, ledger, creation time and current state. Different classes, timeout,
+description or sale window
 report a conflict. If readback cannot establish a saved winner, creation fails
 and the caller retries with the same tenant/Event identity.
 
@@ -3109,7 +3110,9 @@ Wrapper creation takes required, repeatable `--class TAG=COUNT` arguments instea
 of stdin JSON. There are no default seat classes or counts. It accepts 1–31
 distinct classes with positive u32 counts; tags follow the
 [public command contract](SEAT_RESERVATION.md#commands). `--timeout-seconds`
-defaults to 300 and accepts a positive u32 reservation timeout. `PASETO_TOKEN`
+defaults to 300 and accepts a positive u32 reservation timeout. Pass a description
+with `--description` and whole UTC Unix seconds with `--sale-starts-at` and
+`--sale-ends-at`. The processor records `created_at`. `PASETO_TOKEN`
 authenticates a `SeatReservation` Operation containing `create_event` at the
 stack's `OperationsApiUrl` at `POST /operations`; the handler verifies the tenant,
 and processors allocate the ledger and native IDs. No host binary is required for creation.
@@ -3117,10 +3120,15 @@ and processors allocate the ledger and native IDs. No host binary is required fo
 With AWS credentials and `PASETO_TOKEN` already exported:
 
 ```sh
-./events.sh create --class general=100 --class premium=25 --timeout-seconds 600
+sale_start="$(date +%s)"
+sale_end=$((sale_start + 86400))
+
+./events.sh create --class general=100 --class premium=25 --timeout-seconds 600 \
+  --description 'Matinée' --sale-starts-at "$sale_start" --sale-ends-at "$sale_end"
 
 # Select an Operation/Event UUID explicitly, including when retrying an uncertain POST.
 ./events.sh create --class general=100 --class premium=25 --timeout-seconds 600 \
+  --description 'Matinée' --sale-starts-at "$sale_start" --sale-ends-at "$sale_end" \
   --event-id 00000000-0000-0000-0000-000000000001
 ```
 
@@ -3128,7 +3136,7 @@ Creation generates a fresh Operation/Event UUID unless `--event-id` is supplied.
 It prints the intake Operation JSON and does not wait for initialization.
 `SUBMITTED` does not establish readiness; use the authenticated
 [query GET](#8-test-query-get-and-intake-post) with the returned ID to observe
-completion. Retry uncertain requests with the same UUID, classes, and timeout.
+completion. Retry uncertain requests with the same UUID and creation fields.
 For administrative metadata insertion with supplied ledger/account IDs, invoke
 `zig-out/bin/events create` directly with the JSON document shown above.
 
@@ -3280,6 +3288,40 @@ These tests are part of the ordinary `zig build test` graph and contact no AWS
 service. Wrapper tests mock AWS, intake/query HTTP calls and polling delays. They
 do not certify deployed permissions, resource resolution or native provisioning.
 No Lambda ZIP is required for the host utility.
+
+### Backfill Seat Event sale metadata
+
+Use a maintenance window to backfill older Event items before switching readers.
+Pause Seat Reservation submissions and direct Event writes. Let in-flight seat
+work finish, including native work on the shared TigerBeetle queue and seat
+completion messages. Keep traffic paused through the backfill and code switch.
+
+Select the physical `SeatEventsTable` for the target stack using its
+`SeatEventsTableName` output. The script uses the selected AWS CLI profile and
+Region and requires `dynamodb:Scan` on that table. Applying the backfill also
+requires `dynamodb:UpdateItem`.
+
+```sh
+export AWS_PROFILE=dev AWS_REGION=ca-central-1
+events_table='<physical-events-table-name>'
+
+./scripts/backfill_seat_event_metadata.sh --table-name "$events_table"
+./scripts/backfill_seat_event_metadata.sh --table-name "$events_table" --apply
+./scripts/backfill_seat_event_metadata.sh --table-name "$events_table"
+```
+
+The first call counts items with missing values. `--apply` fills just the missing
+attributes. It uses `Event ID <ledger>` for the description and midnight UTC on
+August 1, September 1, and December 1, 2026 for creation, sale start, and sale
+end, respectively. Rerun `--apply` after a failed or interrupted run. The final
+dry run should report `Seat Events needing backfill: 0`.
+
+Switch both seat processors and the Event tools and creation clients before
+resuming traffic. Readers require all four attributes, so keep the maintenance
+window open if any legacy rows remain. For a 300-second reservation timeout,
+backfilled Events stop taking reservations at 23:55 UTC on November 30 and stop
+taking confirmations at 00:00 UTC on December 1. Both checks use seat submission
+processing time.
 
 ### Local seat processor compilation
 

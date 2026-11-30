@@ -17,6 +17,10 @@ const event_fields = [_][]const u8{
     "allocation_account_id",
     "state",
     "classes",
+    "description",
+    "created_at",
+    "sale_starts_at",
+    "sale_ends_at",
 };
 pub const create_condition = "attribute_not_exists(#tenant) AND attribute_not_exists(#event_id)";
 
@@ -88,6 +92,7 @@ fn validate_creation_pair(
     if (event.event_id != expected.event_id) return error.InconsistentCreation;
     if (!std.mem.eql(u8, event.tenant, expected.tenant)) return error.InconsistentCreation;
     if (event.ledger != expected.ledger) return error.InconsistentCreation;
+    if (event.created_at != expected.created_at) return error.InconsistentCreation;
     if (event.capacity_account_id != expected.capacity_account_id) {
         return error.InconsistentCreation;
     }
@@ -163,7 +168,8 @@ pub fn finalization_update(
             "#ledger = :ledger AND #timeout_seconds = :timeout_seconds AND " ++
             "#capacity_account_id = :capacity_account_id AND " ++
             "#allocation_account_id = :allocation_account_id AND #classes = :classes AND " ++
-            "#state = :state",
+            "#state = :state AND #description = :description AND #created_at = :created_at AND " ++
+            "#sale_starts_at = :sale_starts_at AND #sale_ends_at = :sale_ends_at",
         .update_expression = "SET #state = :terminal",
         .return_values_on_condition_check_failure = .all_old,
     };
@@ -343,6 +349,7 @@ const EventCandidates = struct {
     const Slot = struct {
         event: seat.Event,
         classes: [seat.class_count_max]seat.EventClass,
+        description: [seat.description_size_max]u8,
     };
 
     ordered: [seat.events_count_max]*Slot = undefined,
@@ -374,9 +381,11 @@ const EventCandidates = struct {
             self.ordered[index .. self.count - 1],
         );
         @memcpy(slot.classes[0..event.classes.len], event.classes);
+        @memcpy(slot.description[0..event.description.len], event.description);
         slot.event = event.*;
         slot.event.tenant = tenant;
         slot.event.classes = slot.classes[0..event.classes.len];
+        slot.event.description = slot.description[0..event.description.len];
         self.ordered[index] = slot;
     }
 };
@@ -462,6 +471,10 @@ pub fn encode_item(arena: Allocator, source: *const seat.Event) ![]const Attribu
         attribute.* = .{ .key = class.tag.slice(), .value = .{ .m = fields } };
     }
     item[7] = .{ .key = "classes", .value = .{ .m = classes } };
+    item[8] = string_attribute("description", event.description);
+    item[9] = number_attribute("created_at", try decimal_text(arena, event.created_at));
+    item[10] = number_attribute("sale_starts_at", try decimal_text(arena, event.sale_window.starts_at));
+    item[11] = number_attribute("sale_ends_at", try decimal_text(arena, event.sale_window.ends_at));
     _ = try encoded_item_size(arena, item);
     return item;
 }
@@ -501,6 +514,8 @@ fn decode_item_validated(arena: Allocator, item: []const Attribute) !seat.Event 
         };
     }
     std.mem.sort(seat.EventClass, classes, {}, event_class_less_than);
+    const description = try string_value(try attribute_value(item, "description"));
+    if (description.len > seat.description_size_max) return error.InvalidItem;
     const event: seat.Event = .{
         .tenant = try arena.dupe(u8, tenant),
         .event_id = try seat.canonical_uuid(try string_value(try attribute_value(
@@ -509,6 +524,12 @@ fn decode_item_validated(arena: Allocator, item: []const Attribute) !seat.Event 
         ))),
         .ledger = try number_value(try attribute_value(item, "ledger")),
         .timeout_seconds = try number_value(try attribute_value(item, "timeout_seconds")),
+        .description = try arena.dupe(u8, description),
+        .created_at = try timestamp_value(try attribute_value(item, "created_at")),
+        .sale_window = .{
+            .starts_at = try timestamp_value(try attribute_value(item, "sale_starts_at")),
+            .ends_at = try timestamp_value(try attribute_value(item, "sale_ends_at")),
+        },
         .capacity_account_id = try seat.native_id(try string_value(try attribute_value(
             item,
             "capacity_account_id",
@@ -548,12 +569,22 @@ fn string_value(value: dynamodb.types.AttributeValue) ![]const u8 {
 }
 
 fn number_value(value: dynamodb.types.AttributeValue) !u32 {
+    const number = try decimal_value(u32, value);
+    if (number == 0) return error.InvalidItem;
+    return number;
+}
+
+fn timestamp_value(value: dynamodb.types.AttributeValue) !operation.UnixSeconds {
+    return decimal_value(operation.UnixSeconds, value);
+}
+
+fn decimal_value(comptime T: type, value: dynamodb.types.AttributeValue) !T {
     if (value != .n) return error.InvalidItem;
     const text = value.n orelse return error.InvalidItem;
-    if (text.len == 0 or text.len > 10) return error.InvalidItem;
-    if (text[0] == '0') return error.InvalidItem;
+    if (text.len == 0 or text.len > 19) return error.InvalidItem;
+    if (text.len > 1 and text[0] == '0') return error.InvalidItem;
     for (text) |byte| if (!std.ascii.isDigit(byte)) return error.InvalidItem;
-    return std.fmt.parseInt(u32, text, 10) catch error.InvalidItem;
+    return std.fmt.parseInt(T, text, 10) catch error.InvalidItem;
 }
 
 fn map_value(value: dynamodb.types.AttributeValue) ![]const Attribute {
@@ -593,7 +624,7 @@ test "typed Event items preserve String keys native IDs and numeric configuratio
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const event = try seat.decode_event(arena.allocator(),
-        \\{"tenant":"tenant-a","event_id":"00000000-0000-0000-0000-000000000001","ledger":1001,"timeout_seconds":30,"capacity_account_id":"1","allocation_account_id":"2","state":"creating","classes":{"a":{"total":10,"tb_account_id":"340282366920938463463374607431768211454"}}}
+        \\{"tenant":"tenant-a","event_id":"00000000-0000-0000-0000-000000000001","ledger":1001,"timeout_seconds":30,"description":"Matinée","created_at":0,"sale_starts_at":0,"sale_ends_at":4500000000,"capacity_account_id":"1","allocation_account_id":"2","state":"creating","classes":{"a":{"total":10,"tb_account_id":"340282366920938463463374607431768211454"}}}
     );
     const request = try create_request(arena.allocator(), "events-test", &event);
     try std.testing.expectEqualStrings(
@@ -612,10 +643,14 @@ test "typed Event items preserve String keys native IDs and numeric configuratio
     );
     const decoded = try decode_item(arena.allocator(), request.item);
     try std.testing.expectEqual(seat.native_id_max, decoded.classes[0].tb_account_id);
+    try std.testing.expectEqualStrings("Matinée", decoded.description);
+    try std.testing.expectEqual(@as(operation.UnixSeconds, 0), decoded.created_at);
+    try std.testing.expectEqualDeep(event.sale_window, decoded.sale_window);
+    try std.testing.expectEqualStrings("4500000000", value.object.get("sale_ends_at").?.object.get("N").?.string);
 }
 
 const fixture_json =
-    \\{"tenant":"tenant-a","event_id":"00000000-0000-0000-0000-000000000001","ledger":1001,"timeout_seconds":30,"capacity_account_id":"1","allocation_account_id":"2","state":"creating","classes":{"a":{"total":10,"tb_account_id":"3"}}}
+    \\{"tenant":"tenant-a","event_id":"00000000-0000-0000-0000-000000000001","ledger":1001,"timeout_seconds":30,"description":"Matinée","created_at":0,"sale_starts_at":0,"sale_ends_at":4500000000,"capacity_account_id":"1","allocation_account_id":"2","state":"creating","classes":{"a":{"total":10,"tb_account_id":"3"}}}
 ;
 
 // Only DynamoDB effects are faked. Durable typed items outlive every request arena.
@@ -745,8 +780,16 @@ test "lost insertion responses require authoritative winner resolution across re
     var retry = try seat.decode_event(arena.allocator(), fixture_json);
     retry.ledger = 1003;
     retry.capacity_account_id = 4;
+    retry.created_at = 42;
     const winner = try insert(arena.allocator(), "events-test", &retry, &db);
     try std.testing.expectEqual(@as(u32, 1001), winner.ledger);
+    try std.testing.expectEqual(@as(operation.UnixSeconds, 0), winner.created_at);
+    retry.description = "Evening";
+    try std.testing.expectError(error.EventConflict, insert(arena.allocator(), "events-test", &retry, &db));
+    retry.description = winner.description;
+    retry.sale_window.ends_at += 1;
+    try std.testing.expectError(error.EventConflict, insert(arena.allocator(), "events-test", &retry, &db));
+    retry.sale_window = winner.sale_window;
     try std.testing.expectEqual(@as(u128, 1), winner.capacity_account_id);
     var before: TestDatabase = .{ .allocator = durable.allocator(), .lose_before_put = true };
     try std.testing.expectError(
@@ -866,6 +909,9 @@ test "31 maximum escaped classes fit logical metadata and the pinned SDK typed i
         .event_id = std.math.maxInt(u128),
         .ledger = std.math.maxInt(u32),
         .timeout_seconds = std.math.maxInt(u32),
+        .description = &@as([seat.description_size_max]u8, @splat('\x00')),
+        .created_at = 0,
+        .sale_window = .{ .starts_at = 0, .ends_at = seat.timestamp_max },
         .capacity_account_id = seat.native_id_max,
         .allocation_account_id = seat.native_id_max - 1,
         .classes = &classes,

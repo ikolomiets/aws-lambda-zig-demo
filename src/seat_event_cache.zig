@@ -69,8 +69,10 @@ pub const ReadyCache = struct {
         };
         entry.event = event.*;
         @memcpy(entry.tenant[0..event.tenant.len], event.tenant);
+        @memcpy(entry.description[0..event.description.len], event.description);
         @memcpy(entry.classes[0..event.classes.len], event.classes);
         entry.event.tenant = entry.tenant[0..event.tenant.len];
+        entry.event.description = entry.description[0..event.description.len];
         entry.event.classes = entry.classes[0..event.classes.len];
         self.prepend(entry);
         std.debug.assert(self.count <= self.entries.len);
@@ -94,6 +96,7 @@ pub const ReadyCache = struct {
 const Entry = struct {
     event: seat.Event,
     tenant: [operation.tenant_size_max]u8,
+    description: [seat.description_size_max]u8,
     classes: [seat.class_count_max]seat.EventClass,
     previous: ?*Entry,
     next: ?*Entry,
@@ -109,6 +112,9 @@ fn test_event(arena: Allocator) !seat.Event {
         .event_id = 2,
         .ledger = 1001,
         .timeout_seconds = 60,
+        .description = try arena.dupe(u8, "Matinée"),
+        .created_at = 20,
+        .sale_window = .{ .starts_at = 30, .ends_at = 300 },
         .capacity_account_id = 11,
         .allocation_account_id = 12,
         .classes = try arena.dupe(seat.EventClass, &.{.{
@@ -131,10 +137,12 @@ test "ready cache owns metadata beyond the request arena and isolates the comple
         try cache.put(&event);
         // Overwrite source slices before freeing the request to expose borrowed storage.
         @memset(@constCast(event.tenant), 'x');
+        @memset(@constCast(event.description), 'x');
         @constCast(event.classes)[0].total = 1;
     }
     const saved = (try cache.get(&.{ .tenant = "theatre", .event_id = 2 })).?;
     try std.testing.expectEqualStrings("theatre", saved.tenant);
+    try std.testing.expectEqualStrings("Matinée", saved.description);
     try std.testing.expectEqualStrings("general", saved.classes[0].tag.slice());
     try std.testing.expectEqual(@as(u32, 10), saved.classes[0].total);
     try std.testing.expectEqual(@as(u128, 13), saved.classes[0].tb_account_id);

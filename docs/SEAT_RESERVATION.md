@@ -156,8 +156,8 @@ Whole-request schema and size admission precedes any allocation, Event write or
 native dispatch. Invalid requests produce `invalid_request`, including requests
 with a malformed grant or a command or Event ID outside the grant. Missing and
 foreign Events both produce `event_unavailable`. Only owned Events disclose
-`event_not_ready`, `event_failed` or, when ready, `unknown_class`. Transient
-reads remain retryable.
+`event_not_ready`, `event_failed` or, when ready, `outside_sale_window` and
+`unknown_class`. Transient reads remain retryable.
 
 A local failure goes only to the configured `SeatReservationCompletionQueue`:
 
@@ -225,8 +225,10 @@ After whole-command admission, submission first reads that Event. A missing Even
 requires one allocation from the trusted configured physical counter table/ID
 binding and fresh Capacity, Allocation and Availability account IDs. Native cluster
 identity does not select the counter. Submission inserts all identities, ledger,
-class totals, timeout and `creating` state before sending native work. Concurrent
-insertions and lost insert responses resolve to the saved winner; a losing candidate
+class totals, timeout, description, creation time, sale window and `creating`
+state before sending native work. The processor assigns the creation timestamp
+when preparing the first insertion. Concurrent insertions and lost insert
+responses resolve to the saved winner. A losing candidate
 never supplies dispatch identities. Allocation and insertion uncertainty may leave
 gaps. Unresolved writes do not authorize dispatch.
 
@@ -278,8 +280,12 @@ transition, separate-write fallback, outbox, or automatic recovery after Operati
 
 `reserve_seats` accepts exactly `command`, canonical `event_id`, scalar `class`
 and positive u32 `quantity`. Submission authorizes the owning tenant and ready
-Event before disclosing class existence. The actual serializers admit the entire
-native Body, flat Context, Result and envelope with maximum-width identifiers
+Event before checking the sale window and disclosing class existence. Admission
+requires `sale_starts_at <= now < sale_ends_at - timeout_seconds`, using the
+submission processor's UTC clock. A window at most as long as the timeout admits
+no reservations. An out-of-window request produces `outside_sale_window` before
+allocating an attempt ID or publishing native work. The actual serializers admit
+the entire native Body, flat Context, Result and envelope with maximum-width identifiers
 before generating an ID or publishing work. No ledger allocation or Event write
 occurs. One generated pending transfer debits the class's Availability Account
 and credits the Event's Allocation Account for the full quantity, with code 2,
@@ -309,14 +315,19 @@ holds, including when a competing failure wins the Operation Result. No saved
 per-Operation plan or reservation ownership record coordinates these effects.
 Replaying a constructed native message preserves its ID and all fields. A hold's
 timeout starts at native creation, follows native time and never renews on replay.
+The reservation cutoff leaves one configured timeout for confirmation before
+the sale ends. Queue and completion delays can consume part or all of that time.
 Cleanup may lag expiry. A delayed success can therefore name an already-expired
 hold; it promises no remaining lifetime and contains no synthetic expiry timestamp.
 
 ## Confirmation workflow
 
 An owned ready Event admits `confirm_seats` with its Event ID and a reservation's
-`pending_id`, without a class. Submission generates a fresh posting transfer ID
-and sends exactly one `post_pending_transfer` with the supplied `pending_id`,
+`pending_id`. Admission requires `sale_starts_at <= now < sale_ends_at`, using
+the submission processor's UTC clock. The final timeout interval is open for
+confirmation. An out-of-window request produces `outside_sale_window` before
+allocating a posting ID or publishing native work. Submission generates a fresh
+posting transfer ID and sends exactly one `post_pending_transfer` with the supplied `pending_id`,
 alias `confirm`, amount 2^128−1, zero debit account ID, explicit nonzero Allocation
 credit ID, the Event ledger, and code 2. TigerBeetle inherits the Availability
 debit account from the pending transfer. There is no timeout. The maximum-u128
@@ -324,7 +335,8 @@ amount posts the entire held quantity, for any Seat Class of the authorized Even
 Context contains exactly the original command, Event ID and pending ID;
 the generated posting ID stays out of Context and the public Result.
 
-Completion rereads the tenant-scoped ready Event and requires exactly one transfer
+An admitted confirmation can finish after the sale ends. Completion rereads
+the tenant-scoped ready Event and requires exactly one transfer
 outcome with the matching alias and no account creations or lookups. `created`,
 matching `exists` replay, and `pending_transfer_already_posted` establish the same
 effective success. Explicit credit, ledger and code fields bind even an
@@ -398,8 +410,9 @@ grant matches the requested Event ID. A non-null grant must include `get_event`
 in `commands` and specify the requested `event_id`.
 
 The owning tenant can read `creating`, `ready`, and `failed` Events. A success
-reports the Event ID, state, reservation timeout in seconds, and configured
-capacity for every class. For example, the Operation Result can be
+reports the Event ID, state, reservation timeout in seconds, description,
+creation time, sale window, and configured capacity for every class. For example,
+the Operation Result can be
 
 ```json
 {
@@ -408,6 +421,10 @@ capacity for every class. For example, the Operation Result can be
     "event_id": "00000000-0000-0000-0000-000000000001",
     "state": "ready",
     "timeout_seconds": 300,
+    "description": "Matinée",
+    "created_at": 1785542400,
+    "sale_starts_at": 1788220800,
+    "sale_ends_at": 1796083200,
     "classes": { "general": 100, "premium": 25 }
   }
 }
@@ -420,7 +437,8 @@ lookup performs no Event writes, ledger allocation, or native dispatch.
 Use [`check_seats`](#availability-workflow) for live seat availability.
 
 Completion validates the exact Result fields and the Event ID against Context,
-then uses the guarded Operation-only update. The first valid saved Result
+then uses the guarded Operation-only update. Winner readback also accepts stored
+Event details from before sale metadata was added. The first valid saved Result
 preserves the observed state even if the Event changes before query or a
 subsequent retry. A new Operation can observe a later state.
 
@@ -453,7 +471,7 @@ optional fields, tenant overrides, routes, flags, ledger or native account IDs.
 
 | `command` | Other required fields |
 | --- | --- |
-| `create_event` | `classes`: tag-to-capacity object; `timeout_seconds`: positive u32 |
+| `create_event` | `classes` (tag-to-capacity object), `timeout_seconds` (positive u32), `description` (1–512 UTF-8 bytes), `sale_starts_at` and `sale_ends_at` (Unix seconds) |
 | `reserve_seats` | `event_id`: canonical UUID; `class`: one tag; `quantity`: positive u32 |
 | `confirm_seats` | `event_id`: canonical UUID; `pending_id`: native ID string |
 | `check_seats` | `event_id`: canonical UUID |
@@ -463,6 +481,8 @@ optional fields, tenant overrides, routes, flags, ledger or native account IDs.
 Unknown or missing fields, wrong types, nulls and decoded duplicate keys are
 errors. Reserve accepts one scalar class, never arrays or class Maps. Confirm
 accepts no class. Create accepts 1–31 classes; check serializes every configured class.
+Event timestamps are integer UTC Unix seconds in `0..9007199254740991`.
+The sale start precedes the exclusive sale end.
 
 Tags contain 1–54 decoded UTF-8 bytes. U+0000–U+001F and U+007F–U+009F, invalid
 UTF-8, and the exact decoded names `capacity` and `allocation` are rejected.
@@ -503,11 +523,11 @@ Public Results contain the existing `type`/`payload` wrapper:
 | Reserve | `event_id`, `class`, `quantity`, `reservation_id` |
 | Confirm | `event_id`, `reservation_id` (the input pending ID) |
 | Check | `event_id`, `classes` mapping every tag to `total` and `available` integers |
-| Get Event | `event_id`, `state`, `timeout_seconds`, `classes` mapping every tag to its configured capacity |
+| Get Event | `event_id`, `state`, `timeout_seconds`, `description`, `created_at`, `sale_starts_at`, `sale_ends_at`, `classes` mapping every tag to its configured capacity |
 | Get Events | `events` array of public Event details |
 
 Failure payloads contain only `code`: `invalid_request`, `event_unavailable`,
-`unknown_class`, `event_not_ready`, `event_failed`, `insufficient_seats`,
+`unknown_class`, `event_not_ready`, `event_failed`, `outside_sale_window`, `insufficient_seats`,
 `reservation_expired`, `invalid_reservation`, or `operation_rejected`.
 Serializing a Result does not interpret or certify native execution evidence.
 
@@ -526,33 +546,37 @@ An Event has exactly these logical fields:
 - `tenant`: the owning tenant, 1–64 UTF-8 bytes.
 - `event_id`: canonical UUID, separate from the tenant key.
 - `ledger`, `timeout_seconds`: positive u32 values.
+- `description`: 1–512 UTF-8 bytes.
+- `created_at`, `sale_starts_at`, `sale_ends_at`: integer UTC Unix seconds.
 - `capacity_account_id`, `allocation_account_id`: native ID Strings.
 - `state`: `creating`, `ready`, or `failed`.
 - `classes`: 1–31 tags, each mapping exactly `total` and `tb_account_id`.
 
 Account IDs are distinct within an Event. Classes retain sorted tag bytes and
 positive u32 totals. DynamoDB uses separate String partition/sort keys `tenant`
-and `event_id`; ledger, timeout and class totals are Numbers, native IDs are
-Strings, and classes are nested Maps. There is no Event TTL or history field.
+and `event_id`. Ledger, timeout, class totals, and timestamps are Numbers.
+Native IDs and description are Strings, and classes are nested Maps. There is
+no Event TTL or history field.
 
 Reads use strongly consistent tenant/Event keys and validate the complete stored
 item, including returned identity. Missing and foreign Events return the same
 `EventUnavailable` error. Unknown, missing, duplicate or wrongly typed attributes,
 malformed IDs, invalid states, duplicate accounts, and invalid class Maps return
-`InvalidItem`. Decoded Events own tenant and class storage in the caller's arena.
+`InvalidItem`. Decoded Events own tenant, description and class storage in the
+caller's arena.
 
 Each warm seat submission and completion process owns a separate tenant/Event LRU
 for validated `ready` metadata. The cache accounts for its object and its entire
 single backing allocation within 1 MiB, including keys, values, alignment padding,
 unused slot capacity, and list bookkeeping. Fixed slots reserve space for a
-64-byte tenant and all 31 classes; lookups compare the complete tenant bytes and
-u128 Event ID. Hits promote the entry, and insertion into a full cache evicts the
+64-byte tenant, a 512-byte description and all 31 classes. Lookups compare the
+complete tenant bytes and u128 Event ID. Hits promote the entry, and insertion into a full cache evicts the
 least recently used entry. A slot that exceeds the available budget bypasses
 caching. Allocation failure during process initialization is an operating error;
 hits, insertion and eviction allocate no additional cache storage.
 
-Cached tenant and class bytes belong to the process, independently of request
-arenas, and remain until eviction or process teardown without timer expiry. This
+Cached tenant, description and class bytes belong to the process. They remain
+until eviction or process teardown. This
 relies on the immutable configuration of terminal ready Events. Authorization
 still precedes readiness and class disclosure on hits. Absence, `creating`, and
 `failed` states are never cached, so later admission observes initialization
@@ -563,9 +587,9 @@ use authoritative reads independently of the cache.
 Creation accepts only validated `creating` metadata and uses
 `attribute_not_exists(#tenant) AND attribute_not_exists(#event_id)`. It never
 replaces an existing item. A conflict or lost put response triggers a strongly
-consistent read. Matching classes and timeout return the saved winner, preserving
-its ledger, IDs and state even when the losing candidate generated other IDs.
-Different classes/totals or timeout produce `EventConflict`. Missing readback
+consistent read. Matching classes, timeout, description and sale window return
+the saved winner, preserving its ledger, IDs, creation time and state.
+Different configuration produces `EventConflict`. Missing readback
 produces `InsertionUncertain`; failed or malformed readback produces an error.
 No unresolved insertion returns a dispatchable candidate. Request Strings and
 nested Maps remain owned by the request arena through the SDK call; service
@@ -649,8 +673,9 @@ rejected whole, without truncation or prefix admission. Raw command, Context and
 metadata readers check their bounds before parsing, including whitespace.
 
 Tests cover 31 escaped 54-byte tags, maximum u32 numbers, distinct 39-digit native
-IDs, maximum UUIDs, 64-byte escaped tenants and 2,048-byte escaped routes. Accepted
-metadata and public Results remain below the larger caps; those caps do not
+IDs, maximum UUIDs, 64-byte escaped tenants and 2,048-byte escaped routes. The
+description and timestamps count toward the existing Body and Context limits.
+Accepted metadata and public Results remain below the larger caps; those caps do not
 require reducing the class ceiling. Constructible exact/one-byte-over fixtures
 cover raw Body/Context/Event input and compact generic Body/Context, complete
 Results and typed-item serialization. Artificial item-size fixtures isolate the

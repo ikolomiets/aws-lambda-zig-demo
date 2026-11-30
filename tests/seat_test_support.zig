@@ -41,6 +41,7 @@ pub const QueryPage = struct {
 pub const Backend = struct {
     allocator: Allocator,
     event: seat.Event,
+    now_seconds: operation.UnixSeconds = 1,
     effects: EffectCounts = .{},
     outputs: [capacity]struct { queue: []const u8, body: []const u8 } = undefined,
     writes: [capacity]struct {
@@ -94,6 +95,10 @@ pub const Backend = struct {
         if (key.event_id != self.event.event_id) return null;
         if (!std.mem.eql(u8, key.tenant, self.event.tenant)) return null;
         return try events.encode_item(arena, &self.event);
+    }
+
+    pub fn now(self: *const Backend) operation.UnixSeconds {
+        return self.now_seconds;
     }
 
     pub fn generate_id(self: *Backend) !u128 {
@@ -226,7 +231,7 @@ fn attribute_text(attributes: []const events.Attribute, name: []const u8) ![]con
 pub fn ready_event(arena: Allocator) !seat.Event {
     return seat.decode_event(arena,
         \\{"tenant":"tenant-a","event_id":"00000000-0000-0000-0000-000000000001",
-        \\"ledger":1001,"timeout_seconds":30,"capacity_account_id":"1",
+        \\"ledger":1001,"timeout_seconds":30,"description":"Matinée","created_at":0,"sale_starts_at":0,"sale_ends_at":4500000000,"capacity_account_id":"1",
         \\"allocation_account_id":"2","state":"ready",
         \\"classes":{"a":{"total":10,"tb_account_id":"3"},"b":{"total":5,"tb_account_id":"4"}}}
     );

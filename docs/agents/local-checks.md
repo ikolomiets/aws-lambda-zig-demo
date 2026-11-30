@@ -188,6 +188,7 @@ The independent privacy scanner still runs in CI and the optional commit hook.
 | `deploy-demo-web.sh`, `template-demo-web.json`: public asset selection, S3 publishing, cache refresh, and callback request privacy | `bash tests/deploy_demo_web_test.sh` |
 | `api-domain.sh`: custom-domain parsing, certificate/domain reuse, DNS instructions, mappings, and HTTPS probes | `bash tests/api_domain_test.sh` |
 | `events.sh`: credentials, HTTP origin selection, Event commands, and polling | `bash tests/events_wrapper_test.sh` |
+| `scripts/backfill_seat_event_metadata.sh`: scan pagination, dry run, guarded writes, and reruns | `bash tests/backfill_seat_event_metadata_test.sh` |
 | `seat_scenarios.sh`: discovery, HTTP origin selection, scenarios, and evidence | `bash tests/seat_scenarios_test.sh` |
 | `check.sh`: gate phases, arguments, recursive syntax checks, and failure propagation | `bash tests/check_gate_test.sh` |
 | `scripts/check_aws_privacy.sh`, `.githooks/pre-commit`: scanner inputs, candidate detection, and commit rejection | `bash tests/aws_privacy_test.sh` |
