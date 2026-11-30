@@ -87,6 +87,29 @@ git_fixture add candidate.txt
 run_scan 1 --staged
 contains_output 'AWS account ID'
 
+# Zero padding in test fixtures is a quoted string, including when it is used
+# beside other values that must still be scanned.
+new_repository
+mkdir -p tests/fixtures
+fixture=tests/fixtures/padding.sh
+printf -v padding '%012d' 0
+printf "prefix=\"%s\"\nsuffix='%s'\n" "$padding" "$padding" >"$fixture"
+git_fixture add "$fixture"
+run_scan 0 --staged
+base="$(git_fixture rev-parse HEAD)"
+commit_fixture
+run_scan 0 --base "$base"
+printf 'prefix="%s" account="%s"\narn:aws:iam::%s:role/example\nS3_BUCKET="%s"\n' \
+    "$padding" "$account" "$padding" "$padding" >>"$fixture"
+printf 'prefix="%s"\n' "$padding" >outside.txt
+git_fixture add "$fixture" outside.txt
+run_scan 1 --staged
+contains_output '"tests/fixtures/padding.sh":3: AWS account ID'
+contains_output '"tests/fixtures/padding.sh":4: AWS account ID'
+contains_output '"tests/fixtures/padding.sh":5: S3 bucket value'
+contains_output '"outside.txt":1: AWS account ID'
+absent_value "$padding"
+
 # New files are scanned completely and findings never include the value.
 new_repository
 for ((line = 0; line < 300; line++)); do printf 'safe\n'; done >private.txt

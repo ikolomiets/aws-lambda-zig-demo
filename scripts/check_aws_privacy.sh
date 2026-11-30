@@ -95,7 +95,11 @@ def categories:
          "[\"']?(?:s3[-_]?bucket(?:[-_]?name)?|bucket[-_]?name)[\"']?\\s*[:=]\\s*[\"']?[a-z0-9][a-z0-9.-]{2,}", "i"]
       ][]
     | . as $rule
-    | select($text | test($rule[1]; $rule[2]))
+    | $text
+    | (if $rule[0] == "AWS account ID" and ($path | startswith("tests/")) then
+           gsub("\"0{12}\"|'0{12}'"; " ")
+       else . end)
+    | select(test($rule[1]; $rule[2]))
     | $rule[0];
 
 def finding($number; $text):

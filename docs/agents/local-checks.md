@@ -272,8 +272,9 @@ Candidates include AWS access keys, labelled secret keys and session tokens,
 12-digit account IDs (including account-specific ARNs), IAM principal IDs,
 recognized deployment endpoints, S3 bucket references, and AWS credential/config
 or SSO cache paths. UUIDs, CloudFormation substitutions, environment references,
-and angle-bracket placeholders are safe representations. The scanner reports
-escaped paths, line numbers, and categories without printing matched values.
+and angle-bracket placeholders are safe representations. Within `tests/`, the
+account ID rule treats a quoted string of exactly 12 zeros as padding. The
+scanner reports escaped paths, line numbers, and categories without printing matched values.
 Exit status is 0 for no candidates, 1 for candidates requiring review, and 2 when
 Git inputs cannot be read or arguments are invalid.
 
