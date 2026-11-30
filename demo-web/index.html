@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
-  <meta name="description" content="Sign in with GitHub and look up TigerBeetle accounts in the Electrit Operations demo.">
+  <meta name="description" content="Manage Seat Events and look up TigerBeetle accounts in the Electrit Operations demo.">
   <meta name="operations-api-origin" content="https://api.electrit.com">
   <meta http-equiv="Content-Security-Policy"
     content="default-src 'none';
@@ -19,146 +19,208 @@
 </head>
 <body>
   <div class="sheet">
-    <header class="masthead">
-      <div class="identity">
-        <img src="./assets/mark.svg" alt="" width="40" height="40">
-        <span class="wordmark">Electrit</span>
+    <header>
+      <div class="masthead">
+        <div class="identity">
+          <img src="./assets/mark.svg" alt="" width="40" height="40">
+          <span class="wordmark">Electrit</span>
+        </div>
+        <div class="session-controls">
+          <dl class="session-cell" id="session" data-state="idle">
+            <dt class="annotation">Session</dt>
+            <dd><span class="lamp" aria-hidden="true"></span><span id="session-state">Signed out</span></dd>
+          </dl>
+          <button class="button primary" id="sign-in" type="button" disabled>Sign in with GitHub</button>
+          <button class="button" id="sign-out" type="button" hidden>Sign out</button>
+        </div>
       </div>
-      <dl class="session-cell" id="session" data-state="idle">
-        <dt class="annotation">Session</dt>
-        <dd><span class="lamp" aria-hidden="true"></span><span id="session-state">Signed out</span></dd>
-      </dl>
+      <p class="session-message" id="sign-in-message" role="status">Sign in with GitHub to use the Operations console.</p>
+      <noscript><p>Enable JavaScript to sign in.</p></noscript>
     </header>
 
     <main>
       <div class="page-heading">
         <h1>Operations console</h1>
-        <p>Look up TigerBeetle accounts through the Operations API.</p>
       </div>
+      <nav class="view-nav" aria-label="Operations console">
+        <a class="button" id="open-events" href="#events" aria-current="page">Events</a>
+        <a class="button" id="open-lookup" href="#lookup">Account lookup</a>
+      </nav>
 
-      <div class="workspace">
-        <div class="controls">
-          <section class="panel" aria-labelledby="sign-in-title">
-            <div class="panel-heading">
-              <span class="section-number" aria-hidden="true">01</span>
-              <h2 id="sign-in-title">Authentication</h2>
-            </div>
-            <div class="panel-body authentication">
-              <p id="sign-in-prompt">You’ll return here after approving access on GitHub.</p>
-              <div class="actions">
-                <button class="button primary" id="sign-in" type="button" disabled>
-                  Sign in with GitHub
-                  <span class="action-arrow" aria-hidden="true">↗</span>
-                </button>
-                <a class="button primary" id="open-lookup" href="#lookup" hidden>
-                  Open account lookup
-                  <span class="action-arrow" aria-hidden="true">↓</span>
-                </a>
-                <button class="button" id="sign-out" type="button" hidden>Sign out</button>
+      <div class="workspace" id="events">
+        <section class="panel recent-events" aria-labelledby="recent-events-title">
+          <div class="panel-heading">
+            <span class="section-number" aria-hidden="true">01</span>
+            <h2 id="recent-events-title" tabindex="-1">Recent Events</h2>
+            <button class="button" id="refresh-events" type="button" disabled>Refresh</button>
+          </div>
+          <p class="panel-body event-placeholder" id="recent-events-note">Sign in to load your Events.</p>
+          <div class="event-list" id="event-list-region" role="region" aria-label="Recent Events list" tabindex="0" hidden>
+            <ul id="event-list"></ul>
+          </div>
+          <div class="status-row" data-state="idle">
+            <span class="lamp" aria-hidden="true"></span>
+            <p role="status" data-operation-status>Awaiting sign-in.</p>
+          </div>
+          <div class="panel-body actions operation-recovery" data-operation-recovery hidden>
+            <button class="button" type="button" data-resume hidden>Resume polling</button>
+            <button class="button" type="button" data-retry hidden>Retry submission</button>
+          </div>
+        </section>
+
+        <section class="panel" aria-labelledby="create-event-title">
+          <div class="panel-heading">
+            <span class="section-number" aria-hidden="true">02</span>
+            <h2 id="create-event-title">Create Event</h2>
+          </div>
+          <form class="panel-body" id="create-event-form" novalidate>
+            <fieldset class="event-fields" id="event-fields" disabled aria-labelledby="create-event-title">
+              <div>
+                <label for="event-description">Description</label>
+                <textarea id="event-description" rows="2" required aria-describedby="description-note"></textarea>
+                <p class="field-note" id="description-note">Max 512 characters</p>
               </div>
-              <noscript><p>Enable JavaScript to sign in.</p></noscript>
-            </div>
-            <div class="status-row" data-state="idle">
-              <span class="lamp" aria-hidden="true"></span>
-              <p id="sign-in-message" role="status">Your Operations credential stays in this tab.</p>
-            </div>
-          </section>
-
-          <section class="panel" id="lookup" aria-labelledby="lookup-title">
-            <div class="panel-heading">
-              <span class="section-number" aria-hidden="true">02</span>
-              <h2 id="lookup-title" tabindex="-1">Account lookup</h2>
-            </div>
-            <div class="panel-body">
-              <form id="lookup-form" novalidate>
-                <fieldset id="lookup-fields" disabled aria-labelledby="lookup-title">
-                  <label for="account-id">Account ID</label>
-                  <div class="field-row">
-                    <input id="account-id" type="text" inputmode="numeric" maxlength="39" required
-                      pattern="[0-9]{1,39}" placeholder="e.g. 101" autocomplete="off" spellcheck="false"
-                      aria-describedby="account-help">
-                    <button class="button primary" id="submit-lookup" type="submit">Submit lookup</button>
-                  </div>
-                  <p class="field-note" id="account-help" role="status">Sign in to enable account lookup.</p>
-                </fieldset>
-              </form>
-            </div>
-
-            <div class="operation" id="operation" hidden>
-              <div class="status-row" data-state="idle">
-                <span class="lamp" aria-hidden="true"></span>
-                <p id="operation-message" role="status"></p>
+              <div>
+                <label for="event-timeout">Reservation timeout (seconds)</label>
+                <input id="event-timeout" type="number" min="1" max="4294967295" step="1" required
+                  aria-describedby="timeout-note">
+                <p class="field-note" id="timeout-note">Time a reservation remains held.</p>
               </div>
-              <div class="panel-body operation-controls">
-                <dl>
-                  <dt class="annotation">Operation UUID</dt>
-                  <dd id="operation-id"></dd>
-                </dl>
-                <div class="actions">
-                  <button class="button" id="check-operation" type="button">Check Operation</button>
-                  <button class="button" id="retry-lookup" type="button" hidden>Retry submission</button>
+              <fieldset class="sale-window" aria-describedby="sale-note">
+                <legend>Sale window</legend>
+                <div>
+                  <label for="sale-start">Starts at</label>
+                  <input id="sale-start" type="text" autocomplete="off" spellcheck="false" required
+                    aria-describedby="sale-note sale-start-note">
+                  <p class="field-note" id="sale-start-note" hidden></p>
                 </div>
-              </div>
-              <div class="readout" id="operation-readout" hidden>
-                <h3 class="annotation" id="operation-view-title">Operation view</h3>
-                <pre id="operation-result" aria-labelledby="operation-view-title" tabindex="0"></pre>
-              </div>
-            </div>
-          </section>
-        </div>
+                <div>
+                  <label for="sale-end">Ends at</label>
+                  <input id="sale-end" type="text" autocomplete="off" spellcheck="false" required
+                    aria-describedby="sale-note sale-end-note">
+                  <p class="field-note" id="sale-end-note" hidden></p>
+                </div>
+                <p class="field-note" id="sale-note">Enter a UTC time such as 2027-01-01T12:00Z.</p>
+              </fieldset>
 
-        <figure class="panel route-panel">
-          <figcaption class="panel-heading">
-            <h2>Sign-in route</h2>
-          </figcaption>
-          <div class="panel-body route-body">
-            <div class="participants" aria-hidden="true">
-              <span>Browser</span>
-              <span>Operations</span>
-              <span>GitHub</span>
+              <fieldset class="class-fields">
+                <legend>Seat Classes</legend>
+                <table class="class-table">
+                  <thead><tr><th scope="col">Tag</th><th scope="col">Capacity</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+                  <tbody id="seat-class-rows"></tbody>
+                </table>
+                <button class="button" id="add-seat-class" type="button">Add Seat Class</button>
+              </fieldset>
+              <button class="button primary" id="submit-event" type="submit">Create Event</button>
+            </fieldset>
+          </form>
+          <template id="seat-class-row">
+            <tr>
+              <td>
+                <label class="sr-only" data-class-tag-label>Seat Class tag</label>
+                <input type="text" autocomplete="off" spellcheck="false" required data-class-tag>
+                <p class="field-note" data-class-tag-note hidden></p>
+              </td>
+              <td>
+                <label class="sr-only" data-class-capacity-label>Seat Class capacity</label>
+                <input type="number" min="1" max="4294967295" step="1" required data-class-capacity>
+                <p class="field-note" data-class-capacity-note hidden></p>
+              </td>
+              <td><button class="button" type="button" data-remove-class>Remove</button></td>
+            </tr>
+          </template>
+          <div class="status-row" data-state="idle">
+            <span class="lamp" aria-hidden="true"></span>
+            <p role="status" data-operation-status>Sign in to create an Event.</p>
+          </div>
+          <div class="panel-body operation-recovery" data-operation-recovery hidden>
+            <div class="recovery-id" data-recovery-id hidden>
+              <p class="annotation">Operation UUID</p>
+              <p class="technical-value" data-operation-id></p>
             </div>
-            <div class="route-diagram">
-              <div class="lifelines" aria-hidden="true"><span></span><span></span><span></span></div>
-              <ol class="route-steps" role="list">
-                <li class="route-step browser-operation">
-                  <span class="route-caption">Authorize</span>
-                  <span class="sr-only"> from browser to Operations</span>
-                  <span class="route-arrow" aria-hidden="true"></span>
-                </li>
-                <li class="route-step operation-github">
-                  <span class="route-caption">Redirect</span>
-                  <span class="sr-only"> from Operations to GitHub</span>
-                  <span class="route-arrow" aria-hidden="true"></span>
-                </li>
-                <li class="route-step operation-github reverse">
-                  <span class="route-caption">OAuth return</span>
-                  <span class="sr-only"> from GitHub to Operations</span>
-                  <span class="route-arrow" aria-hidden="true"></span>
-                </li>
-                <li class="route-step browser-operation reverse">
-                  <span class="route-caption">App return</span>
-                  <span class="sr-only"> from Operations to browser</span>
-                  <span class="route-arrow" aria-hidden="true"></span>
-                </li>
-                <li class="route-step browser-operation redemption">
-                  <span class="route-caption">Redeem code</span>
-                  <span class="sr-only"> from browser to Operations</span>
-                  <span class="route-arrow" aria-hidden="true"></span>
-                </li>
-              </ol>
-            </div>
-            <div class="route-key" aria-hidden="true">
-              <span><i></i> Browser navigation</span>
-              <span><i class="dashed"></i> Code redemption</span>
+            <div class="actions">
+              <button class="button" type="button" data-resume hidden>Resume polling</button>
+              <button class="button" type="button" data-retry hidden>Retry submission</button>
+              <button class="button" type="button" id="stop-tracking-event" hidden>Stop tracking</button>
+              <button class="button" type="button" id="view-created-event" hidden>View created Event</button>
             </div>
           </div>
-          <dl class="specification" aria-label="Sign-in specification">
-            <div><dt class="annotation">Identity provider</dt><dd>GitHub OAuth</dd></div>
-            <div><dt class="annotation">Browser proof</dt><dd>PKCE / S256</dd></div>
-            <div><dt class="annotation">API credential</dt><dd>PASETO v4.public</dd></div>
-          </dl>
-        </figure>
+        </section>
+
+        <section class="panel" id="event-details" aria-labelledby="event-details-title">
+          <div class="panel-heading">
+            <span class="section-number" aria-hidden="true">03</span>
+            <h2 id="event-details-title" tabindex="-1">Event details</h2>
+          </div>
+          <p class="panel-body event-placeholder" id="event-details-note">Select a recent Event to inspect its configuration.</p>
+          <div class="event-readout" id="event-readout" hidden>
+            <dl class="specification">
+              <div><dt class="annotation">Event UUID</dt><dd data-detail="event_id"></dd></div>
+              <div><dt class="annotation">Event state</dt><dd data-detail="state"></dd></div>
+              <div><dt class="annotation">Description</dt><dd class="event-description" data-detail="description"></dd></div>
+              <div><dt class="annotation">Created (UTC)</dt><dd data-detail="created_at"></dd></div>
+              <div><dt class="annotation">Sale starts (UTC)</dt><dd data-detail="sale_starts_at"></dd></div>
+              <div><dt class="annotation">Sale ends (UTC)</dt><dd data-detail="sale_ends_at"></dd></div>
+              <div><dt class="annotation">Reservation timeout</dt><dd data-detail="timeout_seconds"></dd></div>
+            </dl>
+            <div class="panel-body detail-classes">
+              <h3 class="annotation">Configured Seat Classes</h3>
+              <table class="class-table">
+                <thead><tr><th scope="col">Tag</th><th scope="col">Capacity</th></tr></thead>
+                <tbody id="detail-class-rows"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="status-row" data-state="idle">
+            <span class="lamp" aria-hidden="true"></span>
+            <p role="status" data-operation-status>No Event selected.</p>
+          </div>
+          <div class="panel-body actions operation-recovery" data-operation-recovery hidden>
+            <button class="button" type="button" data-resume hidden>Resume polling</button>
+            <button class="button" type="button" data-retry hidden>Retry submission</button>
+          </div>
+        </section>
       </div>
+
+      <section class="panel" id="lookup" aria-labelledby="lookup-title" hidden>
+        <div class="panel-heading">
+          <h2 id="lookup-title" tabindex="-1">Account lookup</h2>
+        </div>
+        <div class="panel-body">
+          <form id="lookup-form" novalidate>
+            <fieldset id="lookup-fields" disabled aria-labelledby="lookup-title">
+              <label for="account-id">Account ID</label>
+              <div class="field-row">
+                <input id="account-id" type="text" inputmode="numeric" maxlength="39" required
+                  pattern="[0-9]{1,39}" placeholder="e.g. 101" autocomplete="off" spellcheck="false"
+                  aria-describedby="account-help">
+                <button class="button primary" id="submit-lookup" type="submit">Submit lookup</button>
+              </div>
+              <p class="field-note" id="account-help" role="status">Sign in to enable account lookup.</p>
+            </fieldset>
+          </form>
+        </div>
+        <div class="operation" id="operation" hidden>
+          <div class="status-row" data-state="idle">
+            <span class="lamp" aria-hidden="true"></span>
+            <p id="operation-message" role="status"></p>
+          </div>
+          <div class="panel-body operation-controls">
+            <dl>
+              <dt class="annotation">Operation UUID</dt>
+              <dd id="operation-id"></dd>
+            </dl>
+            <div class="actions">
+              <button class="button" id="check-operation" type="button">Check Operation</button>
+              <button class="button" id="retry-lookup" type="button" hidden>Retry submission</button>
+            </div>
+          </div>
+          <div class="readout" id="operation-readout" hidden>
+            <h3 class="annotation" id="operation-view-title">Operation view</h3>
+            <pre id="operation-result" aria-labelledby="operation-view-title" tabindex="0"></pre>
+          </div>
+        </div>
+      </section>
     </main>
   </div>
 </body>

@@ -1,3 +1,5 @@
+import { mountEvents } from "./events.js";
+
 const apiOrigin = document.querySelector('meta[name="operations-api-origin"]').content;
 const callback = new URL("/", location.origin).href;
 const attemptKey = "electrit.operations.sign-in";
@@ -8,10 +10,13 @@ const idleMessage = "Your Operations credential stays in this tab.";
 const signInPrompt = document.querySelector("#sign-in-prompt");
 const signInButton = document.querySelector("#sign-in");
 const signOutButton = document.querySelector("#sign-out");
+const openEvents = document.querySelector("#open-events");
 const openLookup = document.querySelector("#open-lookup");
 const sessionCell = document.querySelector("#session");
 const sessionState = document.querySelector("#session-state");
 const signInMessage = document.querySelector("#sign-in-message");
+const eventsView = document.querySelector("#events");
+const eventsTitle = document.querySelector("#recent-events-title");
 const lookup = document.querySelector("#lookup");
 const lookupTitle = document.querySelector("#lookup-title");
 const lookupForm = document.querySelector("#lookup-form");
@@ -33,6 +38,8 @@ let redemption;
 let operation = null;
 let operationBusy = false;
 
+const events = eventsView && mountEvents(eventsView, { request, updateStatus, onUnauthorized: rejectSession });
+
 class ApiError extends Error {
   constructor(status) {
     super(`Operations API returned HTTP ${status}`);
@@ -42,7 +49,7 @@ class ApiError extends Error {
 
 function updateStatus(element, message, state = "idle") {
   element.parentElement.dataset.state = state;
-  element.textContent = message;
+  if (element.textContent !== message) element.textContent = message;
 }
 
 function showSignIn(label, message, state = "idle") {
@@ -65,13 +72,27 @@ function showAccountHelp(error) {
 
 function renderSession() {
   const signedIn = session !== null;
-  signInPrompt.hidden = signedIn;
   signInButton.hidden = signedIn;
   signInButton.disabled = false;
   signOutButton.hidden = !signedIn;
-  openLookup.hidden = !signedIn;
+  if (signInPrompt) signInPrompt.hidden = signedIn;
+  if (!events) openLookup.hidden = !signedIn;
   lookupFields.disabled = !signedIn;
   showAccountHelp();
+  renderWorkspace();
+}
+
+function renderWorkspace(focus = false) {
+  if (!events) return;
+  const viewingEvents = location.hash !== "#lookup";
+  eventsView.hidden = !viewingEvents;
+  lookup.hidden = viewingEvents;
+  const activeLink = viewingEvents ? openEvents : openLookup;
+  const inactiveLink = viewingEvents ? openLookup : openEvents;
+  activeLink.setAttribute("aria-current", "page");
+  inactiveLink.removeAttribute("aria-current");
+  events.update(session, viewingEvents);
+  if (focus) (viewingEvents ? eventsTitle : lookupTitle).focus();
 }
 
 function clearSession(message, focusSignIn = false, state = "idle") {
@@ -89,6 +110,10 @@ function clearSession(message, focusSignIn = false, state = "idle") {
   renderSession();
   showSignIn("Signed out", message, state);
   if (focusSignIn) signInButton.focus();
+}
+
+function rejectSession() {
+  clearSession("Operations rejected this session. Sign in again to continue.", true, "rejected");
 }
 
 function base64url(bytes) {
@@ -113,7 +138,8 @@ async function beginSignIn() {
       code_challenge: base64url(new Uint8Array(digest)),
       code_challenge_method: "S256",
     });
-    sessionStorage.setItem(attemptKey, JSON.stringify({ state, verifier }));
+    const view = location.hash === "#lookup" ? "lookup" : "events";
+    sessionStorage.setItem(attemptKey, JSON.stringify({ state, verifier, view }));
     location.assign(authorize);
   } catch {
     signInButton.disabled = false;
@@ -184,6 +210,7 @@ async function finishSignIn(params) {
       expiresAt: Date.now() + lifetime,
       controller: new AbortController(),
     };
+    if (events && attempt.view === "lookup") history.replaceState(null, "", "#lookup");
     expiryTimer = setTimeout(() => clearSession("Your session expired. Sign in again to continue.", false, "attention"), lifetime);
     showSignIn("Signed in", "Your Operations session is ready.", "accepted");
   } catch (error) {
@@ -246,7 +273,7 @@ async function runOperation(method) {
   } catch (error) {
     if (session !== activeSession) return;
     if (error.status === 401) {
-      clearSession("Operations rejected this session. Sign in again to continue.", true, "rejected");
+      rejectSession();
       return;
     }
     if (submitting) {
@@ -267,11 +294,13 @@ async function runOperation(method) {
 
 signInButton.addEventListener("click", beginSignIn);
 signOutButton.addEventListener("click", () => clearSession("You signed out of this tab.", true));
-openLookup.addEventListener("click", (event) => {
-  event.preventDefault();
-  lookupTitle.focus({ preventScroll: true });
-  lookup.scrollIntoView();
-});
+window.addEventListener("hashchange", () => renderWorkspace(true));
+if (!events) {
+  openLookup.addEventListener("click", (event) => {
+    event.preventDefault();
+    lookupTitle.focus();
+  });
+}
 checkButton.addEventListener("click", () => runOperation("GET"));
 retryButton.addEventListener("click", () => runOperation("POST"));
 accountInput.addEventListener("input", () => {
@@ -320,6 +349,7 @@ window.addEventListener("pageshow", (event) => {
 
 const params = new URLSearchParams(location.search);
 if (callbackFields.some((field) => params.has(field))) {
+  renderWorkspace();
   finishSignIn(params);
 } else {
   renderSession();

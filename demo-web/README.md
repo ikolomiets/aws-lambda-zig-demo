@@ -1,7 +1,9 @@
 # Electrit Operations demo
 
-The static frontend signs in through GitHub and submits and checks a read-only
-TigerBeetle account lookup through the Operations API.
+The static frontend signs in through GitHub and uses the Operations API to
+list, create, and inspect Seat Events and look up TigerBeetle accounts. The
+console opens on **Events**, with **Recent Events** above the creation form
+and Event details.
 
 ## Hosting and certificate
 
@@ -114,10 +116,10 @@ asset objects, and `cloudfront:CreateInvalidation` and
 ./deploy-demo-web.sh
 ```
 
-The script uploads `index.html`, `style.css`, `sign-in.js`, and regular files
-below `assets/`, matching [.assetsignore](.assetsignore). It sets content types
-explicitly and uploads the entry point after its dependencies. Browsers
-revalidate the fixed filenames on reuse. CloudFront caches them for up to an
+The script uploads `index.html`, `style.css`, `events.js`, `sign-in.js`, and
+regular files below `assets/`, matching [.assetsignore](.assetsignore). It sets
+content types explicitly and uploads the entry point after its dependencies.
+Browsers revalidate the fixed filenames on reuse. CloudFront caches them for up to an
 hour and the script waits for a `/*` invalidation after all uploads succeed.
 Publish one revision at a time. If publishing fails, rerun from the same
 revision to complete the upload and invalidation. Remove retired objects from
@@ -175,10 +177,11 @@ PKCE verifier from tab storage when it handles the callback.
      probe '/?code=synthetic&state=synthetic' approved.html
      probe '/?error=access_denied&state=synthetic' denied.html
      probe /style.css style.css
+     probe /events.js events.js
      probe /sign-in.js sign-in.js
      cmp "$probe_dir/index.html" "$probe_dir/approved.html"
      cmp "$probe_dir/index.html" "$probe_dir/denied.html"
-     for asset in index.html style.css sign-in.js; do
+     for asset in index.html style.css events.js sign-in.js; do
        cmp "$probe_dir/$asset" "demo-web/$asset"
      done
    )
@@ -224,7 +227,10 @@ and [Cloudflare DNS proxy status](https://developers.cloudflare.com/dns/proxy-st
    callback parameters, and signs in after a successful
    `POST https://api.electrit.com/auth/github/redeem`. Check for CORS errors
    without copying credential-bearing requests or URLs.
-3. Choose **Open account lookup**, enter a known decimal TigerBeetle account ID,
+3. Confirm **Recent Events** loads above the creation form and Event details.
+   With a known Event, select it and verify the UUID, state, UTC sale window,
+   and configured capacities.
+4. Choose **Account lookup**, enter a known decimal TigerBeetle account ID,
    and select **Submit lookup**. Use **Check Operation** until the Operation
    completes and confirm that it returns the expected account. After an
    uncertain submission, **Retry submission** keeps its original UUID and
@@ -250,9 +256,23 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory demo-web
 ```
 
 Open `http://127.0.0.1:8000/`. Live sign-in requires the registered HTTPS
-callback and allowed origin. The account lookup controls stay disabled until
-sign-in completes. After submitting a lookup, use **Check Operation** to
-refresh its state and see the Result when it completes.
+callback and allowed origin. The Event and account controls become available
+after sign-in.
+
+The Events view loads Recent Events when first opened in a session. Select an
+Event to view its configuration or use **Create Event** to submit a new one.
+**Starts at** defaults to the current UTC date and time each time the form
+resets. Enter the sale window as UTC ISO 8601 times such as `2027-01-01T12:00Z`,
+with optional seconds, or enter Unix seconds. Successful creation
+refreshes Recent Events and opens the new Event's details unless you selected
+another Event while waiting. **View created Event** opens the new Event directly.
+
+Event Operations poll every second while awaiting the Result and back off on
+transient errors. Amber **SUBMITTED** indicates an accepted Operation awaiting
+its Result. Green **COMPLETED** indicates success and red **FAILED** indicates
+a failure Result. If polling pauses, **Resume polling** checks the same
+Operation and **Retry submission** sends its original UUID and Body again.
+In **Account lookup**, use **Check Operation** to read the latest Result.
 
 The demo follows the [design system](design-system.md) and bundles the
 [upstream WOFF2] for Barlow Condensed SemiBold under the

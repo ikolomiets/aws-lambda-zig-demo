@@ -29,7 +29,7 @@ done
 stack_name="${DEMO_WEB_STACK_NAME:-electrit-demo-web}"
 export AWS_PAGER= AWS_CLI_AUTO_PROMPT=off
 CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/demo-web"
-for asset in index.html style.css sign-in.js; do
+for asset in index.html style.css events.js sign-in.js; do
     [[ -f "$asset" && ! -L "$asset" ]] || fail "Missing regular asset file: $asset"
 done
 [[ -d assets && ! -L assets ]] || fail 'Missing demo-web/assets directory.'
@@ -39,7 +39,7 @@ trap 'rm -f -- "$asset_list"' EXIT
 # Match .assetsignore. Publish the entry point after its dependencies.
 {
     find assets -type f -print0
-    printf '%s\0' style.css sign-in.js index.html
+    printf '%s\0' style.css events.js sign-in.js index.html
 } >"$asset_list"
 
 outputs="$(aws cloudformation describe-stacks --region us-east-1 --stack-name "$stack_name" \

@@ -9,6 +9,7 @@ mkdir -p "$test_dir/bin" "$test_dir/s3" "$project/demo-web/assets/nested"
 cp "$repo_root/deploy-demo-web.sh" "$project/"
 printf 'first HTML' >"$project/demo-web/index.html"
 printf 'first CSS' >"$project/demo-web/style.css"
+printf 'first Event module' >"$project/demo-web/events.js"
 printf 'first JavaScript' >"$project/demo-web/sign-in.js"
 printf '<svg/>' >"$project/demo-web/assets/nested/test mark.svg"
 printf 'font data' >"$project/demo-web/assets/font.woff2"
@@ -42,7 +43,7 @@ case "$1 $2" in
         case "$key" in
             index.html) mime=text/html ;;
             style.css) mime=text/css ;;
-            sign-in.js) mime=text/javascript ;;
+            events.js|sign-in.js) mime=text/javascript ;;
             'assets/nested/test mark.svg') mime=image/svg+xml ;;
             assets/font.woff2) mime=font/woff2 ;;
             assets/OFL.txt|assets/extra.data) mime=text/plain ;;
@@ -97,9 +98,9 @@ put assets/extra.data
 put assets/font.woff2
 put assets/nested/test mark.svg
 EXPECTED
-    printf '%s\n' 'put style.css' 'put sign-in.js' 'put index.html' invalidate wait |
+    printf '%s\n' 'put style.css' 'put events.js' 'put sign-in.js' 'put index.html' invalidate wait |
         diff -u - <(tail -n +6 "$AWS_LOG")
-    for asset in index.html style.css sign-in.js; do
+    for asset in index.html style.css events.js sign-in.js; do
         cmp "$MOCK_S3/$asset" "$project/demo-web/$asset"
     done
     [[ "$(<actual)" == 'Published demo-web to fixture-bucket and refreshed CloudFront (IFIXTURE).' ]]
@@ -116,6 +117,7 @@ assert_publish
 # Overwrite the same object keys, even when the replacements are the same size.
 printf 'other HTML' >"$project/demo-web/index.html"
 printf 'other CSS' >"$project/demo-web/style.css"
+printf 'other Event module' >"$project/demo-web/events.js"
 printf 'other JavaScript' >"$project/demo-web/sign-in.js"
 DEMO_WEB_STACK_NAME=custom-demo-web run_deploy
 assert_publish
