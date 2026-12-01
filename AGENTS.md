@@ -11,6 +11,9 @@ Start implementation with [Bounded exploration](docs/agents/domain.md#bounded-ex
 Use `rg -n '^#{1,4} '` to locate the ticket, validation, and review headings first,
 then read the applicable sections by line range in bounded batches.
 
+Before making changes under `demo-web/`, read and follow the applicable guidance
+in the [demo README](demo-web/README.md) and [design system](demo-web/design-system.md).
+
 Read sources relevant to the task:
 
 | Task | Sources |
