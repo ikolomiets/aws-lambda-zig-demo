@@ -1,9 +1,9 @@
 # Electrit Operations demo
 
 The static frontend signs in through GitHub and uses the Operations API to
-list, create, and inspect Seat Events and look up TigerBeetle accounts. The
-console opens on **Events**, with **Recent Events** above the creation form
-and Event details.
+list, create, and inspect Seat Events, check, reserve, and confirm seats, and
+look up TigerBeetle accounts. The console opens on **Events**, with **Recent Events**
+above the creation form and Event details.
 
 ## Hosting and certificate
 
@@ -229,7 +229,12 @@ and [Cloudflare DNS proxy status](https://developers.cloudflare.com/dns/proxy-st
    without copying credential-bearing requests or URLs.
 3. Confirm **Recent Events** loads above the creation form and Event details.
    With a known Event, select it and verify the UUID, state, UTC sale window,
-   and configured capacities.
+   and configured capacities. With a test Event in its reservation window,
+   choose **Check seats**, select an available Seat Class in **Reserve seats**,
+   and reserve one seat. Verify that the counts refresh and **Confirm seats**
+   fills in the reservation ID. Submit the confirmation and check the completed
+   Result. Look up an Event before reserving seats for it in the tab and verify
+   that **Confirm seats** accepts a manually entered reservation ID.
 4. Choose **Account lookup**, enter a known decimal TigerBeetle account ID,
    and select **Submit lookup**. Use **Check Operation** until the Operation
    completes and confirm that it returns the expected account. After an
@@ -260,7 +265,25 @@ callback and allowed origin. The Event and account controls become available
 after sign-in.
 
 The Events view loads Recent Events when first opened in a session. Select an
-Event to view its configuration or use **Create Event** to submit a new one.
+Event to view its configuration, or enter an Event UUID in **Event details** and
+choose **Look up Event**. Choose **Check seats** in **Event details** to see the
+total and available seats for each Seat Class at the time of the check. The last
+successful counts and reservation options stay visible while a new check runs
+and if it fails. A successful check refreshes the options in **Reserve seats**.
+Select an available Seat Class and enter the number of seats to hold. The latest
+reservation stays visible with its original Event UUID when you switch Events.
+A successful reservation displays its ID and refreshes availability if its
+Event is still open. The Operations API determines whether the requested
+quantity is still available when it processes the reservation.
+
+**Confirm seats** is available once Event details load. A successful reservation
+for the selected Event fills in the reservation ID. You can also enter an ID
+manually before checking or reserving seats. Submitting confirms the full held
+quantity for the selected Event. Changing Events clears the confirmation form
+and its status, and fills in the latest reservation ID if it belongs to the
+newly selected Event.
+
+Use **Create Event** to submit a new Event.
 **Starts at** defaults to the current UTC date and time each time the form
 resets. Enter the sale window as UTC ISO 8601 times such as `2027-01-01T12:00Z`,
 with optional seconds, or enter Unix seconds. Successful creation

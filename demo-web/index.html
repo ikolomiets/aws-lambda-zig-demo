@@ -152,7 +152,18 @@
             <span class="section-number" aria-hidden="true">03</span>
             <h2 id="event-details-title" tabindex="-1">Event details</h2>
           </div>
-          <p class="panel-body event-placeholder" id="event-details-note">Select a recent Event to inspect its configuration.</p>
+          <form class="panel-body" id="event-lookup-form" novalidate>
+            <fieldset id="event-lookup-fields" disabled aria-labelledby="event-details-title">
+              <label for="event-lookup-id">Event UUID</label>
+              <div class="field-row">
+                <input id="event-lookup-id" type="text" autocomplete="off" spellcheck="false" required
+                  aria-describedby="event-lookup-error">
+                <button class="button primary" type="submit">Look up Event</button>
+              </div>
+              <p class="field-note" id="event-lookup-error" data-state="rejected" role="status" hidden></p>
+            </fieldset>
+            <p class="field-note" id="event-details-note">Sign in to look up an Event.</p>
+          </form>
           <div class="event-readout" id="event-readout" hidden>
             <dl class="specification">
               <div><dt class="annotation">Event UUID</dt><dd data-detail="event_id"></dd></div>
@@ -179,6 +190,91 @@
             <button class="button" type="button" data-resume hidden>Resume polling</button>
             <button class="button" type="button" data-retry hidden>Retry submission</button>
           </div>
+          <section class="seat-availability" id="seat-availability" aria-labelledby="seat-availability-title" hidden>
+            <div class="panel-heading">
+              <h3 id="seat-availability-title">Seat availability</h3>
+              <button class="button primary" id="check-seats" type="button" disabled>Check seats</button>
+            </div>
+            <div class="panel-body availability-result" id="availability-result" hidden>
+              <table class="class-table">
+                <thead><tr><th scope="col">Seat Class</th><th scope="col">Total</th><th scope="col">Available</th></tr></thead>
+                <tbody id="availability-rows"></tbody>
+              </table>
+            </div>
+            <div class="status-row" data-state="idle" hidden>
+              <span class="lamp" aria-hidden="true"></span>
+              <p role="status" data-operation-status></p>
+            </div>
+            <div class="panel-body actions operation-recovery" data-operation-recovery hidden>
+              <button class="button" type="button" data-resume hidden>Resume polling</button>
+              <button class="button" type="button" data-retry hidden>Retry submission</button>
+            </div>
+          </section>
+          <section class="seat-reservation" id="seat-reservation" aria-labelledby="seat-reservation-title" hidden>
+            <div class="panel-heading">
+              <h3 id="seat-reservation-title">Reserve seats</h3>
+            </div>
+            <form class="panel-body" id="reservation-form" hidden>
+              <fieldset id="reservation-fields" disabled aria-labelledby="seat-reservation-title">
+                <fieldset class="reservation-selector">
+                  <legend>Seat Class</legend>
+                  <div id="reservation-classes"></div>
+                  <p class="field-note" id="reservation-empty" hidden>No seats were available at the last check.</p>
+                </fieldset>
+                <div>
+                  <label for="reservation-quantity">Quantity</label>
+                  <div class="field-row">
+                    <input id="reservation-quantity" type="number" inputmode="numeric" min="1" step="1" value="1" required disabled>
+                    <button class="button primary" id="submit-reservation" type="submit" disabled>Reserve seats</button>
+                  </div>
+                </div>
+              </fieldset>
+            </form>
+            <dl class="specification reservation-summary" id="reservation-summary" hidden>
+              <div><dt class="annotation">Event UUID</dt><dd data-reservation-detail="event_id"></dd></div>
+              <div><dt class="annotation">Seat Class</dt><dd data-reservation-detail="class"></dd></div>
+              <div><dt class="annotation">Quantity</dt><dd data-reservation-detail="quantity"></dd></div>
+              <div class="reservation-id-row" hidden>
+                <dt class="annotation">Reservation ID</dt>
+                <dd data-reservation-detail="reservation_id" tabindex="0"></dd>
+              </div>
+            </dl>
+            <div class="status-row" data-state="idle" hidden>
+              <span class="lamp" aria-hidden="true"></span>
+              <p role="status" data-operation-status></p>
+            </div>
+            <div class="panel-body operation-recovery" data-operation-recovery hidden>
+              <div class="actions">
+                <button class="button" type="button" data-resume hidden>Resume polling</button>
+                <button class="button" type="button" data-retry aria-describedby="reservation-retry-note" hidden>Retry submission</button>
+              </div>
+              <p class="field-note" id="reservation-retry-note">Retrying submission can create another temporary hold.</p>
+            </div>
+          </section>
+          <section class="seat-confirmation" id="seat-confirmation" aria-labelledby="seat-confirmation-title" hidden>
+            <div class="panel-heading">
+              <h3 id="seat-confirmation-title">Confirm seats</h3>
+            </div>
+            <form class="panel-body" id="confirmation-form" novalidate>
+              <fieldset id="confirmation-fields" disabled aria-labelledby="seat-confirmation-title">
+                <label for="confirmation-reservation-id">Reservation ID</label>
+                <div class="field-row">
+                  <input id="confirmation-reservation-id" type="text" inputmode="numeric" autocomplete="off"
+                    spellcheck="false" required aria-describedby="confirmation-error">
+                  <button class="button primary" type="submit">Confirm seats</button>
+                </div>
+                <p class="field-note" id="confirmation-error" data-state="rejected" role="status" hidden></p>
+              </fieldset>
+            </form>
+            <div class="status-row" data-state="idle" hidden>
+              <span class="lamp" aria-hidden="true"></span>
+              <p role="status" data-operation-status></p>
+            </div>
+            <div class="panel-body actions operation-recovery" data-operation-recovery hidden>
+              <button class="button" type="button" data-resume hidden>Resume polling</button>
+              <button class="button" type="button" data-retry hidden>Retry submission</button>
+            </div>
+          </section>
         </section>
       </div>
 

@@ -1,4 +1,5 @@
 const maximumU32 = 4_294_967_295;
+const maximumNativeId = (1n << 128n) - 2n;
 const maximumClasses = 31;
 const maximumBodyBytes = 4_096;
 const pollInterval = 1_000;
@@ -9,6 +10,10 @@ const encoder = new TextEncoder();
 
 function validUnsigned(value, maximum) {
   return Number.isSafeInteger(value) && value >= 0 && value <= maximum;
+}
+
+function validNativeId(value) {
+  return typeof value === "string" && /^[1-9][0-9]{0,38}$/.test(value) && BigInt(value) <= maximumNativeId;
 }
 
 function parseUtc(value) {
@@ -104,14 +109,38 @@ export function mountEvents(root, { request, updateStatus, onUnauthorized }) {
   const viewCreatedButton = find("#view-created-event");
   const detailsTitle = find("#event-details-title");
   const detailsNote = find("#event-details-note");
+  const lookupForm = find("#event-lookup-form");
+  const lookupFields = find("#event-lookup-fields");
+  const lookupInput = find("#event-lookup-id");
+  const lookupError = find("#event-lookup-error");
   const readout = find("#event-readout");
   const detailClassRows = find("#detail-class-rows");
+  const availabilitySection = find("#seat-availability");
+  const checkSeatsButton = find("#check-seats");
+  const availabilityResult = find("#availability-result");
+  const availabilityRows = find("#availability-rows");
+  const reservationSection = find("#seat-reservation");
+  const reservationForm = find("#reservation-form");
+  const reservationFields = find("#reservation-fields");
+  const reservationClasses = find("#reservation-classes");
+  const reservationEmpty = find("#reservation-empty");
+  const reservationQuantity = find("#reservation-quantity");
+  const submitReservation = find("#submit-reservation");
+  const reservationSummary = find("#reservation-summary");
+  const reservationId = find('[data-reservation-detail="reservation_id"]');
+  const confirmationSection = find("#seat-confirmation");
+  const confirmationForm = find("#confirmation-form");
+  const confirmationFields = find("#confirmation-fields");
+  const confirmationInput = find("#confirmation-reservation-id");
+  const confirmationError = find("#confirmation-error");
   const recoveryId = find("[data-recovery-id]");
   const operationId = find("[data-operation-id]");
 
   let session = null;
   let listStarted = false;
   let selectedId = null;
+  let availableClasses = null;
+  let latestReservation = null;
   let selectionVersion = 0;
   let createdId = null;
   let nextClassNumber = 1;
@@ -120,15 +149,19 @@ export function mountEvents(root, { request, updateStatus, onUnauthorized }) {
   const recent = operationPanel("#recent-events-title");
   const create = operationPanel("#create-event-title");
   const details = operationPanel("#event-details-title");
-  const panels = [recent, create, details];
+  const availability = operationPanel("#seat-availability-title");
+  const reservation = operationPanel("#seat-reservation-title");
+  const confirmation = operationPanel("#seat-confirmation-title");
+  const panels = [recent, create, details, availability, reservation, confirmation];
 
   function operationPanel(title) {
     const section = find(title).closest("section");
+    const recovery = section.querySelector(":scope > [data-operation-recovery]");
     const panel = {
-      status: section.querySelector("[data-operation-status]"),
-      recovery: section.querySelector("[data-operation-recovery]"),
-      resume: section.querySelector("[data-resume]"),
-      retry: section.querySelector("[data-retry]"),
+      status: section.querySelector(":scope > .status-row [data-operation-status]"),
+      recovery,
+      resume: recovery.querySelector("[data-resume]"),
+      retry: recovery.querySelector("[data-retry]"),
       operation: null,
     };
     panel.resume.addEventListener("click", () => run(panel.operation, false));
@@ -145,6 +178,29 @@ export function mountEvents(root, { request, updateStatus, onUnauthorized }) {
       panel.recovery.hidden = !paused && (panel !== create || !createdId);
     }
     refreshButton.disabled = !session || recent.operation?.phase === "active";
+    lookupFields.disabled = !session;
+    checkSeatsButton.disabled = !session || availabilitySection.hidden || availability.operation?.phase === "active";
+    availability.status.parentElement.hidden = !availability.operation;
+    const reservationPhase = reservation.operation?.phase;
+    const selectedClass = reservationClasses.querySelector("input:checked")?.value;
+    const available = availableClasses?.get(selectedClass)?.available;
+    reservationSection.hidden = !availableClasses && !reservation.operation;
+    reservationForm.hidden = !availableClasses;
+    reservationFields.disabled = !session || !availableClasses || reservationPhase === "active" || reservationPhase === "paused";
+    reservationQuantity.max = available ?? "";
+    reservationQuantity.disabled = submitReservation.disabled = !available || reservationFields.disabled;
+    reservation.status.parentElement.hidden = !reservation.operation;
+    const confirmationPhase = confirmation.operation?.phase;
+    confirmationSection.hidden = readout.hidden;
+    confirmationFields.disabled = !session || confirmationSection.hidden ||
+      confirmationPhase === "active" || confirmationPhase === "paused";
+    confirmation.status.parentElement.hidden = !confirmation.operation;
+    if (!confirmationFields.disabled && latestReservation?.event_id === selectedId &&
+        confirmationInput.defaultValue !== latestReservation.reservation_id) {
+      confirmationInput.defaultValue = latestReservation.reservation_id;
+      confirmationInput.value = latestReservation.reservation_id;
+      showConfirmationError();
+    }
     const createPhase = create.operation?.phase;
     fields.disabled = !session || createPhase === "active" || createPhase === "paused";
     recoveryId.hidden = createPhase !== "paused";
@@ -192,8 +248,8 @@ export function mountEvents(root, { request, updateStatus, onUnauthorized }) {
 
     const { type, payload } = view.result;
     if (type === "SUCCESS") {
-      operation.consumeSuccess(payload, operation.input.id);
-      status(panel, "COMPLETED", "Result received.", "accepted");
+      const message = operation.consumeSuccess(payload, operation.input.id);
+      status(panel, "COMPLETED", message ?? "Result received.", "accepted");
     } else {
       const code = typeof payload.code === "string" ? payload.code : "The Operation returned a failure.";
       status(panel, "FAILED", code, "rejected");
@@ -323,6 +379,15 @@ export function mountEvents(root, { request, updateStatus, onUnauthorized }) {
     begin(recent, { command: "get_events" }, showList);
   }
 
+  function renderClassRows(table, entries) {
+    const rows = entries.map((cells) => {
+      const row = document.createElement("tr");
+      for (const value of cells) row.insertCell().textContent = String(value);
+      return row;
+    });
+    table.replaceChildren(...rows);
+  }
+
   function showDetails(event) {
     if (!validEvent(event) || event.event_id !== selectedId) throw new Error("Invalid Event details");
     const values = {
@@ -336,26 +401,123 @@ export function mountEvents(root, { request, updateStatus, onUnauthorized }) {
     for (const field of readout.querySelectorAll("[data-detail]")) {
       field.textContent = values[field.dataset.detail];
     }
-    const rows = Object.entries(event.classes).map(([tag, capacity]) => {
-      const row = document.createElement("tr");
-      row.insertCell().textContent = tag;
-      row.insertCell().textContent = String(capacity);
-      return row;
-    });
-    detailClassRows.replaceChildren(...rows);
+    renderClassRows(detailClassRows, Object.entries(event.classes));
     detailsNote.hidden = true;
     readout.hidden = false;
+    availabilitySection.hidden = false;
   }
 
-  function selectEvent(id, focus) {
+  function showAvailability(payload) {
+    const { classes } = payload;
+    if (payload.event_id !== selectedId || !classes || typeof classes !== "object" || Array.isArray(classes)) {
+      throw new Error("Invalid seat availability");
+    }
+    const entries = Object.entries(classes);
+    if (entries.length < 1 || entries.length > maximumClasses ||
+        !entries.every(([tag, counts]) => validTag(tag) && validUnsigned(counts?.total, maximumU32) &&
+          counts.total > 0 && validUnsigned(counts.available, counts.total))) {
+      throw new Error("Invalid seat availability");
+    }
+    renderClassRows(availabilityRows, entries.map(([tag, { total, available }]) => [tag, total, available]));
+    availabilityResult.hidden = false;
+    availableClasses = new Map(entries);
+    const choices = entries.map(([tag, { available }]) => {
+      const label = document.createElement("label");
+      label.className = "reservation-class";
+      const radio = document.createElement("input");
+      radio.type = "radio";
+      radio.name = "reservation-class";
+      radio.value = tag;
+      radio.disabled = available === 0;
+      radio.required = true;
+      const name = document.createElement("span");
+      name.className = "reservation-class-tag";
+      name.textContent = tag;
+      const count = document.createElement("span");
+      count.className = "reservation-class-count";
+      count.textContent = available + " available";
+      label.append(radio, name, count);
+      return label;
+    });
+    reservationClasses.replaceChildren(...choices);
+    reservationForm.reset();
+    reservationEmpty.hidden = entries.some(([, { available }]) => available > 0);
+  }
+
+  function checkAvailability() {
+    begin(availability, { command: "check_seats", event_id: selectedId }, showAvailability);
+  }
+
+  function resetAvailability() {
+    availability.operation?.controller.abort();
+    availability.operation = null;
+    availabilitySection.hidden = true;
+    updateStatus(availability.status, "");
+    availabilityResult.hidden = true;
+    availabilityRows.replaceChildren();
+    availableClasses = null;
+    reservationClasses.replaceChildren();
+    reservationForm.reset();
+  }
+
+  function showReservationSummary(body, id = "") {
+    const values = { ...body, reservation_id: id };
+    for (const field of reservationSummary.querySelectorAll("[data-reservation-detail]")) {
+      field.textContent = values[field.dataset.reservationDetail] ?? "";
+    }
+    reservationId.parentElement.hidden = !id;
+    reservationSummary.hidden = !body;
+  }
+
+  function showReservation(payload, body) {
+    const id = payload.reservation_id;
+    if (payload.event_id !== body.event_id || payload.class !== body.class || payload.quantity !== body.quantity ||
+        !validNativeId(id)) {
+      throw new Error("Invalid seat reservation");
+    }
+    latestReservation = { event_id: body.event_id, reservation_id: id };
+    showReservationSummary(body, id);
+    if (selectedId === body.event_id && !availabilitySection.hidden) checkAvailability();
+  }
+
+  function showConfirmationError(message = "") {
+    confirmationError.textContent = message;
+    confirmationError.hidden = !message;
+    if (message) confirmationInput.setAttribute("aria-invalid", "true");
+    else confirmationInput.removeAttribute("aria-invalid");
+  }
+
+  function resetConfirmation() {
+    confirmation.operation?.controller.abort();
+    confirmation.operation = null;
+    confirmationInput.defaultValue = "";
+    confirmationForm.reset();
+    showConfirmationError();
+    updateStatus(confirmation.status, "");
+  }
+
+  function showLookupError(message = "") {
+    lookupError.textContent = message;
+    lookupError.hidden = !message;
+    if (message) lookupInput.setAttribute("aria-invalid", "true");
+    else lookupInput.removeAttribute("aria-invalid");
+  }
+
+  function selectEvent(id, { userSelection = true, focusHeading = false } = {}) {
+    if (id !== selectedId) resetConfirmation();
     selectedId = id;
-    if (focus) selectionVersion += 1;
+    resetAvailability();
+    if (userSelection) {
+      selectionVersion += 1;
+      lookupInput.value = id;
+      showLookupError();
+    }
     markSelection();
     readout.hidden = true;
     detailsNote.hidden = false;
     detailsNote.textContent = "Selected Event " + id;
     begin(details, { command: "get_event", event_id: id }, showDetails);
-    if (focus) detailsTitle.focus();
+    if (focusHeading) detailsTitle.focus();
   }
 
   function updateClassButtons() {
@@ -464,7 +626,55 @@ export function mountEvents(root, { request, updateStatus, onUnauthorized }) {
   refreshButton.addEventListener("click", refreshList);
   list.addEventListener("click", (event) => {
     const button = event.target.closest("[data-event-id]");
-    if (session && button) selectEvent(button.dataset.eventId, true);
+    if (session && button) selectEvent(button.dataset.eventId, { focusHeading: true });
+  });
+  lookupInput.addEventListener("input", () => showLookupError());
+  lookupForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (!session) return;
+
+    const id = lookupInput.value.trim().toLowerCase();
+    if (!uuidPattern.test(id)) {
+      showLookupError(id ? "Enter a UUID with its hyphens." : "Enter an Event UUID.");
+      lookupInput.focus();
+      return;
+    }
+    selectEvent(id);
+  });
+  checkSeatsButton.addEventListener("click", () => {
+    if (!checkSeatsButton.disabled) checkAvailability();
+  });
+  reservationClasses.addEventListener("change", renderControls);
+  reservationForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (reservationFields.disabled || !reservationForm.reportValidity()) return;
+    const tag = reservationClasses.querySelector("input:checked")?.value;
+    const quantity = reservationQuantity.valueAsNumber;
+    if (!validUnsigned(quantity, availableClasses.get(tag)?.available) || quantity === 0) return;
+    const body = { command: "reserve_seats", event_id: selectedId, class: tag, quantity };
+    showReservationSummary(body);
+    begin(reservation, body, (payload) => showReservation(payload, body));
+  });
+  confirmationInput.addEventListener("input", () => showConfirmationError());
+  confirmationForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (confirmationFields.disabled) return;
+
+    const id = confirmationInput.value.trim();
+    if (!validNativeId(id)) {
+      showConfirmationError(id ? "Enter a valid decimal reservation ID." : "Enter a reservation ID.");
+      confirmationInput.focus();
+      return;
+    }
+    confirmationInput.value = id;
+    showConfirmationError();
+    const body = { command: "confirm_seats", event_id: selectedId, pending_id: id };
+    begin(confirmation, body, (payload) => {
+      if (payload.event_id !== body.event_id || payload.reservation_id !== body.pending_id) {
+        throw new Error("Invalid seat confirmation");
+      }
+      return "Reservation " + id + " confirmed.";
+    });
   });
   addClassButton.addEventListener("click", () => addClass(true));
   classRows.addEventListener("click", (event) => {
@@ -489,11 +699,11 @@ export function mountEvents(root, { request, updateStatus, onUnauthorized }) {
       if (payload.event_id !== id) throw new Error("Invalid created Event ID");
       createdId = id;
       resetForm();
-      if (selectionVersion === initialSelection) selectEvent(id, false);
+      if (selectionVersion === initialSelection) selectEvent(id, { userSelection: false });
       refreshList();
     }, refreshList);
   });
-  viewCreatedButton.addEventListener("click", () => selectEvent(createdId, true));
+  viewCreatedButton.addEventListener("click", () => selectEvent(createdId, { focusHeading: true }));
   stopButton.addEventListener("click", () => {
     create.operation.controller.abort();
     create.operation = null;
@@ -513,6 +723,7 @@ export function mountEvents(root, { request, updateStatus, onUnauthorized }) {
         session = nextSession;
         listStarted = false;
         selectedId = null;
+        latestReservation = null;
         selectionVersion = 0;
         createdId = null;
         list.replaceChildren();
@@ -522,8 +733,14 @@ export function mountEvents(root, { request, updateStatus, onUnauthorized }) {
         readout.hidden = true;
         for (const field of readout.querySelectorAll("[data-detail]")) field.textContent = "";
         detailClassRows.replaceChildren();
+        resetAvailability();
+        showReservationSummary(null);
+        updateStatus(reservation.status, "");
+        resetConfirmation();
         detailsNote.hidden = false;
-        detailsNote.textContent = "Select a recent Event to inspect its configuration.";
+        detailsNote.textContent = session ? "Enter an Event UUID or select a recent Event." : "Sign in to look up an Event.";
+        lookupForm.reset();
+        showLookupError();
         resetForm();
         updateStatus(recent.status, session ? "Ready to load Events." : "Awaiting sign-in.");
         updateStatus(create.status, session ? "Ready to create an Event." : "Sign in to create an Event.");
