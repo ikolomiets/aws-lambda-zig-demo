@@ -1,5 +1,4 @@
 const maximumU32 = 4_294_967_295;
-const maximumNativeId = (1n << 128n) - 2n;
 const maximumClasses = 31;
 const maximumBodyBytes = 4_096;
 const pollInterval = 1_000;
@@ -12,8 +11,10 @@ function validUnsigned(value, maximum) {
   return Number.isSafeInteger(value) && value >= 0 && value <= maximum;
 }
 
-function validNativeId(value) {
-  return typeof value === "string" && /^[1-9][0-9]{0,38}$/.test(value) && BigInt(value) <= maximumNativeId;
+function validTransferId(value) {
+  return typeof value === "string" && uuidPattern.test(value) &&
+    value !== "00000000-0000-0000-0000-000000000000" &&
+    value !== "ffffffff-ffff-ffff-ffff-ffffffffffff";
 }
 
 function parseUtc(value) {
@@ -248,8 +249,15 @@ export function mountEvents(root, { request, updateStatus, onUnauthorized }) {
 
     const { type, payload } = view.result;
     if (type === "SUCCESS") {
-      const message = operation.consumeSuccess(payload, operation.input.id);
-      status(panel, "COMPLETED", message ?? "Result received.", "accepted");
+      let message;
+      let color = "accepted";
+      try {
+        message = operation.consumeSuccess(payload, operation.input.id) ?? "Result received.";
+      } catch {
+        message = "This page could not display the Result.";
+        color = "attention";
+      }
+      status(panel, "COMPLETED", message, color);
     } else {
       const code = typeof payload.code === "string" ? payload.code : "The Operation returned a failure.";
       status(panel, "FAILED", code, "rejected");
@@ -472,7 +480,7 @@ export function mountEvents(root, { request, updateStatus, onUnauthorized }) {
   function showReservation(payload, body) {
     const id = payload.reservation_id;
     if (payload.event_id !== body.event_id || payload.class !== body.class || payload.quantity !== body.quantity ||
-        !validNativeId(id)) {
+        !validTransferId(id)) {
       throw new Error("Invalid seat reservation");
     }
     latestReservation = { event_id: body.event_id, reservation_id: id };
@@ -661,19 +669,24 @@ export function mountEvents(root, { request, updateStatus, onUnauthorized }) {
     if (confirmationFields.disabled) return;
 
     const id = confirmationInput.value.trim();
-    if (!validNativeId(id)) {
-      showConfirmationError(id ? "Enter a valid decimal reservation ID." : "Enter a reservation ID.");
+    if (!validTransferId(id)) {
+      showConfirmationError(id ? "Enter a valid lowercase reservation UUID with hyphens." : "Enter a reservation UUID.");
       confirmationInput.focus();
       return;
     }
     confirmationInput.value = id;
     showConfirmationError();
-    const body = { command: "confirm_seats", event_id: selectedId, pending_id: id };
+    const body = { command: "confirm_seats", event_id: selectedId, reservation_id: id };
     begin(confirmation, body, (payload) => {
-      if (payload.event_id !== body.event_id || payload.reservation_id !== body.pending_id) {
-        throw new Error("Invalid seat confirmation");
+      if (payload.event_id !== body.event_id) throw new Error("Invalid seat confirmation");
+      const confirmationId = payload.confirmation_id;
+      if (validTransferId(confirmationId) && confirmationId !== body.reservation_id) {
+        return "Seats confirmed. Confirmation ID " + confirmationId + ".";
       }
-      return "Reservation " + id + " confirmed.";
+      if (!Object.hasOwn(payload, "confirmation_id") && payload.reservation_id === body.reservation_id) {
+        return "Seats confirmed.";
+      }
+      throw new Error("Invalid seat confirmation");
     });
   });
   addClassButton.addEventListener("click", () => addClass(true));

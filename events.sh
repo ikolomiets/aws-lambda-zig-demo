@@ -6,6 +6,7 @@ region="${AWS_REGION:-${AWS_DEFAULT_REGION:-${REGION:-ca-central-1}}}"
 stack_name="${STACK_NAME:-aws-lambda-zig-demo}"
 explicit_profile=false
 operations_api_url=
+uuid_pattern='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 
 fail() { printf 'events: %s\n' "$1" >&2; exit 2; }
 new_uuid() {
@@ -28,7 +29,7 @@ Usage:
   events.sh get_events
   events.sh check_seats --event-id UUID
   events.sh reserve_seat --event-id UUID --class TAG --quantity COUNT
-  events.sh confirm_seats --event-id UUID --reservation-id ID
+  events.sh confirm_seats --event-id UUID --reservation-id UUID
 
 Commands:
   create
@@ -67,9 +68,7 @@ Commands:
 
   confirm_seats
     Requires --event-id, --reservation-id and PASETO_TOKEN.
-    Confirms the full hold returned by reserve_seat.
-    Reservation IDs are decimal strings from 1 through
-    340282366920938463463374607431768211454, without leading zeros.
+    Confirms the full hold using the reservation UUID returned by reserve_seat.
     Tenant overrides are rejected; the verified token supplies the tenant.
 
 Operation output:
@@ -163,7 +162,7 @@ while [ "$#" -gt 0 ]; do
     case "$option" in
         --event-id)
             [ -z "$event_id" ] || fail 'duplicate event ID'
-            [[ "$value" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] ||
+            [[ "$value" =~ $uuid_pattern ]] ||
                 fail 'event ID must be a canonical UUID'
             event_id="$value" ;;
         --tenant)
@@ -195,11 +194,10 @@ while [ "$#" -gt 0 ]; do
         --reservation-id)
             [ "$command_name" = confirm_seats ] && [ -z "$reservation_id" ] ||
                 fail '--reservation-id is accepted once for confirm_seats only'
-            # Compare decimal strings to retain the full u128 range without rounding.
-            [[ "$value" =~ ^[1-9][0-9]*$ ]] &&
-                jq -en --arg id "$value" '$id | length < 39 or
-                    (length == 39 and . <= "340282366920938463463374607431768211454")' \
-                    >/dev/null 2>&1 || fail 'reservation ID must be a canonical decimal string from 1 through 2^128-2'
+            [[ "$value" =~ $uuid_pattern &&
+                "$value" != 00000000-0000-0000-0000-000000000000 &&
+                "$value" != ffffffff-ffff-ffff-ffff-ffffffffffff ]] ||
+                fail 'reservation ID must be a lowercase UUID with hyphens, excluding the all-zero and all-f values'
             reservation_id="$value" ;;
         --class)
             if [ "$command_name" = reserve_seat ]; then
@@ -280,9 +278,9 @@ else
                     class:$class,quantity:($n|tonumber)}}')"
         elif [ "$command_name" = confirm_seats ]; then
             request="$(jq -cn --arg id "$operation_id" --arg event "$event_id" \
-                --arg pending "$reservation_id" \
+                --arg reservation "$reservation_id" \
                 '{id:$id,name:"SeatReservation",body:{command:"confirm_seats",event_id:$event,
-                    pending_id:$pending}}')"
+                    reservation_id:$reservation}}')"
         elif [ "$command_name" = get_events ]; then
             request="$(jq -cn --arg id "$operation_id" \
                 '{id:$id,name:"SeatReservation",body:{command:"get_events"}}')"

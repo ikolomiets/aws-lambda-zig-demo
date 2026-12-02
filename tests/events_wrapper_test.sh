@@ -14,6 +14,7 @@ export HTTP_CALLS="$TEST_DIR/http-calls" SLEEP_CALLS="$TEST_DIR/sleep-calls" QUE
 export SSO_MARKER="$TEST_DIR/sso-refreshed"
 export EVENTS_EXPECTED_ORIGIN=https://operations.invalid
 export EVENT_ID=00000000-0000-0000-0000-000000000001
+RESERVATION_ID=00000000-0000-0000-0000-00000000007b
 : >"$AWS_CALLS"
 : >"$HTTP_CALLS"
 : >"$SLEEP_CALLS"
@@ -122,9 +123,9 @@ response="$(jq -c --arg state "$state" --arg tenant "$tenant" --arg type "${RESU
     (if $state == "COMPLETED" and ($missing|not) then
         {result:{type:$type,payload:(if $type == "FAILURE" then {code:$code}
             elif .body.command == "reserve_seats" then
-                {event_id:.body.event_id,class:.body.class,quantity:.body.quantity,reservation_id:"123"}
+                {event_id:.body.event_id,class:.body.class,quantity:.body.quantity,reservation_id:"00000000-0000-0000-0000-00000000007b"}
             elif .body.command == "confirm_seats" then
-                {event_id:.body.event_id,reservation_id:.body.pending_id}
+                {event_id:.body.event_id,confirmation_id:"00000000-0000-0000-0000-00000000007c"}
             elif .body.command == "get_event" then details(.body.event_id)
             elif .body.command == "get_events" then {events:event_list}
             else {event_id:.body.event_id,classes:{general:{total:100,available:97}}} end)}}
@@ -229,33 +230,34 @@ reject read --tenant fixture-owner --event-id "$EVENT_ID" --quantity 2
 reject check_seats --event-id "$EVENT_ID" --quantity 2
 reject confirm_seats
 reject confirm_seats --event-id "$EVENT_ID"
-reject confirm_seats --reservation-id 123
-reject confirm_seats --event-id bad --reservation-id 123
-reject confirm_seats --event-id "$EVENT_ID" --event-id "$EVENT_ID" --reservation-id 123
-reject confirm_seats --event-id "$EVENT_ID" --reservation-id 123 --reservation-id 124
-reject confirm_seats --event-id "$EVENT_ID" --reservation-id 123 --tenant override
-reject confirm_seats --event-id "$EVENT_ID" --reservation-id 123 --timeout-seconds 30
-reject confirm_seats --event-id "$EVENT_ID" --reservation-id 123 --quantity 2
-reject confirm_seats --event-id "$EVENT_ID" --reservation-id 123 --unknown
+reject confirm_seats --reservation-id "$RESERVATION_ID"
+reject confirm_seats --event-id bad --reservation-id "$RESERVATION_ID"
+reject confirm_seats --event-id "$EVENT_ID" --event-id "$EVENT_ID" --reservation-id "$RESERVATION_ID"
+reject confirm_seats --event-id "$EVENT_ID" --reservation-id "$RESERVATION_ID" --reservation-id 00000000-0000-0000-0000-00000000007c
+reject confirm_seats --event-id "$EVENT_ID" --reservation-id "$RESERVATION_ID" --tenant override
+reject confirm_seats --event-id "$EVENT_ID" --reservation-id "$RESERVATION_ID" --timeout-seconds 30
+reject confirm_seats --event-id "$EVENT_ID" --reservation-id "$RESERVATION_ID" --quantity 2
+reject confirm_seats --event-id "$EVENT_ID" --reservation-id "$RESERVATION_ID" --unknown
 unknown_option_error="$(cat "$TEST_DIR/output")"
 for option in --class --class= --class=general; do
-    reject confirm_seats --event-id "$EVENT_ID" --reservation-id 123 "$option"
+    reject confirm_seats --event-id "$EVENT_ID" --reservation-id "$RESERVATION_ID" "$option"
     [ "$(cat "$TEST_DIR/output")" = "$unknown_option_error" ] || fail_test 'class did not use unknown-option handling'
 done
-reject confirm_seats --event-id "$EVENT_ID" --reservation-id 123 --class general
+reject confirm_seats --event-id "$EVENT_ID" --reservation-id "$RESERVATION_ID" --class general
 [ "$(cat "$TEST_DIR/output")" = "$unknown_option_error" ] || fail_test 'class did not use unknown-option handling'
 reject confirm_seats --event-id "$EVENT_ID" --reservation-id
-for id in '' 0 00 01 -1 +1 1.5 1e2 ' 1' '1 ' $'1\n' '١' invalid \
-    340282366920938463463374607431768211455 340282366920938463463374607431768211456 \
-    1000000000000000000000000000000000000000; do
+for id in '' 123 340282366920938463463374607431768211454 invalid \
+    00000000-0000-0000-0000-000000000000 ffffffff-ffff-ffff-ffff-ffffffffffff \
+    00000000-0000-0000-0000-00000000007B 0000000000000000000000000000007b \
+    00000000-0000-0000-0000-00000000007z " $RESERVATION_ID" "$RESERVATION_ID "; do
     reject confirm_seats --event-id "$EVENT_ID" --reservation-id="$id"
 done
-PASETO_TOKEN= reject confirm_seats --event-id "$EVENT_ID" --reservation-id 123
-PASETO_TOKEN=malformed reject confirm_seats --event-id "$EVENT_ID" --reservation-id 123
-reject create --class general=3 --reservation-id 123
-reject read --tenant fixture-owner --event-id "$EVENT_ID" --reservation-id 123
-reject check_seats --event-id "$EVENT_ID" --reservation-id 123
-reject reserve_seat --event-id "$EVENT_ID" --class general --quantity 2 --reservation-id 123
+PASETO_TOKEN= reject confirm_seats --event-id "$EVENT_ID" --reservation-id "$RESERVATION_ID"
+PASETO_TOKEN=malformed reject confirm_seats --event-id "$EVENT_ID" --reservation-id "$RESERVATION_ID"
+reject create --class general=3 --reservation-id "$RESERVATION_ID"
+reject read --tenant fixture-owner --event-id "$EVENT_ID" --reservation-id "$RESERVATION_ID"
+reject check_seats --event-id "$EVENT_ID" --reservation-id "$RESERVATION_ID"
+reject reserve_seat --event-id "$EVENT_ID" --class general --quantity 2 --reservation-id "$RESERVATION_ID"
 
 # Creation has no host-binary prerequisite and uses explicit classes, with no stdin.
 output="$(run_events create --class general=100 --class premium=25 --event-id "$EVENT_ID" "${sale_args[@]}" </dev/null)"
@@ -339,7 +341,7 @@ for command_name in create get_event get_events check_seats reserve_seat confirm
             api_arguments=(--api-url=https://custom-api.invalid/) ;;
         get_events) command_args=(get_events) ;;
         reserve_seat) command_args+=(--class general --quantity 2) ;;
-        confirm_seats) command_args+=(--reservation-id 123)
+        confirm_seats) command_args+=(--reservation-id "$RESERVATION_ID")
             api_arguments=(--api-url=https://custom-api.invalid/) ;;
     esac
     : >"$AWS_CALLS"
@@ -381,7 +383,7 @@ operation_id="$(jq -r .id "$REQUEST_FILE")"
 printf '%s' "$output" | jq -se --arg id "$operation_id" --arg event "$EVENT_ID" 'length == 3 and
     all(.[]; .id == $id and .tenant == "fixture-owner") and
     map(.state) == ["SUBMITTED","SUBMITTED","COMPLETED"] and
-    .[-1].result == {type:"SUCCESS",payload:{event_id:$event,class:"general",quantity:2,reservation_id:"123"}}' >/dev/null
+    .[-1].result == {type:"SUCCESS",payload:{event_id:$event,class:"general",quantity:2,reservation_id:"00000000-0000-0000-0000-00000000007b"}}' >/dev/null
 [ "$(cat "$QUERY_COUNT")" = 3 ] || fail_test 'reserve did not poll until completion'
 [ "$(wc -l <"$SLEEP_CALLS" | tr -d ' ')" = 2 ] || fail_test 'reserve did not wait between submitted reads'
 [ "$(cat "$HTTP_CALLS")" = "$(printf 'POST https://operations.invalid/operations\nGET https://operations.invalid/operations/%s\nGET https://operations.invalid/operations/%s\nGET https://operations.invalid/operations/%s' \
@@ -418,8 +420,8 @@ printf '%s' "$output" | jq -e '.result.payload.quantity == 4294967295' >/dev/nul
 : >"$HTTP_CALLS"
 : >"$SLEEP_CALLS"
 output="$(run_events --profile confirm-profile --region ca-central-1 --stack-name confirm-stack \
-    confirm_seats --event-id "$EVENT_ID" --reservation-id 123 </dev/null)"
-jq -e --arg event "$EVENT_ID" '.body == {command:"confirm_seats",event_id:$event,pending_id:"123"} and
+    confirm_seats --event-id "$EVENT_ID" --reservation-id "$RESERVATION_ID" </dev/null)"
+jq -e --arg event "$EVENT_ID" '.body == {command:"confirm_seats",event_id:$event,reservation_id:"00000000-0000-0000-0000-00000000007b"} and
     .name == "SeatReservation" and .id != $event and
     (.id|test("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")) and
     (keys == ["body","id","name"])' "$REQUEST_FILE" >/dev/null
@@ -427,7 +429,7 @@ operation_id="$(jq -r .id "$REQUEST_FILE")"
 printf '%s' "$output" | jq -se --arg id "$operation_id" --arg event "$EVENT_ID" 'length == 3 and
     all(.[]; .id == $id and .tenant == "fixture-owner") and
     map(.state) == ["SUBMITTED","SUBMITTED","COMPLETED"] and
-    .[-1].result == {type:"SUCCESS",payload:{event_id:$event,reservation_id:"123"}}' >/dev/null
+    .[-1].result == {type:"SUCCESS",payload:{event_id:$event,confirmation_id:"00000000-0000-0000-0000-00000000007c"}}' >/dev/null
 [ "$(cat "$QUERY_COUNT")" = 3 ] || fail_test 'confirm did not poll until completion'
 [ "$(wc -l <"$SLEEP_CALLS" | tr -d ' ')" = 2 ] || fail_test 'confirm did not wait between submitted reads'
 [ "$(cat "$HTTP_CALLS")" = "$(printf 'POST https://operations.invalid/operations\nGET https://operations.invalid/operations/%s\nGET https://operations.invalid/operations/%s\nGET https://operations.invalid/operations/%s' \
@@ -439,15 +441,15 @@ contains "$calls" '--region ca-central-1'
 contains "$calls" '--stack-name confirm-stack'
 case "$calls" in *describe-stack-resource*) fail_test 'confirm read Event metadata' ;; esac
 
-# IDs remain exact decimal strings across the supported u128 range, including above 2^53.
+# UUIDs stay exact across the supported u128 range, including above 2^53.
 previous_id="$operation_id"
-for id in 1 9007199254740993 340282366920938463463374607431768211453 \
-    340282366920938463463374607431768211454; do
+for id in 00000000-0000-0000-0000-000000000001 00000000-0000-0000-0020-000000000001 \
+    ffffffff-ffff-ffff-ffff-fffffffffffd ffffffff-ffff-ffff-ffff-fffffffffffe; do
     output="$(SUBMITTED_READS=0 run_events confirm_seats --event-id="$EVENT_ID" \
         --reservation-id="$id")"
-    jq -e --arg id "$id" '.body.pending_id == $id and (.body|has("class")|not)' "$REQUEST_FILE" >/dev/null
-    printf '%s' "$output" | jq -e --arg id "$id" --arg previous "$previous_id" \
-        '.result.payload.reservation_id == $id and (.result.payload|has("class")|not) and .id != $previous' >/dev/null
+    jq -e --arg id "$id" '.body.reservation_id == $id and (.body|has("class")|not)' "$REQUEST_FILE" >/dev/null
+    printf '%s' "$output" | jq -e --arg event "$EVENT_ID" --arg previous "$previous_id" \
+        '.result.payload == {event_id:$event,confirmation_id:"00000000-0000-0000-0000-00000000007c"} and .id != $previous' >/dev/null
     previous_id="$(jq -r .id "$REQUEST_FILE")"
 done
 
@@ -455,7 +457,7 @@ done
 for code in reservation_expired invalid_reservation; do
     : >"$SLEEP_CALLS"
     output="$(SUBMITTED_READS=0 RESULT_TYPE=FAILURE RESULT_CODE="$code" run_events confirm_seats \
-        --event-id "$EVENT_ID" --reservation-id 123)"
+        --event-id "$EVENT_ID" --reservation-id "$RESERVATION_ID")"
     printf '%s' "$output" | jq -e --arg code "$code" \
         '.state == "COMPLETED" and .result == {type:"FAILURE",payload:{code:$code}}' >/dev/null
     [ ! -s "$SLEEP_CALLS" ] || fail_test 'confirm slept after completion'
@@ -523,7 +525,7 @@ for tenant in another-owner 'é-tenant' $' tenant\n'; do
     for command_name in check_seats reserve_seat confirm_seats; do
         command_args=("$command_name" --event-id "$EVENT_ID")
         if [ "$command_name" = reserve_seat ]; then command_args+=(--class general --quantity 2); fi
-        if [ "$command_name" = confirm_seats ]; then command_args+=(--reservation-id 123); fi
+        if [ "$command_name" = confirm_seats ]; then command_args+=(--reservation-id "$RESERVATION_ID"); fi
         output="$(SUBMITTED_READS=0 RESPONSE_TENANT="$tenant" run_events "${command_args[@]}")"
         printf '%s' "$output" | jq -e --arg tenant "$tenant" '.tenant == $tenant' >/dev/null
     done
@@ -533,7 +535,7 @@ done
 for command_name in check_seats reserve_seat confirm_seats; do
     command_args=("$command_name" --event-id "$EVENT_ID")
     if [ "$command_name" = reserve_seat ]; then command_args+=(--class general --quantity 2); fi
-    if [ "$command_name" = confirm_seats ]; then command_args+=(--reservation-id 123); fi
+    if [ "$command_name" = confirm_seats ]; then command_args+=(--reservation-id "$RESERVATION_ID"); fi
     for endpoint in OPERATIONS_API_URL; do
         : >"$HTTP_CALLS"
         if output="$(env "$endpoint=http://invalid/" bash "$TEST_DIR/repo/events.sh" \

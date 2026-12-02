@@ -300,8 +300,8 @@ the entire native Body, flat Context, Result and envelope with maximum-width ide
 before generating an ID or publishing work. No ledger allocation or Event write
 occurs. One generated pending transfer debits the class's Availability Account
 and credits the Event's Allocation Account for the full quantity, with code 2,
-the saved ledger and timeout, and alias `reserve-${tag}`. Its ID is exactly the
-flat Context's `reservation_id`; the native processor need not echo it.
+the saved ledger and timeout, and alias `reserve-${tag}`. The flat Context
+carries that same ID as a UUID in `reservation_id`. The native processor need not echo it.
 
 Completion requires the authorized ready Event, valid reserve Context, exactly
 one transfer outcome with the expected alias and only `error_code`/`alias`, and
@@ -316,7 +316,7 @@ without finalizing the Operation. Context alone proves no native effect.
 Valid evidence finalizes only the matching Operation under the identity, state
 and absent-Result guards, with authoritative winner readback after conflicts or
 uncertainty. Success contains only `event_id`, `class`, integer `quantity` and
-decimal-string `reservation_id`; failure contains only `code`. Authenticated
+UUID `reservation_id`. Failure contains only `code`. Authenticated
 query reveals the Result only to the owner. Later completions preserve the first
 valid Result and its timestamps, even when another attempt has a different ID or
 outcome. Reservations never change Event state.
@@ -333,18 +333,19 @@ hold; it promises no remaining lifetime and contains no synthetic expiry timesta
 
 ## Confirmation workflow
 
-An owned ready Event admits `confirm_seats` with its Event ID and a reservation's
-`pending_id`. Admission requires `sale_starts_at <= now < sale_ends_at`, using
+An owned ready Event admits `confirm_seats` with its Event ID and the reservation
+UUID in `reservation_id`. Admission requires `sale_starts_at <= now < sale_ends_at`, using
 the submission processor's UTC clock. The final timeout interval is open for
 confirmation. An out-of-window request produces `outside_sale_window` before
 allocating a posting ID or publishing native work. Submission generates a fresh
-posting transfer ID and sends exactly one `post_pending_transfer` with the supplied `pending_id`,
+posting transfer ID and sends exactly one `post_pending_transfer`. It decodes
+`reservation_id` to the original native transfer ID for `pending_id` and sets
 alias `confirm`, amount 2^128−1, zero debit account ID, explicit nonzero Allocation
 credit ID, the Event ledger, and code 2. TigerBeetle inherits the Availability
 debit account from the pending transfer. There is no timeout. The maximum-u128
 amount posts the entire held quantity, for any Seat Class of the authorized Event.
-Context contains exactly the original command, Event ID and pending ID;
-the generated posting ID stays out of Context and the public Result.
+Context carries the command, Event ID, and reservation UUID along with the
+generated posting transfer UUID in `confirmation_id`.
 
 An admitted confirmation can finish after the sale ends. Completion rereads
 the tenant-scoped ready Event and requires exactly one transfer
@@ -354,8 +355,10 @@ effective success. Explicit credit, ledger and code fields bind even an
 already-posted reference to the authorized Event. A repeat confirmation
 can use a new posting ID without posting the hold twice.
 
-Success contains exactly `event_id` and `reservation_id`, naming the input
-pending transfer. It contains no class or confirmed quantity. Native
+Success contains exactly `event_id` and `confirmation_id`. The confirmation UUID
+identifies the posting transfer submitted by this attempt. Native evidence of an
+already-posted hold reports the status alone, so that success carries this
+attempt's submitted ID even though the earlier posting took effect. Native
 `pending_transfer_expired` becomes code-only `reservation_expired`. Missing,
 non-pending, or credit/ledger/code-mismatched references all become code-only
 `invalid_reservation`, without disclosing which association failed. Already-voided
@@ -484,7 +487,7 @@ optional fields, tenant overrides, routes, flags, ledger or native account IDs.
 | --- | --- |
 | `create_event` | `classes` (tag-to-capacity object), `timeout_seconds` (positive u32), `description` (1–512 UTF-8 bytes), `sale_starts_at` and `sale_ends_at` (Unix seconds) |
 | `reserve_seats` | `event_id`: canonical UUID; `class`: one tag; `quantity`: positive u32 |
-| `confirm_seats` | `event_id`: canonical UUID; `pending_id`: native ID string |
+| `confirm_seats` | `event_id`: canonical UUID; `reservation_id`: canonical reservation UUID |
 | `check_seats` | `event_id`: canonical UUID |
 | `get_event` | `event_id`: canonical UUID |
 | `get_events` | None |
@@ -504,17 +507,25 @@ JSON escapes are the same key; composed and decomposed Unicode tags are distinct
 Capacities, quantities and timeout are integers in 1–4,294,967,295. Integral
 spellings normalized to these values are accepted; remaining fractions, zero,
 negative zero, strings, negatives and overflow are rejected. Supply is summed
-with checked u64 arithmetic, at most 133,143,986,145. UUIDs are lowercase,
-hyphenated canonical strings, including zero and any version/variant. Native IDs
-are canonical ASCII decimal Strings from 1 through 2^128−2, with no leading zeros,
-signs, whitespace, exponent notation or numeric JSON form.
+with checked u64 arithmetic, at most 133,143,986,145.
+
+UUIDs are lowercase, hyphenated strings and allow any version and variant bits.
+Reservation and confirmation UUIDs encode the full 128-bit pending and posting
+transfer IDs in hexadecimal, respectively. Both exclude the all-zero and all-f
+values. Event UUIDs accept both values.
+Native IDs use canonical ASCII decimal strings from 1 through 2^128−2, with no
+leading zeros, signs, whitespace, exponent notation or numeric JSON form.
 
 ## Context, native inputs and Results
 
-Context is the flat command object. Reserve additionally requires
-`reservation_id`, naming that attempt's pending transfer. Confirm carries
-`pending_id` and no posting ID. Creation uses its enclosing Operation UUID as the
-Event identity. These codecs reject unknown and decoded duplicate keys.
+Context is the flat command object. Reserve adds `reservation_id` with the UUID
+of that attempt's pending transfer. Confirm carries `reservation_id` from its
+request and adds `confirmation_id` with the UUID of that attempt's posting transfer.
+Completion accepts a stored decimal reservation ID in Reserve Context. For
+Confirm Context that includes the posting UUID, the decoder also accepts the
+former `pending_id` field for the reservation reference.
+Creation uses its enclosing Operation UUID as the Event identity. These codecs
+reject unknown and decoded duplicate keys.
 
 The native input serializer emits all three family lists. Creation orders
 Capacity, Allocation and Availability Accounts by tag bytes, then funds those
@@ -532,10 +543,14 @@ Public Results contain the existing `type`/`payload` wrapper:
 | --- | --- |
 | Create | `event_id` |
 | Reserve | `event_id`, `class`, `quantity`, `reservation_id` |
-| Confirm | `event_id`, `reservation_id` (the input pending ID) |
+| Confirm | `event_id`, `confirmation_id` (submitted posting transfer UUID) |
 | Check | `event_id`, `classes` mapping every tag to `total` and `available` integers |
 | Get Event | `event_id`, `state`, `timeout_seconds`, `description`, `created_at`, `sale_starts_at`, `sale_ends_at`, `classes` mapping every tag to its configured capacity |
 | Get Events | `events` array of public Event details |
+
+Completion accepts legacy reservation IDs in stored Results, including
+confirmation Results that used the `reservation_id` field, when reading an
+authoritative winner. Query returns the saved Result as written.
 
 Failure payloads contain only `code`: `invalid_request`, `event_unavailable`,
 `unknown_class`, `event_not_ready`, `event_failed`, `outside_sale_window`, `insufficient_seats`,

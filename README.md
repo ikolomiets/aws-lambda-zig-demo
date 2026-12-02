@@ -55,8 +55,9 @@ Event metadata and reads tenant-scoped records. The `events.sh` wrapper uses
 arguments. Use `get_event --event-id UUID` for public Event details, `get_events`
 to list the tenant's Events, or `check_seats --event-id UUID` for current
 availability. `reserve_seat --event-id UUID --class TAG --quantity COUNT` creates
-a timed reservation. `confirm_seats --event-id UUID --reservation-id ID`
-confirms its full held quantity using the returned `reservation_id`.
+a timed reservation. `confirm_seats --event-id UUID --reservation-id UUID`
+confirms its full held quantity using the returned `reservation_id` UUID. A
+successful confirmation reports the posting transfer UUID as `confirmation_id`.
 Checks, reservations and confirmations each submit a fresh Operation and poll
 every second until completion, printing the Result.
 `./events.sh read --tenant TENANT --event-id UUID` returns persisted Event metadata

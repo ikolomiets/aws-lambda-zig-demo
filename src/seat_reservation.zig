@@ -64,7 +64,7 @@ pub const CreateEvent = struct {
     sale_window: SaleWindow,
 };
 pub const ReserveSeats = struct { event_id: u128, class: Tag, quantity: u32 };
-pub const ConfirmSeats = struct { event_id: u128, pending_id: u128 };
+pub const ConfirmSeats = struct { event_id: u128, reservation_id: u128 };
 pub const Command = union(enum) {
     create_event: CreateEvent,
     reserve_seats: ReserveSeats,
@@ -120,27 +120,28 @@ pub const Event = struct {
 
 pub const Context = struct {
     command: Command,
-    reservation_id: ?u128,
+    attempt_id: ?u128,
 
     pub fn jsonStringify(context: Context, json: anytype) !void {
-        try write_command(json, &context.command, context.reservation_id);
+        try write_command(json, &context.command, context.attempt_id);
     }
 };
 
 pub fn encode_context(
     arena: Allocator,
     command: *const Command,
-    reservation_id: ?u128,
+    attempt_id: ?u128,
 ) ![]const u8 {
     try validate_command(command);
-    if (command.* == .reserve_seats) {
-        try validate_native_id(reservation_id orelse return error.InvalidContext);
-    } else {
-        if (reservation_id != null) return error.InvalidContext;
+    switch (command.*) {
+        .reserve_seats, .confirm_seats => {
+            try validate_attempt_id(command, attempt_id orelse return error.InvalidContext);
+        },
+        else => if (attempt_id != null) return error.InvalidContext,
     }
     return encode_bounded(arena, Context{
         .command = command.*,
-        .reservation_id = reservation_id,
+        .attempt_id = attempt_id,
     }, processor_message.context_size_max);
 }
 
@@ -148,14 +149,21 @@ pub fn decode_context(arena: Allocator, input: []const u8) !Context {
     var value = try parse_value(arena, input, processor_message.context_size_max);
     _ = try bounded_size(value, processor_message.context_size_max);
     if (value != .object) return error.InvalidContext;
-    var reservation_id: ?u128 = null;
-    if (value.object.get("reservation_id")) |id| {
-        reservation_id = try native_id(try string_value(id));
-        _ = value.object.orderedRemove("reservation_id");
+    var attempt_id: ?u128 = null;
+    const name = try string_value(try required(&value, "command"));
+    if (std.mem.eql(u8, name, "reserve_seats")) {
+        if (value.object.fetchOrderedRemove("reservation_id")) |id| {
+            attempt_id = try stored_reservation_id(try string_value(id.value));
+        }
     }
-    const command = try command_from_value(arena, &value);
-    _ = try encode_context(arena, &command, reservation_id);
-    return .{ .command = command, .reservation_id = reservation_id };
+    if (std.mem.eql(u8, name, "confirm_seats")) {
+        if (value.object.fetchOrderedRemove("confirmation_id")) |id| {
+            attempt_id = try native_uuid(try string_value(id.value));
+        }
+    }
+    const command = try parse_command(arena, &value, true);
+    _ = try encode_context(arena, &command, attempt_id);
+    return .{ .command = command, .attempt_id = attempt_id };
 }
 
 pub const FailureCode = enum {
@@ -216,12 +224,16 @@ fn validate_success_payload(payload: *const std.json.Value) !void {
         }
     } else if (payload.object.contains("class")) {
         _ = try Tag.init(try string_value(try required(payload, "class")));
-        _ = try native_id(try string_value(try required(payload, "reservation_id")));
+        _ = try stored_reservation_id(try string_value(try required(payload, "reservation_id")));
         try exact_fields(payload, &.{ "event_id", "class", "quantity", "reservation_id" });
         _ = try positive_u32(try required(payload, "quantity"));
+    } else if (payload.object.contains("confirmation_id")) {
+        try exact_fields(payload, &.{ "event_id", "confirmation_id" });
+        _ = try native_uuid(try string_value(try required(payload, "confirmation_id")));
     } else if (payload.object.contains("reservation_id")) {
+        // Completed Operations can retain the previous confirmation Result.
         try exact_fields(payload, &.{ "event_id", "reservation_id" });
-        _ = try native_id(try string_value(try required(payload, "reservation_id")));
+        _ = try stored_reservation_id(try string_value(try required(payload, "reservation_id")));
     } else {
         try exact_fields(payload, &.{"event_id"});
     }
@@ -280,7 +292,7 @@ pub const Availability = struct { tag: Tag, total: u32, available: u32 };
 pub const Success = union(enum) {
     create_event: u128,
     reserve_seats: struct { request: ReserveSeats, reservation_id: u128 },
-    confirm_seats: ConfirmSeats,
+    confirm_seats: struct { event_id: u128, confirmation_id: u128 },
     check_seats: struct { event_id: u128, classes: []const Availability },
     get_event: *const Event,
     get_events: []const Event,
@@ -310,11 +322,11 @@ fn write_success(json: anytype, success: *const Success) !void {
             try uuid_field(json, "event_id", reserve.request.event_id);
             try field(json, "class", reserve.request.class.slice());
             try field(json, "quantity", reserve.request.quantity);
-            try id_field(json, "reservation_id", reserve.reservation_id);
+            try uuid_field(json, "reservation_id", reserve.reservation_id);
         },
         .confirm_seats => |*confirm| {
             try uuid_field(json, "event_id", confirm.event_id);
-            try id_field(json, "reservation_id", confirm.pending_id);
+            try uuid_field(json, "confirmation_id", confirm.confirmation_id);
         },
         .check_seats => |*check| {
             try uuid_field(json, "event_id", check.event_id);
@@ -391,10 +403,7 @@ pub fn encode_result(arena: Allocator, result: *const Result) ![]const u8 {
             try validate_command(&command);
             try validate_native_id(reserve.reservation_id);
         },
-        .confirm_seats => |*confirm| {
-            const command: Command = .{ .confirm_seats = confirm.* };
-            try validate_command(&command);
-        },
+        .confirm_seats => |confirm| try validate_native_id(confirm.confirmation_id),
         .check_seats => |*check| {
             try validate_class_count(check.classes.len);
             for (check.classes, 0..) |*class, index| {
@@ -570,7 +579,7 @@ fn write_seat_transfer(json: anytype, body: *const NativeBody) !void {
         .confirm_seats => |*confirm| {
             // Inherit the held class's debit; the explicit credit, ledger and code bind the Event.
             transfer.amount = std.math.maxInt(u128);
-            transfer.pending_id = confirm.pending_id;
+            transfer.pending_id = confirm.reservation_id;
             transfer.flag = "post_pending_transfer";
             transfer.alias_prefix = "confirm";
         },
@@ -587,12 +596,7 @@ pub fn encode_native_body(arena: Allocator, body: *const NativeBody) ![]const u8
     try validate_event(body.event);
     try validate_command_event(body.command, body.event);
     if (body.command.* == .reserve_seats or body.command.* == .confirm_seats) {
-        try validate_native_id(body.attempt_id);
-        if (body.command.* == .confirm_seats) {
-            if (body.attempt_id == body.command.confirm_seats.pending_id) {
-                return error.InvalidNativeID;
-            }
-        }
+        try validate_attempt_id(body.command, body.attempt_id);
     }
     return encode_bounded(arena, body.*, processor_message.body_size_max);
 }
@@ -643,7 +647,7 @@ pub fn reservation_result(
     try validate_event(event);
     try validate_command_event(&context.command, event);
     if (event.state != .ready) return error.InvalidNativeEvidence;
-    const reservation_id = context.reservation_id orelse return error.InvalidNativeEvidence;
+    const reservation_id = context.attempt_id orelse return error.InvalidNativeEvidence;
     try validate_native_id(reservation_id);
     try exact_fields(body, &.{ "create_accounts", "create_transfers", "lookup_accounts" });
     _ = try outcome_list(body, "create_accounts", 0);
@@ -675,15 +679,15 @@ pub fn reservation_result(
     return error.InvalidNativeEvidence;
 }
 
-/// A posting confirms the entire matching hold; its generated ID is not a reservation ID.
 pub fn confirmation_result(
     body: *const std.json.Value,
     event: *const Event,
     context: *const Context,
 ) !Result {
     if (context.command != .confirm_seats) return error.InvalidNativeEvidence;
-    if (context.reservation_id != null) return error.InvalidNativeEvidence;
+    const confirmation_id = context.attempt_id orelse return error.InvalidNativeEvidence;
     try validate_command(&context.command);
+    try validate_attempt_id(&context.command, confirmation_id);
     try validate_event(event);
     try validate_command_event(&context.command, event);
     if (event.state != .ready) return error.InvalidNativeEvidence;
@@ -701,7 +705,10 @@ pub fn confirmation_result(
     if (std.mem.eql(u8, status, "created") or std.mem.eql(u8, status, "exists") or
         std.mem.eql(u8, status, "pending_transfer_already_posted"))
     {
-        return .{ .success = .{ .confirm_seats = context.command.confirm_seats } };
+        return .{ .success = .{ .confirm_seats = .{
+            .event_id = context.command.confirm_seats.event_id,
+            .confirmation_id = confirmation_id,
+        } } };
     }
     if (std.mem.eql(u8, status, "pending_transfer_expired")) {
         return .{ .failure = .reservation_expired };
@@ -965,11 +972,14 @@ pub fn admit(
         }
     }
     const attempt_id = if (command.* == .confirm_seats and
-        command.confirm_seats.pending_id == native_id_max) native_id_max - 1 else native_id_max;
+        command.confirm_seats.reservation_id == native_id_max) native_id_max - 1 else native_id_max;
     const context = try encode_context(
         arena,
         command,
-        if (command.* == .reserve_seats) attempt_id else null,
+        switch (command.*) {
+            .reserve_seats, .confirm_seats => attempt_id,
+            else => null,
+        },
     );
     const native = try encode_native_body(arena, &.{
         .command = command,
@@ -1052,7 +1062,10 @@ fn admission_result(
             .request = reserve,
             .reservation_id = attempt_id,
         } },
-        .confirm_seats => |confirm| .{ .confirm_seats = confirm },
+        .confirm_seats => |confirm| .{ .confirm_seats = .{
+            .event_id = confirm.event_id,
+            .confirmation_id = attempt_id,
+        } },
         .check_seats => |id| .{ .check_seats = .{
             .event_id = id,
             .classes = availability[0..event.classes.len],
@@ -1070,6 +1083,14 @@ pub fn decode_command(arena: Allocator, input: []const u8) !Command {
 
 /// Intake may already have normalized number spellings. This validates that complete value.
 pub fn command_from_value(arena: Allocator, value: *const std.json.Value) !Command {
+    return parse_command(arena, value, false);
+}
+
+fn parse_command(
+    arena: Allocator,
+    value: *const std.json.Value,
+    allow_legacy_confirmation_field: bool,
+) !Command {
     _ = try bounded_size(value.*, operation.body_size_max);
     if (value.* != .object) return error.InvalidRequest;
     const name = try string_value(try required(value, "command"));
@@ -1107,10 +1128,17 @@ pub fn command_from_value(arena: Allocator, value: *const std.json.Value) !Comma
         } };
     }
     if (std.mem.eql(u8, name, "confirm_seats")) {
-        try exact_fields(value, &.{ "command", "event_id", "pending_id" });
+        const legacy_field = allow_legacy_confirmation_field and value.object.contains("pending_id");
+        const id_field_name: []const u8 = if (legacy_field) "pending_id" else "reservation_id";
+        try exact_fields(value, &.{ "command", "event_id", id_field_name });
+        const event_id = try canonical_uuid(try string_value(try required(value, "event_id")));
+        const id = try string_value(try required(value, id_field_name));
         return .{ .confirm_seats = .{
-            .event_id = try canonical_uuid(try string_value(try required(value, "event_id"))),
-            .pending_id = try native_id(try string_value(try required(value, "pending_id"))),
+            .event_id = event_id,
+            .reservation_id = if (legacy_field)
+                try stored_reservation_id(id)
+            else
+                try native_uuid(id),
         } };
     }
     if (std.mem.eql(u8, name, "get_events")) {
@@ -1157,7 +1185,7 @@ pub fn validate_command(command: *const Command) !void {
             if (reserve.quantity == 0) return error.InvalidNumber;
         },
         .confirm_seats => |*confirm| {
-            try validate_native_id(confirm.pending_id);
+            try validate_native_id(confirm.reservation_id);
         },
         .check_seats, .get_event, .get_events => {},
     }
@@ -1168,6 +1196,24 @@ pub fn canonical_uuid(text: []const u8) !u128 {
     var buffer: [operation.uuid_string_size]u8 = undefined;
     if (!std.mem.eql(u8, text, operation.uuidToString(id, &buffer))) return error.InvalidUUID;
     return id;
+}
+
+fn validate_attempt_id(command: *const Command, attempt_id: u128) !void {
+    try validate_native_id(attempt_id);
+    if (command.* == .confirm_seats and attempt_id == command.confirm_seats.reservation_id) {
+        return error.InvalidNativeID;
+    }
+}
+
+fn native_uuid(text: []const u8) !u128 {
+    const id = try canonical_uuid(text);
+    try validate_native_id(id);
+    return id;
+}
+
+// In-flight Context and saved Results may still encode the ID in decimal.
+fn stored_reservation_id(text: []const u8) !u128 {
+    return native_uuid(text) catch native_id(text);
 }
 
 pub fn native_id(text: []const u8) !u128 {
@@ -1416,7 +1462,7 @@ fn id_field(json: anytype, name: []const u8, id: u128) !void {
     try field(json, name, text);
 }
 
-fn write_command(json: anytype, command: *const Command, reservation_id: ?u128) !void {
+fn write_command(json: anytype, command: *const Command, attempt_id: ?u128) !void {
     try json.beginObject();
     try field(json, "command", @tagName(command.*));
     switch (command.*) {
@@ -1434,11 +1480,12 @@ fn write_command(json: anytype, command: *const Command, reservation_id: ?u128) 
             try uuid_field(json, "event_id", reserve.event_id);
             try field(json, "class", reserve.class.slice());
             try field(json, "quantity", reserve.quantity);
-            if (reservation_id) |id| try id_field(json, "reservation_id", id);
+            if (attempt_id) |id| try uuid_field(json, "reservation_id", id);
         },
         .confirm_seats => |*confirm| {
             try uuid_field(json, "event_id", confirm.event_id);
-            try id_field(json, "pending_id", confirm.pending_id);
+            try uuid_field(json, "reservation_id", confirm.reservation_id);
+            if (attempt_id) |id| try uuid_field(json, "confirmation_id", id);
         },
         .check_seats, .get_event => |id| try uuid_field(json, "event_id", id),
         .get_events => {},
@@ -1471,7 +1518,7 @@ test "commands reject decoded duplicates and scalar reserve admits one class onl
         ,
         \\{"command":"reserve_seats","event_id":"00000000-0000-0000-0000-000000000000","class":["a","b"],"quantity":1}
         ,
-        \\{"command":"confirm_seats","event_id":"00000000-0000-0000-0000-000000000000","class":{"a":1},"pending_id":"1"}
+        \\{"command":"confirm_seats","event_id":"00000000-0000-0000-0000-000000000000","class":{"a":1},"reservation_id":"00000000-0000-0000-0000-000000000001"}
         ,
     };
     for (invalid) |input| {
@@ -1539,42 +1586,109 @@ test "Event creation validates description and ordered whole Unix seconds" {
     }
 }
 
-test "reserve Context carries its attempt ID and confirmation carries only the pending ID" {
+test "reserve and confirm Context carry their generated transfer IDs" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const reserve = try decode_command(arena.allocator(),
         \\{"command":"reserve_seats","event_id":"00000000-0000-0000-0000-000000000001","class":"a","quantity":2}
     );
     try std.testing.expectEqualStrings(
-        \\{"command":"reserve_seats","event_id":"00000000-0000-0000-0000-000000000001","class":"a","quantity":2,"reservation_id":"123"}
+        \\{"command":"reserve_seats","event_id":"00000000-0000-0000-0000-000000000001","class":"a","quantity":2,"reservation_id":"00000000-0000-0000-0000-00000000007b"}
     , try encode_context(arena.allocator(), &reserve, 123));
     const confirm = try decode_command(arena.allocator(),
-        \\{"command":"confirm_seats","event_id":"00000000-0000-0000-0000-000000000001","pending_id":"123"}
+        \\{"command":"confirm_seats","event_id":"00000000-0000-0000-0000-000000000001","reservation_id":"00000000-0000-0000-0000-00000000007b"}
     );
     const decoded = try decode_context(
         arena.allocator(),
-        try encode_context(arena.allocator(), &confirm, null),
+        try encode_context(arena.allocator(), &confirm, 124),
     );
-    try std.testing.expectEqual(@as(u128, 123), decoded.command.confirm_seats.pending_id);
-    try std.testing.expectEqual(@as(?u128, null), decoded.reservation_id);
+    try std.testing.expectEqual(@as(u128, 123), decoded.command.confirm_seats.reservation_id);
+    try std.testing.expectEqual(@as(?u128, 124), decoded.attempt_id);
+    const confirm_context =
+        \\{"command":"confirm_seats","event_id":"00000000-0000-0000-0000-000000000001","reservation_id":"00000000-0000-0000-0000-00000000007b","confirmation_id":"00000000-0000-0000-0000-00000000007c"}
+    ;
     try std.testing.expectEqualStrings(
-        try encode_command(arena.allocator(), &confirm),
-        try encode_context(arena.allocator(), &confirm, null),
+        confirm_context,
+        try encode_context(arena.allocator(), &confirm, 124),
     );
+    try std.testing.expectError(error.InvalidFields, decode_command(arena.allocator(), confirm_context));
     try std.testing.expectError(
         error.InvalidContext,
-        encode_context(arena.allocator(), &confirm, 124),
+        decode_context(arena.allocator(), try encode_command(arena.allocator(), &confirm)),
+    );
+    try std.testing.expectError(
+        error.InvalidNativeID,
+        encode_context(arena.allocator(), &confirm, 123),
     );
     try std.testing.expectError(error.InvalidFields, decode_command(arena.allocator(),
-        \\{"command":"confirm_seats","event_id":"00000000-0000-0000-0000-000000000001","class":"a","pending_id":"123"}
+        \\{"command":"confirm_seats","event_id":"00000000-0000-0000-0000-000000000001","class":"a","reservation_id":"00000000-0000-0000-0000-00000000007b"}
     ));
+    const legacy_reserve = try decode_context(arena.allocator(),
+        \\{"command":"reserve_seats","event_id":"00000000-0000-0000-0000-000000000001","class":"a","quantity":2,"reservation_id":"123"}
+    );
+    try std.testing.expectEqual(@as(?u128, 123), legacy_reserve.attempt_id);
 }
 
-test "seat Results validate exact fields and native IDs" {
+test "confirmation Context can decode the former pending reference with the posting ID" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const prefix = "{\"command\":\"confirm_seats\",\"event_id\":" ++
+        "\"00000000-0000-0000-0000-000000000001\"";
+    const posting = ",\"confirmation_id\":\"00000000-0000-0000-0000-00000000007c\"}";
+    for ([_][]const u8{ "123", "00000000-0000-0000-0000-00000000007b" }) |id| {
+        const legacy = try std.fmt.allocPrint(arena, "{s},\"pending_id\":\"{s}\"{s}", .{ prefix, id, posting });
+        try std.testing.expectError(error.InvalidFields, decode_command(arena, legacy));
+        const context = try decode_context(arena, legacy);
+        try std.testing.expectEqual(@as(u128, 123), context.command.confirm_seats.reservation_id);
+        try std.testing.expectEqual(@as(?u128, 124), context.attempt_id);
+    }
+    const both = prefix ++ ",\"pending_id\":\"123\"," ++
+        "\"reservation_id\":\"00000000-0000-0000-0000-00000000007b\"" ++ posting;
+    try std.testing.expectError(error.InvalidFields, decode_command(arena, both));
+    try std.testing.expectError(error.InvalidFields, decode_context(arena, both));
+}
+
+test "confirmation accepts only canonical UUIDs in the native ID range" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const prefix = "{\"command\":\"confirm_seats\",\"event_id\":" ++
+        "\"00000000-0000-0000-0000-000000000001\",\"reservation_id\":";
+    const valid = [_]struct { uuid: []const u8, id: u128 }{
+        .{ .uuid = "\"00000000-0000-0000-0000-000000000001\"", .id = 1 },
+        .{ .uuid = "\"ffffffff-ffff-ffff-ffff-fffffffffffe\"", .id = native_id_max },
+    };
+    for (valid) |case| {
+        const input = try std.mem.concat(arena, u8, &.{ prefix, case.uuid, "}" });
+        const command = try decode_command(arena, input);
+        try std.testing.expectEqual(case.id, command.confirm_seats.reservation_id);
+        try std.testing.expectEqualStrings(input, try encode_command(arena, &command));
+    }
+    for ([_][]const u8{
+        "1",
+        "\"123\"",
+        "\"00000000-0000-0000-0000-000000000000\"",
+        "\"ffffffff-ffff-ffff-ffff-ffffffffffff\"",
+        "\"00000000-0000-0000-0000-00000000007B\"",
+        "\"0000000000000000000000000000007b\"",
+        "\"00000000-0000-0000-0000-00000000007z\"",
+    }) |id| {
+        const input = try std.mem.concat(arena, u8, &.{ prefix, id, "}" });
+        const value = try parse_value(arena, input, operation.body_size_max);
+        try expect_invalid_command(arena, &value);
+    }
+}
+
+test "seat Results validate exact fields and both current and stored reservation IDs" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     const payloads = [_][]const u8{
+        \\{"event_id":"00000000-0000-0000-0000-000000000001","reservation_id":"ffffffff-ffff-ffff-ffff-fffffffffffe"}
+        ,
+        \\{"event_id":"00000000-0000-0000-0000-000000000001","class":"a","quantity":1,"reservation_id":"00000000-0000-0000-0000-00000000007b"}
+        ,
         \\{"event_id":"00000000-0000-0000-0000-000000000001","reservation_id":"340282366920938463463374607431768211454"}
         ,
         \\{"event_id":"00000000-0000-0000-0000-000000000001","class":"a","quantity":1,"reservation_id":"123"}
@@ -1590,6 +1704,18 @@ test "seat Results validate exact fields and native IDs" {
         try invalid.object.put(allocator, "pending_id", .{ .string = "1" });
         try std.testing.expectError(error.InvalidFields, validate_completion(&.{ .success = invalid }));
     }
+
+    const confirmation = try parse_value(allocator,
+        \\{"event_id":"00000000-0000-0000-0000-000000000001","confirmation_id":"ffffffff-ffff-ffff-ffff-fffffffffffe"}
+    , operation.result_size_max);
+    try validate_completion(&.{ .success = confirmation });
+    var invalid = confirmation;
+    try invalid.object.put(allocator, "confirmation_id", .{ .string = "123" });
+    try std.testing.expectError(error.InvalidUUID, validate_completion(&.{ .success = invalid }));
+    try invalid.object.put(allocator, "confirmation_id", .{ .string = "00000000-0000-0000-0000-000000000000" });
+    try std.testing.expectError(error.InvalidNativeID, validate_completion(&.{ .success = invalid }));
+    try invalid.object.put(allocator, "reservation_id", .{ .string = "123" });
+    try std.testing.expectError(error.InvalidFields, validate_completion(&.{ .success = invalid }));
 }
 
 test "get_events preserves the largest whole prefix that fits the Result with escaped tags" {
@@ -1714,7 +1840,7 @@ test "all commands enforce exact fields types numbers and canonical identifiers"
         ,
         \\{"command":"reserve_seats","event_id":"00000000-0000-0000-0000-000000000001","class":"a","quantity":1}
         ,
-        \\{"command":"confirm_seats","event_id":"00000000-0000-0000-0000-000000000001","pending_id":"1"}
+        \\{"command":"confirm_seats","event_id":"00000000-0000-0000-0000-000000000001","reservation_id":"00000000-0000-0000-0000-000000000001"}
         ,
         \\{"command":"check_seats","event_id":"00000000-0000-0000-0000-000000000001"}
         ,
@@ -1931,10 +2057,10 @@ test "reserve and full confirm serializers bind authorized accounts and exact pu
         \\{"create_accounts":[],"create_transfers":[{"id":"123","alias":"reserve-a","debit_account_id":"3","credit_account_id":"2","amount":"2","ledger":1001,"code":2,"flags":["pending"],"timeout":30}],"lookup_accounts":[]}
     , native);
     const context = try decode_context(allocator, try encode_context(allocator, &reserve, 123));
-    try std.testing.expectEqual(@as(?u128, 123), context.reservation_id);
+    try std.testing.expectEqual(@as(?u128, 123), context.attempt_id);
     const confirm: Command = .{ .confirm_seats = .{
         .event_id = 1,
-        .pending_id = 123,
+        .reservation_id = 123,
     } };
     _ = try admit(allocator, &confirm, &event, &options);
     try std.testing.expectEqualStrings(
@@ -1948,11 +2074,14 @@ test "reserve and full confirm serializers bind authorized accounts and exact pu
         .reservation_id = 123,
     } } };
     try std.testing.expectEqualStrings(
-        \\{"type":"SUCCESS","payload":{"event_id":"00000000-0000-0000-0000-000000000001","class":"a","quantity":2,"reservation_id":"123"}}
+        \\{"type":"SUCCESS","payload":{"event_id":"00000000-0000-0000-0000-000000000001","class":"a","quantity":2,"reservation_id":"00000000-0000-0000-0000-00000000007b"}}
     , try encode_result(allocator, &reserve_result));
-    const confirm_result: Result = .{ .success = .{ .confirm_seats = confirm.confirm_seats } };
+    const confirm_result: Result = .{ .success = .{ .confirm_seats = .{
+        .event_id = 1,
+        .confirmation_id = 124,
+    } } };
     try std.testing.expectEqualStrings(
-        \\{"type":"SUCCESS","payload":{"event_id":"00000000-0000-0000-0000-000000000001","reservation_id":"123"}}
+        \\{"type":"SUCCESS","payload":{"event_id":"00000000-0000-0000-0000-000000000001","confirmation_id":"00000000-0000-0000-0000-00000000007c"}}
     , try encode_result(allocator, &confirm_result));
     try std.testing.expectEqualStrings(
         \\{"type":"FAILURE","payload":{"code":"invalid_request"}}

@@ -479,23 +479,23 @@ fn read_winner(
 }
 
 // Replace only external effects while exercising both processors' real codecs and adapters.
-fn submit_test_confirmation(arena: Allocator, body: []const u8, backend: anytype) !messages.Message {
-    const input = try messages.encode(arena, &.{
-        .operation_id = 5,
-        .tenant = "tenant-a",
-        .body = try seat.parse_value(arena, body, messages.body_size_max),
-        .context = .null,
-        .processor_grants = .null,
-    });
+fn submit_test_command(
+    arena: Allocator,
+    id: u128,
+    body: []const u8,
+    backend: *test_support.Backend,
+) !messages.Message {
+    const input = try test_support.submission_message(arena, id, body);
+    const published = backend.effects.published;
     const response = try submission.handle_invocation(
         arena,
-        try test_support.sqs_event(arena, "confirmation", input),
+        try test_support.sqs_event(arena, "seat-request", input),
         &.{ .events_table = "Events", .native_queue = "native", .completion_queue = "completion" },
         backend,
     );
-    try std.testing.expectEqualStrings("{\"batchItemFailures\":[]}", response);
-    try std.testing.expectEqual(@as(usize, 1), backend.effects.published);
-    return messages.decode(arena, backend.outputs[0].body);
+    try std.testing.expectEqualStrings(seat_ack, response);
+    try std.testing.expectEqual(published + 1, backend.effects.published);
+    return messages.decode(arena, backend.outputs[published].body);
 }
 
 test "seat submission checks both cutoffs before creating any native work" {
@@ -503,7 +503,7 @@ test "seat submission checks both cutoffs before creating any native work" {
         \\{"command":"reserve_seats","event_id":"00000000-0000-0000-0000-000000000001","class":"a","quantity":1}
     ;
     const confirm =
-        \\{"command":"confirm_seats","event_id":"00000000-0000-0000-0000-000000000001","pending_id":"123"}
+        \\{"command":"confirm_seats","event_id":"00000000-0000-0000-0000-000000000001","reservation_id":"00000000-0000-0000-0000-00000000007b"}
     ;
     const cases = [_]struct {
         now: operation.UnixSeconds,
@@ -549,6 +549,78 @@ test "seat submission checks both cutoffs before creating any native work" {
     }
 }
 
+test "the UUID in a reservation Result confirms the same native transfer" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var backend: test_support.Backend = .{
+        .allocator = arena,
+        .event = try test_support.ready_event(arena),
+    };
+    const reserve = try submit_test_command(arena, 5,
+        \\{"command":"reserve_seats","event_id":"00000000-0000-0000-0000-000000000001","class":"a","quantity":2}
+    , &backend);
+    const hold = reserve.body.object.get("create_transfers").?.array.items[0];
+    const native_id = hold.object.get("id").?.string;
+    try std.testing.expectEqualStrings("124", native_id);
+    const reserve_completion = try messages.encode(arena, &.{
+        .operation_id = reserve.operation_id,
+        .tenant = reserve.tenant,
+        .context = reserve.context,
+        .body = try seat.parse_value(arena,
+            \\{"create_accounts":[],"create_transfers":[{"alias":"reserve-a","error_code":"created"}],"lookup_accounts":[]}
+        , messages.body_size_max),
+    });
+    try std.testing.expectEqualStrings(seat_ack, try handle_invocation(
+        arena,
+        try test_support.sqs_event(arena, "reserve-completion", reserve_completion),
+        &.{ .operations_table = "Operations", .events_table = "Events", .now = 2 },
+        &backend,
+    ));
+    try std.testing.expectEqual(@as(usize, 1), backend.effects.completed);
+    const result = try operation.parseCompletionJSON(arena, backend.writes[0].result);
+    const payload = result.success.object;
+    const uuid = payload.get("reservation_id").?.string;
+    try std.testing.expectEqualStrings("00000000-0000-0000-0000-00000000007c", uuid);
+    try std.testing.expectEqualStrings(uuid, reserve.context.object.get("reservation_id").?.string);
+
+    const confirm = try submit_test_command(arena, 6, try std.json.Stringify.valueAlloc(arena, .{
+        .command = "confirm_seats",
+        .event_id = payload.get("event_id").?.string,
+        .reservation_id = uuid,
+    }, .{}), &backend);
+    const posting = confirm.body.object.get("create_transfers").?.array.items[0];
+    try std.testing.expectEqualStrings(native_id, posting.object.get("pending_id").?.string);
+    try std.testing.expectEqualStrings("125", posting.object.get("id").?.string);
+    try std.testing.expectEqualStrings(uuid, confirm.context.object.get("reservation_id").?.string);
+    try std.testing.expectEqualStrings(
+        "00000000-0000-0000-0000-00000000007d",
+        confirm.context.object.get("confirmation_id").?.string,
+    );
+    const confirm_completion = try messages.encode(arena, &.{
+        .operation_id = confirm.operation_id,
+        .tenant = confirm.tenant,
+        .context = confirm.context,
+        .body = try seat.parse_value(arena,
+            \\{"create_accounts":[],"create_transfers":[{"alias":"confirm","error_code":"created"}],"lookup_accounts":[]}
+        , messages.body_size_max),
+    });
+    try std.testing.expectEqualStrings(seat_ack, try handle_invocation(
+        arena,
+        try test_support.sqs_event(arena, "confirm-completion", confirm_completion),
+        &.{ .operations_table = "Operations", .events_table = "Events", .now = 3 },
+        &backend,
+    ));
+    try std.testing.expectEqual(@as(usize, 2), backend.effects.completed);
+    const confirmed = try operation.parseCompletionJSON(arena, backend.writes[1].result);
+    try std.testing.expectEqual(@as(usize, 2), confirmed.success.object.count());
+    try std.testing.expect(!confirmed.success.object.contains("reservation_id"));
+    try std.testing.expectEqualStrings(
+        "00000000-0000-0000-0000-00000000007d",
+        confirmed.success.object.get("confirmation_id").?.string,
+    );
+}
+
 test "confirmation flows through submission native evidence and completion after closing" {
     const cases = [_]struct {
         status: []const u8,
@@ -577,18 +649,24 @@ test "confirmation flows through submission native evidence and completion after
         var backend: test_support.Backend = .{ .allocator = arena, .event = try test_support.ready_event(arena) };
         backend.event.sale_window.ends_at = 200;
         backend.now_seconds = 199;
-        const dispatched = try submit_test_confirmation(arena,
-            \\{"command":"confirm_seats","event_id":"00000000-0000-0000-0000-000000000001","pending_id":"340282366920938463463374607431768211454"}
+        const dispatched = try submit_test_command(arena, 5,
+            \\{"command":"confirm_seats","event_id":"00000000-0000-0000-0000-000000000001","reservation_id":"ffffffff-ffff-ffff-ffff-fffffffffffe"}
         , &backend);
         try std.testing.expectEqualStrings("native", backend.outputs[0].queue);
         try std.testing.expectEqualStrings("completion", dispatched.result_queue.?);
         try std.testing.expect(dispatched.processor_grants == .null);
         const context_json = try seat.encode_bounded(arena, dispatched.context, messages.context_size_max);
         const context = try seat.decode_context(arena, context_json);
-        try std.testing.expectEqual(seat.native_id_max, context.command.confirm_seats.pending_id);
+        try std.testing.expectEqual(seat.native_id_max, context.command.confirm_seats.reservation_id);
         const transfer = dispatched.body.object.get("create_transfers").?.array.items[0];
+        const posting_id = try std.fmt.parseInt(u128, transfer.object.get("id").?.string, 10);
+        try std.testing.expectEqual(@as(?u128, posting_id), context.attempt_id);
         try std.testing.expectEqualStrings("confirm", transfer.object.get("alias").?.string);
         try std.testing.expectEqualStrings("0", transfer.object.get("debit_account_id").?.string);
+        try std.testing.expectEqualStrings(
+            "340282366920938463463374607431768211454",
+            transfer.object.get("pending_id").?.string,
+        );
         const body = try std.json.Stringify.valueAlloc(arena, .{
             .create_accounts = [_]std.json.Value{},
             .create_transfers = &.{.{ .alias = case.alias, .error_code = case.status }},
@@ -621,7 +699,10 @@ test "confirmation flows through submission native evidence and completion after
             const expected: seat.Result = if (case.failure) |failure|
                 .{ .failure = failure }
             else
-                .{ .success = .{ .confirm_seats = context.command.confirm_seats } };
+                .{ .success = .{ .confirm_seats = .{
+                    .event_id = backend.event.event_id,
+                    .confirmation_id = posting_id,
+                } } };
             try std.testing.expectEqualStrings(if (case.failure != null) "FAILURE" else "SUCCESS", record.result_type.?);
             try std.testing.expectEqual(@as(usize, 1), backend.effects.completed);
             try std.testing.expectEqualStrings(try seat.encode_result(arena, &expected), backend.writes[0].result);
@@ -645,8 +726,8 @@ test "confirmation schema rejects unknown fields before metadata reads or ID gen
     defer storage.deinit();
     const arena = storage.allocator();
     var backend: test_support.Backend = .{ .allocator = arena, .event = try test_support.ready_event(arena) };
-    const dispatched = try submit_test_confirmation(arena,
-        \\{"command":"confirm_seats","event_id":"00000000-0000-0000-0000-000000000001","extra":true,"pending_id":"123"}
+    const dispatched = try submit_test_command(arena, 5,
+        \\{"command":"confirm_seats","event_id":"00000000-0000-0000-0000-000000000001","extra":true,"reservation_id":"00000000-0000-0000-0000-00000000007b"}
     , &backend);
     try std.testing.expectEqualStrings("completion", backend.outputs[0].queue);
     try std.testing.expect(dispatched.processor_grants == .null);
@@ -1266,7 +1347,8 @@ test "seat submission enforces Processor Grants before tenant-scoped Event looku
         .{ .grant = grant_prefix ++ "\"event_id\":\"00000000-0000-0000-0000-000000000002\"}}" },
         .{ .body = "{\"command\":\"create_event\",\"classes\":{\"a\":1},\"timeout_seconds\":30," ++
             "\"description\":\"Matinée\",\"sale_starts_at\":0,\"sale_ends_at\":4500000000}" },
-        .{ .body = "{\"command\":\"confirm_seats\"," ++ event_field ++ ",\"pending_id\":\"123\"}" },
+        .{ .body = "{\"command\":\"confirm_seats\"," ++ event_field ++
+            ",\"reservation_id\":\"00000000-0000-0000-0000-00000000007b\"}" },
         .{ .body = check_seats },
         .{ .body = get_event },
         .{ .grant = get_event_grant },
@@ -1440,12 +1522,14 @@ test "seat diagnostics retain correlation while suppressing untrusted or grant-b
 }
 
 test "seat finalization summaries describe authoritative winners and retain retries" {
-    const success = "{\"type\":\"SUCCESS\",\"payload\":{\"event_id\":\"00000000-0000-0000-0000-000000000001\",\"reservation_id\":\"123\"}}";
+    const success = "{\"type\":\"SUCCESS\",\"payload\":{\"event_id\":\"00000000-0000-0000-0000-000000000001\",\"reservation_id\":\"00000000-0000-0000-0000-00000000007b\"}}";
+    const legacy_success = "{\"type\":\"SUCCESS\",\"payload\":{\"event_id\":\"00000000-0000-0000-0000-000000000001\",\"reservation_id\":\"123\"}}";
     const failure = "{\"type\":\"FAILURE\",\"payload\":{\"code\":\"event_not_ready\"}}";
     const invalid = "{\"type\":\"SUCCESS\",\"payload\":{\"event_id\":\"00000000-0000-0000-0000-000000000001\",\"class\":\"a\",\"reservation_id\":\"123\"}}";
     const cases = [_]struct { stored: ?[]const u8 = null, write_error: ?anyerror = error.AWSFailure, read_error: ?anyerror = null, outcome: []const u8, result_type: ?[]const u8 = null, code: ?[]const u8 = null }{
         .{ .write_error = null, .outcome = "finalized", .result_type = "FAILURE", .code = "invalid_request" },
         .{ .stored = success, .outcome = "winner_observed", .result_type = "SUCCESS" },
+        .{ .stored = legacy_success, .outcome = "winner_observed", .result_type = "SUCCESS" },
         .{ .stored = failure, .outcome = "winner_observed", .result_type = "FAILURE", .code = "event_not_ready" },
         .{ .outcome = "retry" },
         .{ .read_error = error.AWSFailure, .outcome = "retry" },
@@ -1499,8 +1583,10 @@ test "seat finalization summaries describe authoritative winners and retain retr
 test "confirmation schema errors log safe reasons and public codes only after publication" {
     const bodies = [_][]const u8{
         "{\"command\":\"confirm_seats\",\"event_id\":\"00000000-0000-0000-0000-000000000001\"}",
-        "{\"command\":\"confirm_seats\",\"event_id\":\"00000000-0000-0000-0000-000000000001\",\"pending_id\":1}",
-        "{\"command\":\"confirm_seats\",\"event_id\":\"00000000-0000-0000-0000-000000000001\",\"pending_id\":\"1\",\"extra\":true}",
+        "{\"command\":\"confirm_seats\",\"event_id\":\"00000000-0000-0000-0000-000000000001\",\"reservation_id\":1}",
+        "{\"command\":\"confirm_seats\",\"event_id\":\"00000000-0000-0000-0000-000000000001\",\"reservation_id\":\"1\"}",
+        "{\"command\":\"confirm_seats\",\"event_id\":\"00000000-0000-0000-0000-000000000001\",\"pending_id\":\"00000000-0000-0000-0000-000000000001\"}",
+        "{\"command\":\"confirm_seats\",\"event_id\":\"00000000-0000-0000-0000-000000000001\",\"reservation_id\":\"00000000-0000-0000-0000-000000000001\",\"extra\":true}",
     };
     for (bodies) |body| {
         for ([_]bool{ false, true }) |fail_send| {

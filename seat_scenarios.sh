@@ -169,6 +169,10 @@ def uint: type == "number" and . >= 0 and floor == .;
 def native_id:
     type == "string" and test("^[1-9][0-9]{0,38}$") and
     (length < 39 or . <= "340282366920938463463374607431768211454");
+def transfer_uuid:
+    type == "string" and length == 36 and
+    test("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$") and
+    . != "00000000-0000-0000-0000-000000000000" and . != "ffffffff-ffff-ffff-ffff-ffffffffffff";
 '
 parse_json() {
     # Reject jq's permissive numeric extensions (NaN, Inf, leading zeroes, etc.).
@@ -360,9 +364,14 @@ submit() {
             case "$label" in
                 create) payload="$(jq -cn --arg id "$operation_id" '{event_id:$id}')" ;;
                 reserve)
-                    check_json '.result.payload.reservation_id | native_id' 'invalid reservation ID'
+                    check_json '.result.payload.reservation_id | transfer_uuid' 'invalid reservation UUID'
                     payload="$(printf '%s' "$JSON" | jq -c --argjson payload "$payload" \
                         '$payload + {reservation_id:.result.payload.reservation_id}')" ;;
+                confirm)
+                    check_json '.result.payload.confirmation_id | transfer_uuid and . != $request.reservation_id' \
+                        'invalid confirmation UUID' --argjson request "$body"
+                    payload="$(printf '%s' "$JSON" | jq -c --argjson payload "$payload" \
+                        '$payload + {confirmation_id:.result.payload.confirmation_id}')" ;;
             esac
             expected="$(jq -cn --arg type "$result_type" --argjson payload "$payload" '{type:$type,payload:$payload}')"
             JSON="$(printf '%s' "$completed" | jq -c .result)"
@@ -437,13 +446,12 @@ submit initial_check "$check_body" "$owner" "$owner_token" "$check_payload"
 reserve_body="$(jq -cn --arg id "$event_id" '{command:"reserve_seats",event_id:$id,class:"general",quantity:2}')"
 reserve_payload="$(jq -cn --arg id "$event_id" '{event_id:$id,class:"general",quantity:2}')"
 submit reserve "$reserve_body" "$owner" "$owner_token" "$reserve_payload"
-pending_id="$(printf '%s' "$OPERATION" | jq -r .result.payload.reservation_id)"
+reservation_id="$(printf '%s' "$OPERATION" | jq -r .result.payload.reservation_id)"
 check_payload="$(printf '%s' "$check_payload" | jq -c '.classes.general.available = 1')"
 submit held_check "$check_body" "$owner" "$owner_token" "$check_payload"
-confirm_body="$(jq -cn --arg id "$event_id" --arg pending "$pending_id" \
-    '{command:"confirm_seats",event_id:$id,pending_id:$pending}')"
-confirm_payload="$(jq -cn --arg id "$event_id" --arg pending "$pending_id" \
-    '{event_id:$id,reservation_id:$pending}')"
+confirm_body="$(jq -cn --arg id "$event_id" --arg reservation "$reservation_id" \
+    '{command:"confirm_seats",event_id:$id,reservation_id:$reservation}')"
+confirm_payload="$(jq -cn --arg id "$event_id" '{event_id:$id}')"
 submit confirm "$confirm_body" "$owner" "$owner_token" "$confirm_payload"
 submit final_check "$check_body" "$owner" "$owner_token" "$check_payload"
 if [ -n "$foreign_token" ]; then

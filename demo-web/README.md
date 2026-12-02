@@ -232,9 +232,10 @@ and [Cloudflare DNS proxy status](https://developers.cloudflare.com/dns/proxy-st
    and configured capacities. With a test Event in its reservation window,
    choose **Check seats**, select an available Seat Class in **Reserve seats**,
    and reserve one seat. Verify that the counts refresh and **Confirm seats**
-   fills in the reservation ID. Submit the confirmation and check the completed
-   Result. Look up an Event before reserving seats for it in the tab and verify
-   that **Confirm seats** accepts a manually entered reservation ID.
+   fills in the reservation UUID. Submit the confirmation and verify that the
+   completed status displays the confirmation UUID. Look up an Event before
+   reserving seats for it in the tab and verify that **Confirm seats** accepts a
+   manually entered reservation UUID.
 4. Choose **Account lookup**, enter a known decimal TigerBeetle account ID,
    and select **Submit lookup**. Use **Check Operation** until the Operation
    completes and confirm that it returns the expected account. After an
@@ -277,11 +278,12 @@ Event is still open. The Operations API determines whether the requested
 quantity is still available when it processes the reservation.
 
 **Confirm seats** is available once Event details load. A successful reservation
-for the selected Event fills in the reservation ID. You can also enter an ID
-manually before checking or reserving seats. Submitting confirms the full held
-quantity for the selected Event. Changing Events clears the confirmation form
-and its status, and fills in the latest reservation ID if it belongs to the
-newly selected Event.
+for the selected Event fills in the reservation UUID. You can also enter a
+lowercase, hyphenated reservation UUID before checking or reserving seats.
+Submitting confirms the full held quantity for the selected Event. The completed
+status displays the confirmation UUID when the Result includes it. Changing
+Events clears the confirmation form and its status, and fills in the latest
+reservation UUID if it belongs to the newly selected Event.
 
 Use **Create Event** to submit a new Event.
 **Starts at** defaults to the current UTC date and time each time the form
@@ -292,8 +294,9 @@ another Event while waiting. **View created Event** opens the new Event directly
 
 Event Operations poll every second while awaiting the Result and back off on
 transient errors. Amber **SUBMITTED** indicates an accepted Operation awaiting
-its Result. Green **COMPLETED** indicates success and red **FAILED** indicates
-a failure Result. If polling pauses, **Resume polling** checks the same
+its Result. Green **COMPLETED** indicates success. A successful Result the page
+cannot display appears as amber **COMPLETED** and ends polling. Red **FAILED**
+indicates a failure Result. If polling pauses, **Resume polling** checks the same
 Operation and **Retry submission** sends its original UUID and Body again.
 In **Account lookup**, use **Check Operation** to read the latest Result.
 

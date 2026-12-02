@@ -619,6 +619,28 @@ updating function code separately, activate completion support before the
 submission handler. For rollback, stop new list submissions and drain queued
 and in-flight list work, including completions, before reverting completion support.
 
+For [reservation UUIDs](SEAT_RESERVATION.md#commands) and
+[confirmation IDs](SEAT_RESERVATION.md#confirmation-workflow), pause Seat
+Reservation submissions and drain or retire queued, delayed and in-flight
+confirmation work, including native completions and replayable dead-letter
+messages. Earlier confirmation Context lacks the posting ID required to produce
+the new Result. Activate the updated completion handler before the submission
+handler. It can finish earlier Reserve work with decimal transfer IDs.
+Update callers to send `reservation_id` and Result consumers to read
+`confirmation_id` before resuming submissions.
+
+Saved decimal Results remain readable. To confirm a hold from one of those
+Results, convert the decimal `reservation_id` to hexadecimal using exact
+128-bit or arbitrary-precision arithmetic. Pad it on the left to 32 lowercase
+hex digits and group them as 8-4-4-4-12 with hyphens. For example, `123` becomes
+`00000000-0000-0000-0000-00000000007b`. The conversion preserves the native
+transfer and its original expiry. Event metadata and TigerBeetle records need
+no migration.
+
+For rollback, pause submissions and drain Reserve and Confirm work carrying
+the new Context before reverting either handler. Previously completed
+Operations keep their saved Results.
+
 Per-message routing does not expand IAM: the template still permits the executor to send only to
 CompletionQueue. Adding an internal processor destination requires an explicit send grant and
 appropriate queue policy. An unauthorized override fails publication and follows normal retries.
@@ -2742,10 +2764,11 @@ seven-function stack. Run the acceptance checks manually.
 Run cloud updates and scenarios only after
 explicit deployment authorization.
 
-Confirmation requests and Context have exactly `command`, `event_id` and
-`pending_id`. Successful confirmation payloads have exactly `event_id` and
-`reservation_id`. Missing, unknown or malformed fields receive ordinary schema
-validation. Winner readback validates only current Result shapes; invalid stored
+Confirmation requests have exactly `command`, `event_id` and `reservation_id`.
+Context also carries the submitted posting transfer UUID in `confirmation_id`.
+Successful confirmation payloads have exactly `event_id` and `confirmation_id`.
+Missing, unknown or malformed request fields receive ordinary schema
+validation. Winner readback validates supported Result shapes. Invalid stored
 shapes are diagnosed and acknowledged without rewriting Operations. No Event
 migration or native connectivity change accompanies this rollout.
 
@@ -2773,7 +2796,7 @@ After the update, perform these checks manually:
    corresponding terminal Result type only on the completion record.
 3. Submit a fresh `SeatReservation` Operation containing a malformed confirmation,
    for example `{"command":"confirm_seats","event_id":"<event-uuid>"}` (missing
-   `pending_id`). Require terminal `FAILURE` with `code: invalid_request`, a
+   `reservation_id`). Require terminal `FAILURE` with `code: invalid_request`, a
    submission `rejected` record with its safe schema reason and rejection-publication
    stage, and a completion `finalized` record with `FAILURE`.
 4. [Download all six Lambda logs](#9-download-lambda-logs), including query. Use the
@@ -3191,18 +3214,16 @@ The reservation Body contains exactly `command: "reserve_seats"`, `event_id`,
 `class` and numeric `quantity`. `PASETO_TOKEN` supplies the tenant; `--tenant`
 overrides are rejected. This command creates a timed hold without confirmation.
 The Event must be ready and owned by the authenticated tenant. A successful
-Result contains `event_id`, `class`, `quantity` and decimal-string `reservation_id`;
-a failure contains `code`, such as `insufficient_seats`. The
+Result contains `event_id`, `class`, `quantity` and a reservation UUID in
+`reservation_id`. A failure contains `code`, such as `insufficient_seats`. The
 [reservation workflow](SEAT_RESERVATION.md#reservation-workflow) defines hold
 lifetime and retry semantics; success does not promise remaining hold lifetime.
 
-Wrapper confirmations require `--event-id` and `--reservation-id ID`, using the
-`reservation_id` from a successful reservation Result. The Event ID is a canonical
-UUID. The pending transfer identifies its Seat Class. The reservation ID is a
-canonical ASCII decimal string from 1 through 2^128−2
-(340282366920938463463374607431768211454), without leading zeros, signs or
-whitespace. Missing, duplicate or incompatible options are rejected before AWS
-or HTTP calls. The shared profile, Region and stack selectors apply.
+Wrapper confirmations require `--event-id UUID` and `--reservation-id UUID`.
+Use the lowercase, hyphenated `reservation_id` from a successful reservation
+Result. The pending transfer identifies its Seat Class. The wrapper rejects
+all-zero and all-f reservation UUIDs and missing, duplicate or incompatible
+options before AWS or HTTP calls. The shared profile, Region and stack selectors apply.
 With AWS credentials and `PASETO_TOKEN` already exported:
 
 ```sh
@@ -3214,11 +3235,13 @@ With AWS credentials and `PASETO_TOKEN` already exported:
 ```
 
 The confirmation Body contains exactly `command: "confirm_seats"`, `event_id`
-and string `pending_id`, populated from `--reservation-id` without numeric
-conversion. `PASETO_TOKEN` supplies the tenant; `--tenant` overrides are rejected.
+and UUID `reservation_id`, copied from `--reservation-id`. `PASETO_TOKEN` supplies the
+tenant. The wrapper rejects `--tenant` overrides.
 Confirmation posts the full held quantity for any Seat Class of the owned, ready Event.
-A successful Result contains exactly `event_id` and `reservation_id`;
-a failure contains `code`, such as `reservation_expired` or `invalid_reservation`.
+A successful Result contains exactly `event_id` and `confirmation_id`, the UUID of
+the posting transfer submitted by the confirmation attempt.
+A failure contains `code`, such as
+`reservation_expired` or `invalid_reservation`.
 The [confirmation workflow](SEAT_RESERVATION.md#confirmation-workflow) defines
 repeat-confirmation and failure semantics.
 

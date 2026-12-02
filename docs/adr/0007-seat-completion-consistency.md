@@ -51,13 +51,13 @@ has expired. Results therefore identify a successfully created hold without
 promising remaining lifetime or synthesizing an expiry timestamp. Avoiding saved
 plans and reservation ownership storage keeps this limitation explicit.
 
-Confirmation generates a separate fresh posting ID and retains only the pending
-reference and Event ID alongside the command in Context. Callers need no class:
+Confirmation generates a separate fresh posting ID and carries it alongside the
+pending reference, Event ID and command in Context. Callers need no class:
 the zero debit account ID inherits the held Availability Account, while explicit
 authorized Allocation credit, ledger and code bind native execution to the selected
 Event, including when the pending transfer is already posted. The immutable Event
 credit identity provides this binding without a transfer lookup or reservation
-ownership store. Matching replay and already-posted outcomes persist the same
-effective success naming the Event and input reservation, without a class or quantity.
-The first valid Operation Result still wins across competing confirmation attempts.
-Fresh submission retries may choose new posting IDs; no durable plan is added.
+ownership store. Matching replay and already-posted outcomes establish effective
+success. The Result names the Event and this attempt's submitted posting ID.
+Fresh submission retries may choose new posting IDs. The first valid Operation
+Result still wins across competing confirmation attempts.

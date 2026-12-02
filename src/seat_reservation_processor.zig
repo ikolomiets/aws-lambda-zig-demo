@@ -491,7 +491,10 @@ fn dispatch_native(
     const context = try seat.encode_context(
         arena,
         command,
-        if (command.* == .reserve_seats) attempt_id else null,
+        switch (command.*) {
+            .reserve_seats, .confirm_seats => attempt_id,
+            else => null,
+        },
     );
     trace.record.stage = "message_encode";
     const output = try messages.encode(arena, &.{

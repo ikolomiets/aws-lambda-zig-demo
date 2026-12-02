@@ -1366,7 +1366,10 @@ fn native_seat_result(
             try seat.encode_context(
                 arena,
                 command,
-                if (command.* == .reserve_seats) attempt_id else null,
+                switch (command.*) {
+                    .reserve_seats, .confirm_seats => attempt_id,
+                    else => null,
+                },
             ),
             messages.context_size_max,
         ),
@@ -1501,11 +1504,11 @@ fn confirm_native(
     arena: std.mem.Allocator,
     client: *tigerbeetle.Client,
     event: *const seat.Event,
-    options: struct { pending_id: u128, posting_id: u128, status: []const u8 },
+    options: struct { reservation_id: u128, posting_id: u128, status: []const u8 },
 ) !seat.Result {
     const command: seat.Command = .{ .confirm_seats = .{
         .event_id = event.event_id,
-        .pending_id = options.pending_id,
+        .reservation_id = options.reservation_id,
     } };
     const message = try native_seat_result(arena, client, event, &command, options.posting_id);
     const transfers = message.body.object.get("create_transfers").?.array.items;
@@ -1514,10 +1517,11 @@ fn confirm_native(
         options.status,
         transfers[0].object.get("error_code").?.string,
     );
-    return seat.confirmation_result(&message.body, event, &.{
-        .command = command,
-        .reservation_id = null,
-    });
+    const context = try seat.decode_context(
+        arena,
+        try seat.encode_bounded(arena, message.context, messages.context_size_max),
+    );
+    return seat.confirmation_result(&message.body, event, &context);
 }
 
 fn confirmation_hold(event: *const seat.Event, id: u128) tigerbeetle.Transfer {
@@ -1548,11 +1552,11 @@ test "Seat confirmation inherits each class posts fully and accepts replay or al
         try expect_transfers(client, &.{hold}, &.{transfer_created});
         for (statuses, [_]u16{ 8401, 8401, 8402 }) |status, posting_offset| {
             const result = try confirm_native(arena, client, &event, .{
-                .pending_id = hold.id,
+                .reservation_id = hold.id,
                 .posting_id = ns.id(posting_offset + offset),
                 .status = status,
             });
-            try std.testing.expectEqual(hold.id, result.success.confirm_seats.pending_id);
+            try std.testing.expectEqual(ns.id(posting_offset + offset), result.success.confirm_seats.confirmation_id);
             const debit = try observe(client, hold.debit_account_id);
             const credit = try observe(client, hold.credit_account_id);
             try std.testing.expectEqual(@as(u128, 0), debit.debits_pending);
@@ -1610,7 +1614,7 @@ test "Seat confirmation checks tenant event credit ledger and code before and af
             }
             const before = try observe(client, hold.debit_account_id);
             const result = try confirm_native(arena, client, selected, .{
-                .pending_id = hold.id,
+                .reservation_id = hold.id,
                 .posting_id = ns.id(8450) + index * 2 + @intFromBool(posted),
                 .status = status,
             });
@@ -1632,19 +1636,19 @@ test "Seat confirmation maps native expired missing nonpending and voided refere
     try expect_transfers(client, &.{hold}, &.{transfer_created});
     try wait_pending_cleanup(client, hold.debit_account_id);
     const expired = try confirm_native(arena, client, &event, .{
-        .pending_id = hold.id,
+        .reservation_id = hold.id,
         .posting_id = ns.id(8471),
         .status = "pending_transfer_expired",
     });
     try std.testing.expectEqual(seat.FailureCode.reservation_expired, expired.failure);
     const missing = try confirm_native(arena, client, &event, .{
-        .pending_id = ns.id(8472),
+        .reservation_id = ns.id(8472),
         .posting_id = ns.id(8473),
         .status = "pending_transfer_not_found",
     });
     try std.testing.expectEqual(seat.FailureCode.invalid_reservation, missing.failure);
     const nonpending = try confirm_native(arena, client, &event, .{
-        .pending_id = event.classes[0].tb_account_id,
+        .reservation_id = event.classes[0].tb_account_id,
         .posting_id = ns.id(8474),
         .status = "pending_transfer_not_pending",
     });
@@ -1659,7 +1663,7 @@ test "Seat confirmation maps native expired missing nonpending and voided refere
         &.{transfer_created},
     );
     const voided = try confirm_native(arena, client, &event, .{
-        .pending_id = voided_hold.id,
+        .reservation_id = voided_hold.id,
         .posting_id = ns.id(8477),
         .status = "pending_transfer_already_voided",
     });
@@ -1765,7 +1769,7 @@ test "Seat reservations concurrently enforce all or nothing bounds independently
         .quantity = 3,
     } };
     const message = try native_seat_result(arena, first, &event, &premium, ns.id(8312));
-    const context: seat.Context = .{ .command = premium, .reservation_id = ns.id(8312) };
+    const context: seat.Context = .{ .command = premium, .attempt_id = ns.id(8312) };
     const projected = try seat.reservation_result(&message.body, &event, &context);
     try std.testing.expect(projected == .success);
     try std.testing.expectEqual(
@@ -1796,7 +1800,7 @@ test "Seat reservation deadline starts at creation and replay permits delayed ex
         .class = event.classes[0].tag,
         .quantity = 2,
     } };
-    const context: seat.Context = .{ .command = command, .reservation_id = ns.id(8320) };
+    const context: seat.Context = .{ .command = command, .attempt_id = ns.id(8320) };
     // Waiting longer than the timeout before dispatch cannot age an uncreated hold.
     _ = try seat.encode_native_body(arena, &.{
         .command = &command,

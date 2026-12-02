@@ -262,7 +262,7 @@ pub fn submission_message(arena: Allocator, id: u128, body: []const u8) ![]const
 }
 
 pub fn completion_message(arena: Allocator, id: u128) ![]const u8 {
-    const command: seat.Command = .{ .confirm_seats = .{ .event_id = 1, .pending_id = 123 } };
+    const command: seat.Command = .{ .confirm_seats = .{ .event_id = 1, .reservation_id = 123 } };
     return messages.encode(arena, &.{
         .operation_id = id,
         .tenant = "tenant-a",
@@ -272,7 +272,7 @@ pub fn completion_message(arena: Allocator, id: u128) ![]const u8 {
         , messages.body_size_max),
         .context = try seat.parse_value(
             arena,
-            try seat.encode_context(arena, &command, null),
+            try seat.encode_context(arena, &command, 124),
             messages.context_size_max,
         ),
     });
@@ -329,7 +329,7 @@ pub const RuntimeFixture = struct {
         const message = switch (phase) {
             .submission => try submission_message(arena, id,
                 \\{"command":"confirm_seats","event_id":"00000000-0000-0000-0000-000000000001",
-                \\"pending_id":"123"}
+                \\"reservation_id":"00000000-0000-0000-0000-00000000007b"}
             ),
             .completion => try completion_message(arena, id),
         };

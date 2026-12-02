@@ -195,7 +195,10 @@ expect_success "$reservation_operation_id" "$reserved"
 reservation="$(jq -ce --arg event_id "$event_id" '
     . as $operation | .result.payload |
     select(.event_id == $event_id and .class == "general" and .quantity == 1 and
-        (.reservation_id | type == "string" and test("^[1-9][0-9]{0,38}$"))) |
+        (.reservation_id | type == "string" and length == 36 and
+            test("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$") and
+            . != "00000000-0000-0000-0000-000000000000" and
+            . != "ffffffff-ffff-ffff-ffff-ffffffffffff")) |
     {event_id,class,quantity,reservation_id,operation_id:$operation.id}
 ' 2>/dev/null <<< "$reserved")" || fail "invalid reservation Result for Operation $reservation_operation_id"
 
