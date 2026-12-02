@@ -115,7 +115,18 @@ are WARN, and successful processing and expected conditional conflicts are INFO.
 AWS detail records capture safe service code, HTTP status and request ID before
 SDK diagnostic release; transport errors have a separate `transport_error` field.
 Service messages and response bodies are omitted. Expected DynamoDB conditional
-failures are INFO; other AWS failures are ERROR. See the deployment guide for
+failures are INFO; other AWS failures are ERROR.
+
+For `get_events`, each failed DynamoDB Query transport attempt emits an ERROR
+detail at `events_query`. It records the mapped SDK error in `transport_error`,
+the underlying error in `transport_cause`, the failing `transport_phase`, the
+one-based `transport_attempt`, and the monotonic `transport_elapsed_ms` for that
+attempt. `transport_connection_reused` is null when the SDK cannot establish
+whether it reused the connection. Parsed response headers supply
+`service_http_status` and `service_request_id` when available. These details
+share the Operation, Lambda request and SQS message IDs of the final summary.
+
+See the deployment guide for
 [rollout and manual acceptance](DEPLOY_AWS_LAMBDA_WITH_SAM.md#outcome-log-rollout-and-manual-acceptance)
 and [investigation queries](DEPLOY_AWS_LAMBDA_WITH_SAM.md#investigate-structured-outcomes).
 

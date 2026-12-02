@@ -37,6 +37,11 @@ pub const Record = struct {
     service_http_status: ?u16 = null,
     service_request_id: ?[]const u8 = null,
     transport_error: ?[]const u8 = null,
+    transport_phase: ?[]const u8 = null,
+    transport_cause: ?[]const u8 = null,
+    transport_attempt: ?u32 = null,
+    transport_elapsed_ms: ?i64 = null,
+    transport_connection_reused: ?bool = null,
     diagnostic_code: ?[]const u8 = null,
     native_status_counts: ?[]const NativeCount = null,
 };
@@ -80,11 +85,7 @@ pub const Context = struct {
 
     /// SDK diagnostics are borrowed only during this synchronous call, before deinit.
     pub fn aws_error(self: *const Context, err: anyerror, diagnostic: anytype) void {
-        var detail = self.record;
-        detail.outcome = "service_error";
-        detail.level = .ERROR;
-        detail.result_type = null;
-        detail.reason = null;
+        var detail = self.aws_detail();
         if (err == error.ServiceError) {
             const code = diagnostic.kind.code();
             detail.service_code = safe_code(code);
@@ -95,6 +96,30 @@ pub const Context = struct {
             detail.transport_error = @errorName(err);
         }
         emit_record(&self.logger, &detail);
+    }
+
+    /// The SDK's response metadata is valid only while its callback is running.
+    pub fn aws_transport_failure(self: *const Context, failure: anytype) void {
+        std.debug.assert(failure.attempt > 0);
+        var detail = self.aws_detail();
+        detail.transport_error = @errorName(failure.sdk_error);
+        detail.transport_phase = @tagName(failure.phase);
+        detail.transport_cause = @errorName(failure.cause);
+        detail.transport_attempt = failure.attempt;
+        detail.transport_elapsed_ms = failure.elapsed.toMilliseconds();
+        detail.transport_connection_reused = failure.connection_reused;
+        detail.service_http_status = failure.status;
+        detail.service_request_id = bounded(failure.aws_request_id, 256);
+        emit_record(&self.logger, &detail);
+    }
+
+    fn aws_detail(self: *const Context) Record {
+        var detail = self.record;
+        detail.outcome = "service_error";
+        detail.level = .ERROR;
+        detail.result_type = null;
+        detail.reason = null;
+        return detail;
     }
 };
 

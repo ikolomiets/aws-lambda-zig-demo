@@ -146,6 +146,18 @@ const RuntimeEffects = struct {
     resources: *Runtime,
     trace: *logging.Context,
     deadline_ms: u64,
+
+    const QueryObserver = struct {
+        trace: *const logging.Context,
+        last_error: ?anyerror = null,
+
+        fn on_failure(user_data: ?*anyopaque, failure: aws.http.TransportFailure) void {
+            const self: *QueryObserver = @ptrCast(@alignCast(user_data.?));
+            self.last_error = failure.sdk_error;
+            self.trace.aws_transport_failure(&failure);
+        }
+    };
+
     pub fn get(
         self: *RuntimeEffects,
         arena: Allocator,
@@ -177,13 +189,28 @@ const RuntimeEffects = struct {
                 return error.EventQueryDeadline;
             }
         }
+
+        // Scope correlation to one Query while keeping the warm Config and connection pool.
+        const events_client = &self.resources.events.client;
+        var observer: QueryObserver = .{ .trace = self.trace };
+        var request_options = events_client.options;
+        request_options.transport_failure_observer = .{
+            .on_failure = QueryObserver.on_failure,
+            .user_data = &observer,
+        };
+        var client = dynamodb.Client.initWithOptions(
+            events_client.allocator,
+            events_client.config,
+            request_options,
+        );
+        defer client.deinit();
+
         var diagnostic: dynamodb.ServiceError = undefined;
-        return self.resources.events.client.query(
-            arena,
-            request,
-            .{ .diagnostic = &diagnostic },
-        ) catch |err| {
-            self.trace.aws_error(err, &diagnostic);
+        return client.query(arena, request, .{ .diagnostic = &diagnostic }) catch |err| {
+            const already_observed = if (observer.last_error) |observed| observed == err else false;
+            if (err == error.ServiceError or !already_observed) {
+                self.trace.aws_error(err, &diagnostic);
+            }
             if (err == error.ServiceError) diagnostic.deinit();
             return error.AWSFailure;
         };
@@ -771,34 +798,19 @@ test "runtime integration: seat submission queries DynamoDB with the tenant and 
     var second = first;
     second.event_id = 2;
     second.ledger += 1;
-    const key = try events.read_request(arena, "Events", &.{ .tenant = first.tenant, .event_id = first.event_id });
-    const key_json = try aws.json.jsonStringify(key.key, arena);
-    const first_json = try aws.json.jsonStringify(try events.encode_item(arena, &first), arena);
     const second_json = try aws.json.jsonStringify(try events.encode_item(arena, &second), arena);
-    const pages = [2][]const u8{
-        try std.fmt.allocPrint(arena, "{{\"Items\":[{s}],\"LastEvaluatedKey\":{s}}}", .{ first_json, key_json }),
-        try std.fmt.allocPrint(arena, "{{\"Items\":[{s}]}}", .{second_json}),
+    const replies = [_]EventsQueryReply{
+        .{ .body = try events_query_page_with_cursor(arena, &first) },
+        .{ .body = try std.fmt.allocPrint(arena, "{{\"Items\":[{s}]}}", .{second_json}), .cursor = 1 },
     };
-    var peer = try io.concurrent(serve_events_query, .{ &listener, io, &pages });
+    var peer = try io.concurrent(serve_events_query, .{ &listener, io, &replies });
     defer peer.cancel(io) catch {};
 
     var environment = std.process.Environ.Map.init(arena);
     defer environment.deinit();
-    try environment.put("AWS_ACCESS_KEY_ID", "fixture");
-    try environment.put("AWS_SECRET_ACCESS_KEY", "fixture");
-    try environment.put("AWS_EC2_METADATA_DISABLED", "true");
-    try environment.put("AWS_CONFIG_FILE", "/dev/null");
-    try environment.put("AWS_SHARED_CREDENTIALS_FILE", "/dev/null");
-    try environment.put("EVENTS_TABLE_NAME", "Events");
     var resources: Runtime = undefined;
-    resources.io = io;
-    resources.config = try aws.Config.load(arena, io, &environment, .{
-        .region = "ca-central-1",
-        .endpoint_url = try std.fmt.allocPrint(arena, "http://{f}", .{listener.socket.address}),
-        .max_attempts = 1,
-    });
+    try init_events_query_test_runtime(&resources, arena, &environment, listener.socket.address);
     defer resources.config.deinit();
-    try resources.events.init(arena, &resources.config, &environment);
     defer resources.events.deinit();
     var trace = logging.Context.init(.{}, .seat_submission);
     var effects: RuntimeEffects = .{ .resources = &resources, .trace = &trace, .deadline_ms = 0 };
@@ -811,12 +823,160 @@ test "runtime integration: seat submission queries DynamoDB with the tenant and 
     try std.testing.expectError(error.EventQueryDeadline, events.list_events(arena, std.testing.allocator, "Events", first.tenant, &effects));
 }
 
+test "runtime integration: seat submission logs Query failures and retries the SQS delivery" {
+    if (comptime !runtime_tests_enabled) return error.SkipZigTest;
+    const io = std.testing.io;
+    const loopback: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try loopback.listen(io, .{ .mode = .stream });
+    defer listener.deinit(io);
+
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var first = try test_support.ready_event(arena);
+    first.event_id = 1;
+    const replies = [_]EventsQueryReply{
+        .{ .body = try events_query_page_with_cursor(arena, &first) },
+        .{
+            .body = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n" ++
+                "X-Amzn-RequestId: query-attempt\r\nConnection: close\r\n\r\n5\r\nabc",
+            .cursor = 1,
+            .raw_http = true,
+        },
+        .{
+            .body = "{\"__type\":\"ResourceNotFoundException\",\"message\":\"fixture\"}",
+            .status = .bad_request,
+        },
+    };
+    var peer = try io.concurrent(serve_events_query, .{ &listener, io, &replies });
+    defer peer.cancel(io) catch {};
+
+    var environment = std.process.Environ.Map.init(arena);
+    defer environment.deinit();
+    var resources: Runtime = undefined;
+    try init_events_query_test_runtime(&resources, arena, &environment, listener.socket.address);
+    defer resources.config.deinit();
+    defer resources.events.deinit();
+    sqs_queue.Sender.init(&resources.sender, arena, &resources.config);
+    defer resources.sender.deinit();
+    // Fail before sending if a partial result ever reaches the Completion queue.
+    resources.config.http_client.interceptors = &.{.{ .pre_send = struct {
+        fn check(_: ?*anyopaque, request: *const aws.http.Request) void {
+            const target = request.headers.get("X-Amz-Target") orelse "";
+            std.testing.expectEqualStrings("DynamoDB_20120810.Query", target) catch
+                @panic("Unexpected AWS request during failed Event listing");
+        }
+    }.check }};
+
+    var observer = logging.TestObserver.init(arena);
+    const detail = try expect_events_query_retry(arena, &resources, &observer, 1, "transport");
+    try std.testing.expectEqualStrings("RequestFailed", detail.transport_error.?);
+    try std.testing.expectEqualStrings("receive_body", detail.transport_phase.?);
+    try std.testing.expectEqualStrings("HttpChunkTruncated", detail.transport_cause.?);
+    try std.testing.expectEqual(@as(?u32, 1), detail.transport_attempt);
+    try std.testing.expect(detail.transport_elapsed_ms.? >= 0);
+    try std.testing.expectEqual(@as(?bool, false), detail.transport_connection_reused);
+    try std.testing.expectEqual(@as(?u16, 200), detail.service_http_status);
+    try std.testing.expectEqualStrings("query-attempt", detail.service_request_id.?);
+    try std.testing.expectEqual(null, detail.service_code);
+
+    const modeled = try expect_events_query_retry(arena, &resources, &observer, 2, "service");
+    try std.testing.expectEqualStrings("ResourceNotFoundException", modeled.service_code.?);
+    try std.testing.expectEqual(@as(?u16, 400), modeled.service_http_status);
+    try std.testing.expectEqual(null, modeled.transport_error);
+    try std.testing.expectEqual(null, modeled.transport_attempt);
+    try peer.await(io);
+}
+
+fn expect_events_query_retry(
+    arena: Allocator,
+    resources: *Runtime,
+    observer: *logging.TestObserver,
+    operation_id: u128,
+    message_id: []const u8,
+) !logging.Record {
+    const message = try test_support.submission_message(arena, operation_id, "{\"command\":\"get_events\"}");
+    const event = try test_support.sqs_event(arena, message_id, message);
+    var logger = observer.logger();
+    logger.request_id = try std.fmt.allocPrint(arena, "lambda-{s}", .{message_id});
+    const before = observer.records.items.len;
+    const response = try handle_invocation(arena, event, &.{
+        .logger = logger,
+        .events_table = resources.events.table_name,
+        .completion_queue = "https://sqs.example.invalid/completions",
+    }, resources);
+    const expected = try std.fmt.allocPrint(
+        arena,
+        "{{\"batchItemFailures\":[{{\"itemIdentifier\":\"{s}\"}}]}}",
+        .{message_id},
+    );
+    try std.testing.expectEqualStrings(expected, response);
+
+    const records = observer.records.items[before..];
+    try std.testing.expectEqual(2, records.len);
+    var correlation = logging.Context.init(logger, .seat_submission);
+    correlation.identify(operation_id);
+    for (records) |record| {
+        try std.testing.expectEqual(.ERROR, record.level);
+        try std.testing.expectEqual(.seat_submission, record.component);
+        try std.testing.expectEqualStrings("events_query", record.stage);
+        try std.testing.expectEqualStrings("get_events", record.command.?);
+        try std.testing.expectEqualStrings(logger.request_id.?, record.lambda_request_id.?);
+        try std.testing.expectEqualStrings(message_id, record.sqs_message_id.?);
+        try std.testing.expectEqualStrings(correlation.record.operation_id.?, record.operation_id.?);
+    }
+    try std.testing.expectEqualStrings("service_error", records[0].outcome);
+    try std.testing.expectEqualStrings("retry", records[1].outcome);
+    try std.testing.expectEqualStrings("AWSFailure", records[1].reason.?);
+    try std.testing.expectEqual(null, records[1].transport_phase);
+    return records[0];
+}
+
+fn init_events_query_test_runtime(
+    resources: *Runtime,
+    arena: Allocator,
+    environment: *std.process.Environ.Map,
+    address: std.Io.net.IpAddress,
+) !void {
+    try environment.put("AWS_ACCESS_KEY_ID", "fixture");
+    try environment.put("AWS_SECRET_ACCESS_KEY", "fixture");
+    try environment.put("AWS_EC2_METADATA_DISABLED", "true");
+    try environment.put("AWS_CONFIG_FILE", "/dev/null");
+    try environment.put("AWS_SHARED_CREDENTIALS_FILE", "/dev/null");
+    try environment.put("EVENTS_TABLE_NAME", "Events");
+    resources.io = std.testing.io;
+    resources.config = try aws.Config.load(arena, resources.io, environment, .{
+        .region = "ca-central-1",
+        .endpoint_url = try std.fmt.allocPrint(arena, "http://{f}", .{address}),
+    });
+    errdefer resources.config.deinit();
+    try resources.events.init(arena, &resources.config, environment);
+    resources.events.client.options.max_attempts = 1;
+}
+
+fn events_query_page_with_cursor(arena: Allocator, event: *const seat.Event) ![]const u8 {
+    const key = try events.read_request(arena, "Events", &.{
+        .tenant = event.tenant,
+        .event_id = event.event_id,
+    });
+    const key_json = try aws.json.jsonStringify(key.key, arena);
+    const item_json = try aws.json.jsonStringify(try events.encode_item(arena, event), arena);
+    return std.fmt.allocPrint(arena, "{{\"Items\":[{s}],\"LastEvaluatedKey\":{s}}}", .{ item_json, key_json });
+}
+
+const EventsQueryReply = struct {
+    body: []const u8,
+    cursor: ?u128 = null,
+    status: std.http.Status = .ok,
+    raw_http: bool = false,
+};
+
 fn serve_events_query(
     listener: *std.Io.net.Server,
     io: std.Io,
-    pages: *const [2][]const u8,
+    replies: []const EventsQueryReply,
 ) !void {
-    for (pages, 0..) |page, index| {
+    for (replies) |reply| {
         const connection = try listener.accept(io);
         defer connection.close(io);
         var input: [4096]u8 = undefined;
@@ -851,15 +1011,21 @@ fn serve_events_query(
         const tenant = object.get("ExpressionAttributeValues").?.object.get(":tenant").?;
         try std.testing.expectEqualStrings("tenant-a", tenant.object.get("S").?.string);
         const start = object.get("ExclusiveStartKey");
-        if (index == 0) {
-            try std.testing.expectEqual(null, start);
-        } else {
+        if (reply.cursor) |cursor| {
             const id = start.?.object.get("event_id").?.object.get("S").?.string;
-            try std.testing.expectEqual(1, try seat.canonical_uuid(id));
+            try std.testing.expectEqual(cursor, try seat.canonical_uuid(id));
+        } else {
+            try std.testing.expectEqual(null, start);
         }
-        try request.respond(page, .{
-            .keep_alive = false,
-            .extra_headers = &.{.{ .name = "Content-Type", .value = "application/x-amz-json-1.0" }},
-        });
+        if (reply.raw_http) {
+            try writer.interface.writeAll(reply.body);
+            try writer.interface.flush();
+        } else {
+            try request.respond(reply.body, .{
+                .status = reply.status,
+                .keep_alive = false,
+                .extra_headers = &.{.{ .name = "Content-Type", .value = "application/x-amz-json-1.0" }},
+            });
+        }
     }
 }

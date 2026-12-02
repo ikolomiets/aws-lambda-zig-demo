@@ -78,9 +78,10 @@ to `global`; consumers requiring one sequence share both binding components. See
 - An AWS profile with permission to create Lambda, IAM, and CloudFormation
   resources.
 
-The AWS SDK is pinned to upstream
-[`cloudboss/aws-sdk-zig` revision `993c5a06`](https://github.com/cloudboss/aws-sdk-zig/commit/993c5a06d72cd437a5d517db3f20b6be4e743c1f),
-which ports the SDK to Zig 0.17.0 and retains modeled AWS JSON error parsing.
+The AWS SDK is pinned to
+[`ikolomiets/aws-sdk-zig` revision `5b61c4a8`](https://github.com/ikolomiets/aws-sdk-zig/commit/5b61c4a8fdc6d2399383f1d6570a2c6e3ddde742)
+on `agent/http-transport-failure-diagnostics`. The SDK supports Zig 0.17.0,
+modeled AWS JSON error parsing, and diagnostics for buffered HTTP transport failures.
 The Lambda runtime is pinned to
 [`ikolomiets/aws-lambda-zig` revision `1ad4902b`](https://github.com/ikolomiets/aws-lambda-zig/commit/1ad4902b5a9010612f73cb04f09c7079c830ce80)
 on `sqs-event-source-mapping-zig-0-17`.
@@ -89,14 +90,13 @@ Local runtime forks must also support the selected Zig 0.17.x compiler. The stan
 checks the low-worker scheduling defect addressed by the processor's library
 override; see its current results and workaround prerequisites.
 
-The pinned `deatil/zig-paseto` 1.2.5 and its transitive `zig-rsa` dependency
-declare a minimum of Zig 0.17.0. This project tests its v4.public integration
-and v4.local compatibility with Zig 0.17.1; the full upstream API and test suite
-are outside that scope.
-The v4.public path uses the standard library's Ed25519 implementation.
-Both dependency revisions and content hashes are pinned, adding the upstream
-RSA package to the dependency maintenance and supply-chain review scope without
-adding RSA work to v4.public requests.
+The PASETO package is pinned to
+[`ikolomiets/zig-paseto` revision `0e2bd6a0`](https://github.com/ikolomiets/zig-paseto/commit/0e2bd6a07ded13c4d13c2b3c3a8a93ab3d761684)
+on `main` (version 1.2.8, minimum Zig 0.17.0). Its manifest pins revisions and
+content hashes for `zig-rsa` and `zpem`. This project needs those transitive
+dependencies solely for Zig package resolution. This project tests v4.public
+integration and v4.local compatibility with Zig 0.17.1. Both paths use Zig's
+standard-library cryptography, including Ed25519 for v4.public.
 
 The deployment docs use:
 

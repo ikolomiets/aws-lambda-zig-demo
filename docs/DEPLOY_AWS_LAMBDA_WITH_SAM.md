@@ -2922,7 +2922,9 @@ conflicts:
 ```text
 fields @timestamp, component, operation_id, sqs_message_id, lambda_request_id,
        stage, outcome, reason, service_code, service_http_status,
-       service_request_id, transport_error, diagnostic_code
+       service_request_id, transport_error, transport_phase, transport_cause,
+       transport_attempt, transport_elapsed_ms, transport_connection_reused,
+       diagnostic_code
 | filter schema_version = 1 and (level = "ERROR" or outcome = "retry")
 | sort @timestamp asc
 ```
@@ -2935,6 +2937,9 @@ an authenticated Operation query to establish the terminal Result. Native
 completion's `acknowledged_conflict` leaves the saved Result unknown; seat
 completion's `winner_observed` describes a validated durable winner. Service
 records preserve safe code/status/request ID without including AWS error text.
+For Seat Event listing, filter `stage = "events_query"` to compare transport
+attempts with the final SQS retry summary using the Lambda request and SQS
+message IDs. The attempt counter starts at one for each DynamoDB Query page.
 These are manual investigation queries, with no metrics, alarms or deployment
 verification automation.
 
