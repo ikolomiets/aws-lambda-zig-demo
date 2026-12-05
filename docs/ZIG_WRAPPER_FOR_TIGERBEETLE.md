@@ -5,10 +5,9 @@ replay and public Results. This reference owns native ABI, client packaging and 
 
 ## Purpose
 
-`src/tigerbeetle.zig` is the synchronous Zig boundary around the versioned TigerBeetle C client
-package fetched from a GitHub Release asset.
+`src/tigerbeetle.zig` is the synchronous Zig boundary around the official TigerBeetle C client.
 It exposes only the account and transfer operations needed by this application and keeps the C
-client, packets, callbacks, and temporary result pointers private.
+client, batches, callbacks, and temporary result pointers private.
 
 ```text
 application
@@ -28,71 +27,26 @@ counter, or concurrent-shutdown machinery.
 
 ## Build boundary
 
-`build.zig` resolves the `tigerbeetle_c_artifacts` Zig package dependency, translates
-`include/tb_client.h`, and links the matching archive through `add_tigerbeetle_c_module`. The
-translated declarations are imported privately as `tigerbeetle_c`; application code imports the
-wrapper module as `tigerbeetle`.
-
-The release package and its header/archive contents are one versioned unit:
-
-```text
-tigerbeetle_c_artifacts/include/tb_client.h
-tigerbeetle_c_artifacts/lib/aarch64-macos/libtb_client.a
-tigerbeetle_c_artifacts/lib/aarch64-linux-gnu.2.27/libtb_client.a
-```
-
-The current immutable release asset is:
+`build.zig.zon` pins TigerBeetle's official 0.18.0 Rust package as `tigerbeetle_client`. Zig
+translates the C header and links the static archive for the target. The build uses the prebuilt C
+assets directly and requires only the repository's Zig toolchain for this dependency. Application
+code imports the Zig wrapper as `tigerbeetle`.
+[TigerBeetle 0.18.0 release](https://github.com/tigerbeetle/tigerbeetle/releases/tag/0.18.0)
 
 ```text
-https://github.com/ikolomiets/aws-lambda-zig-demo/releases/download/tigerbeetle-c-97c7a8ef385270ebe0e1b75959d3d21d134629df-pr3695-dde119796197d30e73cfc706cc18f58efee78735-pr3914-ce5d8f5ff585b0d3505a0f69946473fa2138b220/tigerbeetle-c-97c7a8ef385270ebe0e1b75959d3d21d134629df-pr3695-dde119796197d30e73cfc706cc18f58efee78735-pr3914-ce5d8f5ff585b0d3505a0f69946473fa2138b220.tar.gz
+tigerbeetle-0.18.0/assets/tb_client.h
+tigerbeetle-0.18.0/assets/lib/aarch64-macos/libtb_client.a
+tigerbeetle-0.18.0/assets/lib/aarch64-linux-gnu.2.27/libtb_client.a
 ```
 
-The release tag and asset identify the base and both patch heads. The verified tarball SHA-256 is
-`5b64418ebdb3deb54b99c4374a916a869ced0b5bd8ace4dfa0a60c0cb5acd08b` and its size is 540,991 bytes.
-The Zig package content hash is
-`tigerbeetle_c_artifacts-65535.0.0+g97c7a8ef3.pr3695-fTLGi0aNGQC3xlGJoqTt6DVm9fZPGoBrSKcdqoZZgjNd`.
-The root `build.zig.zon` records this hash with the URL. The package uses the Zig 0.16-compatible
-version field `65535.0.0+g97c7a8ef3.pr3695`; the full requested provenance identifier
-`65535.0.0+g97c7a8ef3.pr3695.gdde119796.pr3914.gce5d8f5ff` is retained in the release tag and
-`PROVENANCE.md` because Zig 0.16 rejects version fields longer than 32 bytes. Do not mix a header
-and archive from different TigerBeetle revisions or replace a release asset in place.
+The macOS archive uses kqueue. The Linux archive uses epoll and targets glibc 2.27 or later.
+Lambda links that archive into the ARM64 processor bootstrap and uses the Amazon Linux 2023
+glibc 2.34 runtime. An ARM64 glibc Linux development host uses the same Linux archive.
 
-The package records these payload checksums in `SHA256SUMS`:
-
-```text
-include/tb_client.h                                      3ad1dd26fb67f3c89c971072cf22ad4a833971f6a40947ca562db2685587964d
-lib/aarch64-linux-gnu.2.27/libtb_client.a                 66dc4532b426d52b5305f223d2a0206b4947822d1ce1eb8a69acc03c3467b142
-lib/aarch64-macos/libtb_client.a                          3cd3c36a86a7b3d1eb935482c753924eb8d7a8d2d25e7e65827bede0a7d82a3c
-LICENSE                                                    0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594
-```
-
-The Linux archive is built for `aarch64-linux-gnu.2.27` and registers nonblocking sockets,
-timerfds, and eventfds with TigerBeetle's epoll backend. The macOS archive targets
-`aarch64-macos` and uses the Darwin backend. The Linux client decodes raw syscall results with
-`std.os.linux.E.init`, avoiding libc-aware errno decoding in the glibc-linked client.
-
-`PROVENANCE.md` records the exact upstream commits, nine-file PR review, manually resolved
-initialization-error mapping, patched source-tree hash, Zig compiler and SDK shim, build command,
-targets, CPU features, and payload checksums. It is part of the package and is verified with the
-same immutable release asset.
-
-On a clean machine, fetch dependencies before building:
-
-```sh
-zig build --fetch=all
-zig build test
-```
-
-Zig stores the verified package in its global cache. Subsequent builds are offline as long as the
-cache entry remains available; no local `vendor/tigerbeetle` directory or custom download step is
-required. `SHA256SUMS` and `PROVENANCE.md` inside the package provide an independent artifact
-check and record the pinned TigerBeetle source commit, compiler, targets, and build mode.
-
-To upgrade the client, build and verify a new complete header/archive set, update the package
-version, provenance, and `SHA256SUMS`, preserve the package fingerprint, and publish a new
-immutable release tag and asset. Run `zig fetch --save-exact=tigerbeetle_c_artifacts` with the new
-release URL, then run all offline ABI/wrapper tests and the ARM64 Lambda build. Never mutate an
-existing release asset.
+`zig build --fetch` verifies and provisions the package using the content hash in
+[`build.zig.zon`](../build.zig.zon). The published crate has SHA-256
+`794530c5c79395dad7aa5877b462cee718e5a0ae0f9c969000cb17edb12a1d26`.
+[Crate release checksum](https://index.crates.io/ti/ge/tigerbeetle)
 
 ## Public API
 
@@ -181,8 +135,9 @@ pub const Error = error{
 The error layers remain distinct:
 
 - `tb_client_init` statuses become initialization errors.
-- Immediate `tb_client_submit` failure becomes `ClientInvalid`.
-- Packet statuses become client/session/transport errors.
+- `tb_client_submit` maps a closed handle to `ClientClosed` and an uninitialized handle
+  to `ClientInvalid`.
+- Batch statuses become client/session/transport errors.
 - `MalformedResult` means the callback violated the wrapper's pointer, byte-size, or result-count
   bounds.
 - `CreateAccountResult.status` and `CreateTransferResult.status` remain operation results; the
@@ -195,12 +150,8 @@ heap-allocates the wrapper and returns `*Client`. It records both the wrapper an
 addresses and asserts them before initialization returns, before submission, and during
 deinitialization.
 
-The cluster ID is encoded explicitly as 16 little-endian bytes before either native initializer is
-called. Address length and packet byte length are checked before conversion to the C API's `u32`
-fields.
-
-The private `Client.create_echo` constructor uses `tb_client_init_echo` only for in-module tests. No
-echo mode or C declarations are exposed by the public API.
+The wrapper encodes the cluster ID as 16 little-endian bytes before calling `tb_client_init`.
+It checks the address length and batch byte length before conversion to the C API's `u32` fields.
 
 ## Pinned request lifetime
 
@@ -217,18 +168,18 @@ const Request = struct {
     result_element_size: usize,
     result_size: usize = 0,
     callback_error: ?Error = null,
-    packet: c.tb_packet_t,
+    batch: c.tb_batch_t,
     pinned_request_address: usize,
-    pinned_packet_address: usize,
+    pinned_batch_address: usize,
 };
 ```
 
-The packet is submitted only after the request has reached its final stack address. The request
-stores that address and the address of its packet; both are asserted again in the native callback.
+The wrapper submits the batch once the request reaches its final stack address. The request
+stores its own address and the address of its batch. The native callback asserts both.
 The request remains in scope until callback completion, so neither object moves while native code
 can refer to it.
 
-Empty inputs return zero before constructing or submitting a packet.
+Empty inputs return zero before constructing or submitting a batch.
 
 ## Callback and `std.Io.Event`
 
@@ -248,23 +199,22 @@ an acquire-load before returning or reusing any memory. The short handshake spin
 like native completion itself, it requires the callback thread to make progress.
 
 No callback code touches the request after that store. The pinned native client relinquishes the
-packet before invoking the callback and does not touch it afterward. Client destruction joins the
+batch before invoking the callback and does not touch it afterward. Client destruction joins the
 native thread. Calls and destruction remain serialized by the application owner.
 
-Immediate `TB_CLIENT_INVALID` submission does not acquire packet ownership or schedule a callback.
-The pinned `ClientInterface.submit` checks the magic number and live context before calling the
-submission vtable. The wrapper returns that ordinary error without waiting. Offline native tests
-exercise a closed handle; the injected submission seam also proves output reuse after this error.
+An immediate `TB_CLIENT_CLOSED` or `TB_CLIENT_NOT_INITIALIZED` status leaves ownership of the
+batch with the caller. The wrapper returns the error without waiting for a callback. Offline tests
+exercise a closed native handle and verify output reuse after an injected submit error.
 
 ## Result validation and ownership
 
-After completion ownership ends, the caller maps the packet status, returns any callback
+After completion ownership ends, the caller maps the batch status, returns any callback
 validation error, and validates the populated count. Creation replies must contain exactly one
 result per input; lookup counts may be zero through input count. Extra output capacity never
 permits an oversized native reply. The returned count does not change allocation ownership.
 
 The current native full batch is 8,189 events. The wrapper checks the ABI u32 byte bound and lets
-the native client report its stricter `TB_PACKET_TOO_MUCH_DATA` status. Typed outputs preserve
+the native client report its stricter `TB_BATCH_TOO_MUCH_DATA` status. Typed outputs preserve
 alignment; malformed native byte lengths, nonzero-length null pointers and misaligned source
 addresses return `MalformedResult` without unsafe typed pointer conversion.
 
@@ -315,13 +265,13 @@ positions and completed replies by ID; each requested ID needs zero or exactly i
 of field-identical Accounts. Validation precedes routing into original positions and aliases. No
 prelookup, deduplication, extra native request or bytewise padding comparison is used.
 
-All typed workspace allocations finish before native effects, and packets reuse the same borrowed
+All typed workspace allocations finish before native effects, and batches reuse the same borrowed
 buffers after results are copied. A request error or malformed reply stops subsequent native calls;
 earlier facts survive and fully determined Operations remain publishable. The ten-record invocation
 bound needs at most three native calls and one Completion send.
 
 After execution finishes or stops, publication skips unfinished Operations and sends terminal
-Results in received order. Its ten-Result and byte bounds are independent of native packet and
+Results in received order. Its ten-Result and byte bounds are independent of native batch and
 invocation capacities. Only a successful serial send clears its represented source retries; the
 first failed/ambiguous send stops publication and leaves that message and later work retryable.
 Redelivery rebuilds from the unchanged Body, with original chains, IDs, timeout intervals and
@@ -337,9 +287,9 @@ helpers and private `tigerbeetle_c` constants without exposing either in the pub
 covers:
 
 - zero and non-symmetric little-endian cluster IDs;
-- every documented init, client, and packet status plus unknown-status fallbacks;
+- every documented init, client, and batch status plus unknown-status fallbacks;
 - empty inputs for all public operations;
-- a native echo submission with byte-for-byte result comparison;
+- byte-for-byte result comparison and full-size batch handling using the submission fixture;
 - completion before waiting;
 - null, oversized, and element-misaligned callback results;
 - exact creation counts, allocation failure, allocation-free reuse and original-allocation cleanup;
@@ -356,9 +306,9 @@ zig build test-tigerbeetle-wrapper-linux
 zig build test
 ```
 
-`test-tigerbeetle-wrapper-linux` compiles, but does not run, the wrapper tests for glibc ARM64
-Linux while linking the vendored Lambda archive. `zig build test` includes the host wrapper suite
-and needs no live TigerBeetle cluster.
+`test-tigerbeetle-wrapper-linux` and `test-tigerbeetle-c-abi-linux` compile the tests for ARM64
+glibc Linux using the Lambda archive. `zig build test` runs the wrapper suite and native C ABI
+lifecycle test on the host without a live TigerBeetle cluster.
 
 ## Live integration tests
 
@@ -380,12 +330,11 @@ ownership marker; never set that marker for an arbitrary existing service:
 bash tests/tigerbeetle_isolated_test.sh /absolute/path/to/verified/tigerbeetle <verified-server-sha256>
 ```
 
-Build the server from commit `97c7a8ef385270ebe0e1b75959d3d21d134629df` with its pinned Zig 0.14.1
-compiler and `--release=safe`; verify the checkout before computing the binary checksum. The
-runner checks that checksum, the expected version string, and the actual client package's
-provenance and payload checksums. It uses loopback port 33171 and fails if its child cannot own it.
-The client remains the pinned patched tree `e9bb4085cb18500e37df9714b3eea1cc3f7b6d4e` described
-above. Any identity mismatch requires investigation; do not substitute a newer server or client.
+Verify the platform ZIP against the official release digest, then extract it and compute the
+server binary's SHA-256 for the runner. The runner checks the binary checksum and requires version
+`0.18.0+ae0bcbc`. It starts a development replica on loopback port 33171. Zig resolves the same
+pinned client used by the main build.
+[TigerBeetle 0.18.0 server downloads](https://github.com/tigerbeetle/tigerbeetle/releases/tag/0.18.0)
 
 The suite uses fresh random ID namespaces with stable offsets within each test, ledger 7101 and its
 own account pairs. No operator account is used. Baseline creation, singleton replay, sparse lookup, a posted
@@ -422,8 +371,8 @@ only its own temporary cluster rather than attempting record deletion.
 
 ## Sources of truth
 
-- Generated C API: `include/tb_client.h` in the pinned `tigerbeetle_c_artifacts` package
-- Artifact provenance: `PROVENANCE.md` and `SHA256SUMS` in that package
+- Generated C API in `assets/tb_client.h` from the pinned `tigerbeetle_client` package
+- Client archive version and content hash in [`build.zig.zon`](../build.zig.zon)
 - TigerBeetle request behavior: `docs/coding/requests.md` in the pinned TigerBeetle documentation
 - Linked-event behavior: `docs/coding/linked-events.md` in the pinned TigerBeetle documentation
 - Account creation: `docs/reference/requests/create_accounts.md` in the pinned documentation

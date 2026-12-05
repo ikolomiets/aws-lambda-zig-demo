@@ -70,7 +70,8 @@ staged content. Hooks are optional and bypassable; CI runs the full gate.
 Use an ARM64 macOS or ARM64 glibc Linux host, Zig **0.17.x** (minimum **0.17.0**;
 validated with **0.17.1**), Bash (tested with **3.2 and 5.3**), `jq`, `find`,
 and Git. Validation tooling and the privacy scanner use shell scripts.
-The native TigerBeetle archive in the pinned packages targets glibc 2.27 or newer.
+The official TigerBeetle 0.18.0 package provides the macOS ARM64 archive and the Linux ARM64
+archive for glibc 2.27 or newer.
 
 Provision every pinned dependency from [build.zig.zon](../../build.zig.zon),
 including transitive packages, before checking. Provisioning is a separate step
@@ -115,7 +116,7 @@ deployment checks below have additional prerequisites and distinct evidence scop
 | `zig build test-seat-processors` | Composed seat submission and completion tests with mocked external effects |
 | `zig build test-tigerbeetle-processor` | Processor parsing and invocation tests |
 | `zig build test-tigerbeetle-wrapper` | Offline wrapper tests |
-| `zig build test-tigerbeetle-c-abi` | Native C ABI smoke test on Apple Silicon macOS |
+| `zig build test-tigerbeetle-c-abi` | Native C ABI lifecycle smoke test on ARM64 macOS or glibc Linux. Also runs in the aggregate offline suite. |
 | `zig build test-tigerbeetle-c-abi-linux test-tigerbeetle-wrapper-linux` | Compile ARM64 glibc Linux ABI and wrapper tests; does not execute them |
 | `TIGERBEETLE_ADDRESSES=127.0.0.1:3000 zig build test-tigerbeetle` | Live native integration tests against the separately authorized local development replica; establishes no AWS behavior |
 | `zig build --release -Darch=arm` | Stripped ARM64 Lambda bootstraps in `safe` mode and host CLI tools; uses a compatible patched library at `../zig/lib` for the TigerBeetle processor and the bundled library for other targets. Building does not refresh zip packages; use the [packaging procedure](../DEPLOY_AWS_LAMBDA_WITH_SAM.md#2-build-and-package-the-zig-lambdas) when deployable packages are requested. |

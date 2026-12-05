@@ -118,8 +118,8 @@ comptime {
     assert(@sizeOf(u128) == 16);
     assert(@sizeOf(c.tb_client_t) == 32);
     assert(@alignOf(c.tb_client_t) == 8);
-    assert(@sizeOf(c.tb_packet_t) == 88);
-    assert(@alignOf(c.tb_packet_t) == 8);
+    assert(@sizeOf(c.tb_batch_t) == 88);
+    assert(@alignOf(c.tb_batch_t) == 8);
     assert(@sizeOf(Account) == 128);
     assert(@sizeOf(Transfer) == 128);
     assert(@sizeOf(CreateAccountResult) == 16);
@@ -130,7 +130,7 @@ comptime {
     assert(c.TB_OPERATION_LOOKUP_ACCOUNTS <= std.math.maxInt(u8));
     assert(c.TB_OPERATION_CREATE_ACCOUNTS <= std.math.maxInt(u8));
     assert(c.TB_OPERATION_CREATE_TRANSFERS <= std.math.maxInt(u8));
-    assert(c.TB_PACKET_INVALID_DATA_SIZE <= std.math.maxInt(u8));
+    assert(c.TB_BATCH_INVALID_DATA_SIZE <= std.math.maxInt(u8));
 }
 
 /// A synchronous, single-caller wrapper around the TigerBeetle C client.
@@ -154,7 +154,37 @@ pub const Client = struct {
         cluster_id: u128,
         addresses: []const u8,
     ) Error!*Self {
-        return create_internal(allocator, io, cluster_id, addresses, .standard);
+        if (addresses.len > std.math.maxInt(u32)) {
+            return error.AddressLimitExceeded;
+        }
+
+        const client = try allocator.create(Self);
+        errdefer allocator.destroy(client);
+
+        client.* = .{
+            .allocator = allocator,
+            .io = io,
+            .raw = undefined,
+            .pinned_client_address = @intFromPtr(client),
+            .pinned_raw_address = @intFromPtr(&client.raw),
+            .initialized = false,
+        };
+        client.assert_pinned();
+
+        const cluster_id_le = encode_u128_le(cluster_id);
+        const address_size: u32 = @intCast(addresses.len);
+        try check_init_status(c.tb_client_init(
+            &client.raw,
+            &cluster_id_le,
+            @ptrCast(addresses.ptr),
+            address_size,
+            client.pinned_client_address,
+            on_completion,
+        ));
+
+        client.initialized = true;
+        client.assert_pinned();
+        return client;
     }
 
     pub fn destroy(client: *Self) void {
@@ -214,67 +244,6 @@ pub const Client = struct {
         );
     }
 
-    fn create_echo(
-        allocator: std.mem.Allocator,
-        io: std.Io,
-        cluster_id: u128,
-        addresses: []const u8,
-    ) Error!*Self {
-        return create_internal(allocator, io, cluster_id, addresses, .echo);
-    }
-
-    fn create_internal(
-        allocator: std.mem.Allocator,
-        io: std.Io,
-        cluster_id: u128,
-        addresses: []const u8,
-        init_kind: InitKind,
-    ) Error!*Self {
-        if (addresses.len > std.math.maxInt(u32)) {
-            return error.AddressLimitExceeded;
-        }
-
-        const client = try allocator.create(Self);
-        errdefer allocator.destroy(client);
-
-        client.* = .{
-            .allocator = allocator,
-            .io = io,
-            .raw = undefined,
-            .pinned_client_address = @intFromPtr(client),
-            .pinned_raw_address = @intFromPtr(&client.raw),
-            .initialized = false,
-        };
-        client.assert_pinned();
-
-        const cluster_id_le = encode_u128_le(cluster_id);
-        const address_size: u32 = @intCast(addresses.len);
-        const completion_context = client.pinned_client_address;
-        const status = switch (init_kind) {
-            .standard => c.tb_client_init(
-                &client.raw,
-                &cluster_id_le,
-                @ptrCast(addresses.ptr),
-                address_size,
-                completion_context,
-                on_completion,
-            ),
-            .echo => c.tb_client_init_echo(
-                &client.raw,
-                &cluster_id_le,
-                @ptrCast(addresses.ptr),
-                address_size,
-                completion_context,
-                on_completion,
-            ),
-        };
-        try check_init_status(status);
-
-        client.initialized = true;
-        client.assert_pinned();
-        return client;
-    }
-
     fn submit(
         client: *Self,
         comptime Result: type,
@@ -319,14 +288,14 @@ pub const Client = struct {
             .result_buffer = std.mem.sliceAsBytes(results[0..result_count_max]),
             .result_alignment = @alignOf(Result),
             .result_element_size = @sizeOf(Result),
-            .packet = undefined,
+            .batch = undefined,
         };
         request.pin();
-        request.prepare_packet(operation, input);
+        request.prepare_batch(operation, input);
 
-        try check_client_status(submit_native(&client.raw, &request.packet));
+        try check_client_status(submit_native(&client.raw, &request.batch));
         request.wait();
-        try check_packet_status(request.packet.status);
+        try check_batch_status(request.batch.status);
 
         const result_count = try request.result_count(Result, result_count_max);
         if (operation != operation_u8(c.TB_OPERATION_LOOKUP_ACCOUNTS) and
@@ -339,7 +308,7 @@ pub const Client = struct {
         assert(client.initialized);
 
         const status = c.tb_client_deinit(&client.raw);
-        assert(status == c.TB_CLIENT_OK);
+        assert(status == c.TB_CLIENT_SUCCESS);
         client.initialized = false;
         client.assert_pinned();
     }
@@ -348,11 +317,6 @@ pub const Client = struct {
         assert(client.pinned_client_address == @intFromPtr(client));
         assert(client.pinned_raw_address == @intFromPtr(&client.raw));
     }
-};
-
-const InitKind = enum {
-    standard,
-    echo,
 };
 
 const Request = struct {
@@ -365,30 +329,30 @@ const Request = struct {
     result_element_size: usize = 1,
     result_size: usize = 0,
     callback_error: ?Error = null,
-    packet: c.tb_packet_t,
+    batch: c.tb_batch_t,
     pinned_request_address: usize = 0,
-    pinned_packet_address: usize = 0,
+    pinned_batch_address: usize = 0,
 
     fn pin(request: *Request) void {
         assert(request.pinned_request_address == 0);
-        assert(request.pinned_packet_address == 0);
+        assert(request.pinned_batch_address == 0);
 
         request.pinned_request_address = @intFromPtr(request);
-        request.pinned_packet_address = @intFromPtr(&request.packet);
+        request.pinned_batch_address = @intFromPtr(&request.batch);
         request.assert_pinned();
     }
 
-    fn prepare_packet(request: *Request, operation: u8, input: []const u8) void {
+    fn prepare_batch(request: *Request, operation: u8, input: []const u8) void {
         request.assert_pinned();
         assert(input.len > 0);
         assert(input.len <= std.math.maxInt(u32));
 
-        request.packet.user_data = request;
-        request.packet.data = @ptrCast(@constCast(input.ptr));
-        request.packet.data_size = @intCast(input.len);
-        request.packet.user_tag = 0;
-        request.packet.operation = operation;
-        request.packet.status = packet_status_u8(c.TB_PACKET_OK);
+        request.batch.user_data = request;
+        request.batch.data = input.ptr;
+        request.batch.data_size = @intCast(input.len);
+        request.batch.user_tag = 0;
+        request.batch.operation = operation;
+        request.batch.status = batch_status_u8(c.TB_BATCH_OK);
     }
 
     fn wait(request: *Request) void {
@@ -461,7 +425,7 @@ const Request = struct {
 
     fn assert_pinned(request: *const Request) void {
         assert(request.pinned_request_address == @intFromPtr(request));
-        assert(request.pinned_packet_address == @intFromPtr(&request.packet));
+        assert(request.pinned_batch_address == @intFromPtr(&request.batch));
     }
 };
 
@@ -469,20 +433,20 @@ const Request = struct {
 /// calls the application allocator because the callback executes on TigerBeetle's native thread.
 fn on_completion(
     completion_context: usize,
-    packet_c: [*c]c.tb_packet_t,
+    batch_c: [*c]c.tb_batch_t,
     _: u64,
     result_c: [*c]const u8,
     result_size: u32,
 ) callconv(.c) void {
-    assert(packet_c != null);
-    const packet: *c.tb_packet_t = packet_c;
-    assert(packet.user_data != null);
-    const user_data = packet.user_data orelse unreachable;
+    assert(batch_c != null);
+    const batch: *c.tb_batch_t = batch_c;
+    assert(batch.user_data != null);
+    const user_data = batch.user_data orelse unreachable;
     const request: *Request = @ptrCast(@alignCast(user_data));
 
     request.assert_pinned();
     assert(completion_context == request.client_address);
-    assert(packet == &request.packet);
+    assert(batch == &request.batch);
 
     const result: ?[*]const u8 = if (result_c == null) null else @ptrCast(result_c);
     request.complete(result, result_size);
@@ -502,7 +466,7 @@ fn operation_u8(operation: c_uint) u8 {
     return @intCast(operation);
 }
 
-fn packet_status_u8(status: c_uint) u8 {
+fn batch_status_u8(status: c_uint) u8 {
     assert(status <= std.math.maxInt(u8));
     return @intCast(status);
 }
@@ -522,22 +486,23 @@ fn check_init_status(status: c.TB_INIT_STATUS) Error!void {
 
 fn check_client_status(status: c.TB_CLIENT_STATUS) Error!void {
     switch (status) {
-        c.TB_CLIENT_OK => {},
-        c.TB_CLIENT_INVALID => return error.ClientInvalid,
+        c.TB_CLIENT_SUCCESS => {},
+        c.TB_CLIENT_CLOSED => return error.ClientClosed,
+        c.TB_CLIENT_NOT_INITIALIZED => return error.ClientInvalid,
         else => return error.ClientInvalid,
     }
 }
 
-fn check_packet_status(status: u8) Error!void {
+fn check_batch_status(status: u8) Error!void {
     switch (status) {
-        c.TB_PACKET_OK => {},
-        c.TB_PACKET_TOO_MUCH_DATA => return error.TooMuchData,
-        c.TB_PACKET_CLIENT_EVICTED => return error.ClientEvicted,
-        c.TB_PACKET_CLIENT_RELEASE_TOO_LOW => return error.ClientReleaseTooLow,
-        c.TB_PACKET_CLIENT_RELEASE_TOO_HIGH => return error.ClientReleaseTooHigh,
-        c.TB_PACKET_CLIENT_SHUTDOWN => return error.ClientClosed,
-        c.TB_PACKET_INVALID_OPERATION => return error.InvalidOperation,
-        c.TB_PACKET_INVALID_DATA_SIZE => return error.InvalidDataSize,
+        c.TB_BATCH_OK => {},
+        c.TB_BATCH_TOO_MUCH_DATA => return error.TooMuchData,
+        c.TB_BATCH_CLIENT_EVICTED => return error.ClientEvicted,
+        c.TB_BATCH_CLIENT_RELEASE_TOO_LOW => return error.ClientReleaseTooLow,
+        c.TB_BATCH_CLIENT_RELEASE_TOO_HIGH => return error.ClientReleaseTooHigh,
+        c.TB_BATCH_CLIENT_CLOSED => return error.ClientClosed,
+        c.TB_BATCH_INVALID_OPERATION => return error.InvalidOperation,
+        c.TB_BATCH_INVALID_DATA_SIZE => return error.InvalidDataSize,
         else => return error.MalformedResult,
     }
 }
@@ -577,42 +542,43 @@ test "all initialization statuses map to wrapper errors" {
 }
 
 test "all client statuses map to wrapper errors" {
-    try check_client_status(c.TB_CLIENT_OK);
-    try std.testing.expectError(error.ClientInvalid, check_client_status(c.TB_CLIENT_INVALID));
+    try check_client_status(c.TB_CLIENT_SUCCESS);
+    try std.testing.expectError(error.ClientClosed, check_client_status(c.TB_CLIENT_CLOSED));
+    try std.testing.expectError(error.ClientInvalid, check_client_status(c.TB_CLIENT_NOT_INITIALIZED));
     try std.testing.expectError(error.ClientInvalid, check_client_status(std.math.maxInt(c_uint)));
 }
 
-test "all packet statuses map to wrapper errors" {
-    try check_packet_status(packet_status_u8(c.TB_PACKET_OK));
+test "all batch statuses map to wrapper errors" {
+    try check_batch_status(batch_status_u8(c.TB_BATCH_OK));
     try std.testing.expectError(
         error.TooMuchData,
-        check_packet_status(packet_status_u8(c.TB_PACKET_TOO_MUCH_DATA)),
+        check_batch_status(batch_status_u8(c.TB_BATCH_TOO_MUCH_DATA)),
     );
     try std.testing.expectError(
         error.ClientEvicted,
-        check_packet_status(packet_status_u8(c.TB_PACKET_CLIENT_EVICTED)),
+        check_batch_status(batch_status_u8(c.TB_BATCH_CLIENT_EVICTED)),
     );
     try std.testing.expectError(
         error.ClientReleaseTooLow,
-        check_packet_status(packet_status_u8(c.TB_PACKET_CLIENT_RELEASE_TOO_LOW)),
+        check_batch_status(batch_status_u8(c.TB_BATCH_CLIENT_RELEASE_TOO_LOW)),
     );
     try std.testing.expectError(
         error.ClientReleaseTooHigh,
-        check_packet_status(packet_status_u8(c.TB_PACKET_CLIENT_RELEASE_TOO_HIGH)),
+        check_batch_status(batch_status_u8(c.TB_BATCH_CLIENT_RELEASE_TOO_HIGH)),
     );
     try std.testing.expectError(
         error.ClientClosed,
-        check_packet_status(packet_status_u8(c.TB_PACKET_CLIENT_SHUTDOWN)),
+        check_batch_status(batch_status_u8(c.TB_BATCH_CLIENT_CLOSED)),
     );
     try std.testing.expectError(
         error.InvalidOperation,
-        check_packet_status(packet_status_u8(c.TB_PACKET_INVALID_OPERATION)),
+        check_batch_status(batch_status_u8(c.TB_BATCH_INVALID_OPERATION)),
     );
     try std.testing.expectError(
         error.InvalidDataSize,
-        check_packet_status(packet_status_u8(c.TB_PACKET_INVALID_DATA_SIZE)),
+        check_batch_status(batch_status_u8(c.TB_BATCH_INVALID_DATA_SIZE)),
     );
-    try std.testing.expectError(error.MalformedResult, check_packet_status(std.math.maxInt(u8)));
+    try std.testing.expectError(error.MalformedResult, check_batch_status(std.math.maxInt(u8)));
 }
 
 test "linux client init maps file descriptor exhaustion to SystemResources" {
@@ -677,8 +643,8 @@ test "empty public operations borrow storage without native submission" {
     try std.testing.expectEqual(@as(usize, 0), accounts);
 }
 
-test "native echo completion copies into borrowed results" {
-    const client = try Client.create_echo(std.testing.allocator, std.testing.io, 0, "3000");
+test "completion copies into borrowed results" {
+    const client = try Client.create(std.testing.allocator, std.testing.io, 0, "3000");
     defer client.destroy();
 
     var account_a: Account = std.mem.zeroes(Account);
@@ -692,20 +658,20 @@ test "native echo completion copies into borrowed results" {
     const input = [_]Account{ account_a, account_b };
 
     var output: [5]Account = undefined;
-    const count = try client.submit(
+    const count = try client.submit_with(
         Account,
         operation_u8(c.TB_OPERATION_CREATE_ACCOUNTS),
         std.mem.sliceAsBytes(input[0..]),
         input.len,
         &output,
+        SubmitFixture.return_input,
     );
-    const echoed = output[0..count];
 
-    try std.testing.expectEqual(input.len, echoed.len);
+    try std.testing.expectEqual(input.len, count);
     try std.testing.expectEqualSlices(
         u8,
         std.mem.sliceAsBytes(input[0..]),
-        std.mem.sliceAsBytes(echoed),
+        std.mem.sliceAsBytes(output[0..count]),
     );
 }
 
@@ -715,7 +681,7 @@ test "completion may precede the uncancelable wait" {
         .io = std.testing.io,
         .client_address = 1,
         .result_buffer = &result_buffer,
-        .packet = undefined,
+        .batch = undefined,
     };
     request.pin();
 
@@ -733,7 +699,7 @@ test "callback rejects invalid result pointers and sizes" {
         .io = std.testing.io,
         .client_address = 1,
         .result_buffer = &null_buffer,
-        .packet = undefined,
+        .batch = undefined,
     };
     null_request.pin();
     null_request.complete(null, 1);
@@ -745,7 +711,7 @@ test "callback rejects invalid result pointers and sizes" {
         .io = std.testing.io,
         .client_address = 1,
         .result_buffer = &oversized_buffer,
-        .packet = undefined,
+        .batch = undefined,
     };
     oversized_request.pin();
     const oversized_source = [_]u8{ 1, 2, 3, 4, 5 };
@@ -758,7 +724,7 @@ test "callback rejects invalid result pointers and sizes" {
         .io = std.testing.io,
         .client_address = 1,
         .result_buffer = &misaligned_buffer,
-        .packet = undefined,
+        .batch = undefined,
     };
     misaligned_request.pin();
     const misaligned_source = [_]u8{ 1, 2, 3 };
@@ -770,8 +736,8 @@ test "callback rejects invalid result pointers and sizes" {
     );
 }
 
-test "echo client remains pinned through native deinitialization" {
-    const client = try Client.create_echo(
+test "client remains pinned through native deinitialization" {
+    const client = try Client.create(
         std.testing.allocator,
         std.testing.io,
         0xa1a2a3a4_b1b2c1c2_d1d2e1e2_e3e4e5e6,
@@ -800,31 +766,37 @@ test "echo client remains pinned through native deinitialization" {
 
 // This fixture is the approved C submission seam: it never acquires ownership on error.
 const SubmitFixture = struct {
-    fn invalid(_: [*c]c.tb_client_t, _: [*c]c.tb_packet_t) callconv(.c) c.TB_CLIENT_STATUS {
-        return c.TB_CLIENT_INVALID;
+    fn not_initialized(_: [*c]c.tb_client_t, _: [*c]c.tb_batch_t) callconv(.c) c.TB_CLIENT_STATUS {
+        return c.TB_CLIENT_NOT_INITIALIZED;
+    }
+
+    fn return_input(_: [*c]c.tb_client_t, batch: [*c]c.tb_batch_t) callconv(.c) c.TB_CLIENT_STATUS {
+        const request: *Request = @ptrCast(@alignCast(batch.*.user_data.?));
+        on_completion(request.client_address, batch, 0, @ptrCast(batch.*.data), batch.*.data_size);
+        return c.TB_CLIENT_SUCCESS;
     }
 
     fn reply(comptime byte_count: u32) type {
         return struct {
-            fn submit(_: [*c]c.tb_client_t, packet: [*c]c.tb_packet_t) callconv(.c) c.TB_CLIENT_STATUS {
-                const request: *Request = @ptrCast(@alignCast(packet.*.user_data.?));
+            fn submit(_: [*c]c.tb_client_t, batch: [*c]c.tb_batch_t) callconv(.c) c.TB_CLIENT_STATUS {
+                const request: *Request = @ptrCast(@alignCast(batch.*.user_data.?));
                 var source: [48]u8 align(16) = @splat(0);
-                on_completion(request.client_address, packet, 0, &source, byte_count);
+                on_completion(request.client_address, batch, 0, &source, byte_count);
                 @memset(&source, 255);
-                return c.TB_CLIENT_OK;
+                return c.TB_CLIENT_SUCCESS;
             }
         };
     }
 
-    fn empty(_: [*c]c.tb_client_t, packet: [*c]c.tb_packet_t) callconv(.c) c.TB_CLIENT_STATUS {
-        const request: *Request = @ptrCast(@alignCast(packet.*.user_data.?));
-        on_completion(request.client_address, packet, 0, null, 0);
-        return c.TB_CLIENT_OK;
+    fn empty(_: [*c]c.tb_client_t, batch: [*c]c.tb_batch_t) callconv(.c) c.TB_CLIENT_STATUS {
+        const request: *Request = @ptrCast(@alignCast(batch.*.user_data.?));
+        on_completion(request.client_address, batch, 0, null, 0);
+        return c.TB_CLIENT_SUCCESS;
     }
 };
 
 test "creation rejects an empty reply while lookup accepts missing accounts" {
-    const client = try Client.create_echo(std.testing.allocator, std.testing.io, 0, "3000");
+    const client = try Client.create(std.testing.allocator, std.testing.io, 0, "3000");
     defer client.destroy();
     const input = [_]u128{42};
     var output: [1]CreateAccountResult = undefined;
@@ -848,7 +820,7 @@ test "creation rejects an empty reply while lookup accepts missing accounts" {
 }
 
 test "immediate submit error leaves output reusable for another call and deinit" {
-    const client = try Client.create_echo(std.testing.allocator, std.testing.io, 0, "3000");
+    const client = try Client.create(std.testing.allocator, std.testing.io, 0, "3000");
     defer client.destroy();
     const input = [_]Account{std.mem.zeroes(Account)};
     var output = [_]Account{std.mem.zeroes(Account)};
@@ -859,15 +831,16 @@ test "immediate submit error leaves output reusable for another call and deinit"
         std.mem.sliceAsBytes(&input),
         1,
         &output,
-        SubmitFixture.invalid,
+        SubmitFixture.not_initialized,
     ));
     try std.testing.expectEqual(@as(u128, 99), output[0].id);
-    try std.testing.expectEqual(@as(usize, 1), try client.submit(
+    try std.testing.expectEqual(@as(usize, 1), try client.submit_with(
         Account,
         operation_u8(c.TB_OPERATION_CREATE_ACCOUNTS),
         std.mem.sliceAsBytes(&input),
         1,
         &output,
+        SubmitFixture.return_input,
     ));
     try std.testing.expectEqual(@as(u128, 0), output[0].id);
 }
@@ -890,7 +863,7 @@ test "delayed callback copies ephemeral bytes before borrowed storage can be reu
         .io = std.testing.io,
         .client_address = 1,
         .result_buffer = &output,
-        .packet = undefined,
+        .batch = undefined,
     };
     request.pin();
     const thread = try std.Thread.spawn(.{}, DelayedCompletion.run, .{&request});
@@ -910,7 +883,7 @@ test "callback rejects unaligned source without modifying borrowed output" {
         .result_buffer = &output,
         .result_alignment = 16,
         .result_element_size = 16,
-        .packet = undefined,
+        .batch = undefined,
     };
     request.pin();
     request.complete(source[1..].ptr, 16);
@@ -920,7 +893,7 @@ test "callback rejects unaligned source without modifying borrowed output" {
 }
 
 test "request path needs no allocator and preserves unused output capacity" {
-    const client = try Client.create_echo(std.testing.allocator, std.testing.io, 0, "3000");
+    const client = try Client.create(std.testing.allocator, std.testing.io, 0, "3000");
     defer client.destroy();
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     client.allocator = failing.allocator();
@@ -931,12 +904,13 @@ test "request path needs no allocator and preserves unused output capacity" {
     output[1] = std.mem.zeroes(Account);
     output[1].id = 123;
     for (0..3) |_| {
-        try std.testing.expectEqual(@as(usize, 1), try client.submit(
+        try std.testing.expectEqual(@as(usize, 1), try client.submit_with(
             Account,
             operation_u8(c.TB_OPERATION_CREATE_ACCOUNTS),
             std.mem.sliceAsBytes(&input),
             1,
             output,
+            SubmitFixture.return_input,
         ));
     }
     try std.testing.expectEqual(@as(u128, 123), output[1].id);
@@ -954,7 +928,7 @@ test "client allocation failure releases initialization ownership" {
 }
 
 test "both creation families require exact counts including zero short and excess replies" {
-    const client = try Client.create_echo(std.testing.allocator, std.testing.io, 0, "3000");
+    const client = try Client.create(std.testing.allocator, std.testing.io, 0, "3000");
     defer client.destroy();
     const input = [_]u128{ 11, 22 };
     inline for (.{ CreateAccountResult, CreateTransferResult }) |Result| {
@@ -985,21 +959,21 @@ test "both creation families require exact counts including zero short and exces
     }
 }
 
-test "native submit rejects a closed handle without acquiring the packet" {
-    const client = try Client.create_echo(std.testing.allocator, std.testing.io, 0, "3000");
+test "native submit rejects a closed handle without acquiring the batch" {
+    const client = try Client.create(std.testing.allocator, std.testing.io, 0, "3000");
     defer std.testing.allocator.destroy(client);
     client.deinit_native();
-    var packet: c.tb_packet_t = std.mem.zeroes(c.tb_packet_t);
-    packet.user_tag = 123;
-    try std.testing.expectError(error.ClientInvalid, check_client_status(
-        c.tb_client_submit(&client.raw, &packet),
+    var batch: c.tb_batch_t = std.mem.zeroes(c.tb_batch_t);
+    batch.user_tag = 123;
+    try std.testing.expectError(error.ClientClosed, check_client_status(
+        c.tb_client_submit(&client.raw, &batch),
     ));
-    try std.testing.expectEqual(@as(u64, 123), packet.user_tag);
+    try std.testing.expectEqual(@as(u16, 123), batch.user_tag);
 }
 
 test "full native batch uses bounded off-stack borrowed buffers" {
     const count = 8189;
-    const client = try Client.create_echo(std.testing.allocator, std.testing.io, 0, "3000");
+    const client = try Client.create(std.testing.allocator, std.testing.io, 0, "3000");
     defer client.destroy();
     const input = try std.testing.allocator.alloc(Account, count);
     defer std.testing.allocator.free(input);
@@ -1009,12 +983,13 @@ test "full native batch uses bounded off-stack borrowed buffers" {
     }
     const output = try std.testing.allocator.alloc(Account, count);
     defer std.testing.allocator.free(output);
-    try std.testing.expectEqual(@as(usize, count), try client.submit(
+    try std.testing.expectEqual(@as(usize, count), try client.submit_with(
         Account,
         operation_u8(c.TB_OPERATION_CREATE_ACCOUNTS),
         std.mem.sliceAsBytes(input),
         count,
         output,
+        SubmitFixture.return_input,
     ));
     try std.testing.expectEqual(@as(u128, 1), output[0].id);
     try std.testing.expectEqual(@as(u128, 8189), output[count - 1].id);

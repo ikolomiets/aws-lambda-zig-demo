@@ -4,16 +4,12 @@ set -euo pipefail
 
 repository=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 server=${1:?Usage: bash tests/tigerbeetle_isolated_test.sh /absolute/server verified-sha256}
-server_sha256=${2:?Supply the checksum of a server built from the documented intended commit}
+server_sha256=${2:?Supply the verified SHA-256 of the TigerBeetle 0.18.0 server binary}
 [[ "$server" = /* && -x "$server" ]]
 [[ "$server_sha256" =~ ^[0-9a-f]{64}$ ]]
 [[ $(shasum -a 256 "$server" | awk '{print $1}') = "$server_sha256" ]]
 version=$("$server" version)
-[[ "$version" = 'TigerBeetle version 65535.0.0+97c7a8e' ]]
-package="$repository/zig-pkg/tigerbeetle_c_artifacts-65535.0.0+g97c7a8ef3.pr3695-fTLGi0aNGQC3xlGJoqTt6DVm9fZPGoBrSKcdqoZZgjNd"
-rg -q '97c7a8ef385270ebe0e1b75959d3d21d134629df' "$package/PROVENANCE.md"
-rg -q 'e9bb4085cb18500e37df9714b3eea1cc3f7b6d4e' "$package/PROVENANCE.md"
-(cd "$package" && shasum -a 256 -c SHA256SUMS)
+[[ "$version" = 'TigerBeetle version 0.18.0+ae0bcbc' ]]
 printf '%s\nserver_sha256=%s\n' "$version" "$server_sha256"
 uname -sm
 zig version
@@ -39,7 +35,7 @@ trap 'exit 143' TERM
 
 "$server" format --cluster=0 --replica=0 --replica-count=1 "$fixture/0_0.tigerbeetle"
 port=33171
-"$server" start --addresses="127.0.0.1:$port" --cache-grid=64MiB \
+"$server" start --addresses="127.0.0.1:$port" --development \
     "$fixture/0_0.tigerbeetle" >"$fixture/server.log" 2>&1 &
 server_pid=$!
 ready=false

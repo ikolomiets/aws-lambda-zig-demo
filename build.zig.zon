@@ -32,9 +32,10 @@
     // Once all dependencies are fetched, `zig build` no longer requires
     // internet connectivity.
     .dependencies = .{
-        .tigerbeetle_c_artifacts = .{
-            .url = "https://github.com/ikolomiets/aws-lambda-zig-demo/releases/download/tigerbeetle-c-97c7a8ef385270ebe0e1b75959d3d21d134629df-pr3695-dde119796197d30e73cfc706cc18f58efee78735-pr3914-ce5d8f5ff585b0d3505a0f69946473fa2138b220/tigerbeetle-c-97c7a8ef385270ebe0e1b75959d3d21d134629df-pr3695-dde119796197d30e73cfc706cc18f58efee78735-pr3914-ce5d8f5ff585b0d3505a0f69946473fa2138b220.tar.gz",
-            .hash = "tigerbeetle_c_artifacts-65535.0.0+g97c7a8ef3.pr3695-fTLGi0aNGQC3xlGJoqTt6DVm9fZPGoBrSKcdqoZZgjNd",
+        .tigerbeetle_client = .{
+            // TigerBeetle ships these C assets together in its official Rust package.
+            .url = "https://static.crates.io/crates/tigerbeetle/tigerbeetle-0.18.0.crate",
+            .hash = "N-V-__8AABuudQAaFo9M57rCJcOV0-UmhA0-p12IGXkp8g_E",
         },
         .aws_sdk = .{
             .url = "git+https://github.com/ikolomiets/aws-sdk-zig?ref=agent/http-transport-failure-diagnostics#5b61c4a8fdc6d2399383f1d6570a2c6e3ddde742",

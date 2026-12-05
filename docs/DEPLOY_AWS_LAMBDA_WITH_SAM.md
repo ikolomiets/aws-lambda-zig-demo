@@ -148,6 +148,11 @@ The build resolves the Zig 0.17-compatible Lambda runtime pinned in
 [hostname scheduling reproducer](ZIG_0_16_HOSTNAME_CONNECT_STALL.md#standalone-deterministic-reproducer)
 documents the low-worker scheduling defect, the patch, and current checks.
 
+The processor uses the official TigerBeetle 0.18.0 client. Upgrade the replica to 0.18.0 or a
+compatible newer release before deploying this client. For a future client upgrade, update the
+release URL and Zig content hash in the manifest and the archive directory in `build.zig`, then
+rerun the native and cross-build checks. [TigerBeetle 0.18.0 compatibility](https://github.com/tigerbeetle/tigerbeetle/releases/tag/0.18.0)
+
 After [provisioning the pinned packages](agents/local-checks.md#host-and-package-prerequisites),
 run the repository check gate separately before deployment. It checks Zig
 formatting and shell syntax, then runs the offline Zig tests, 19 Lambda and
@@ -211,9 +216,8 @@ file zig-out/bin/intake/bootstrap \
   zig-out/bin/seat_reservation_completion_processor/bootstrap
 ```
 
-Inspect the TigerBeetle processor bootstrap before creating or updating any AWS resource. It must be the
-stripped ARM64 glibc executable and must contain the patched epoll client markers. The native
-client must not expose `io_uring` syscall names or diagnostic strings:
+Before deploying, check that the TigerBeetle processor bootstrap is a stripped ARM64 glibc
+executable with the epoll, eventfd, and timerfd markers and no `io_uring` markers.
 
 ```sh
 tiger_beetle_processor_bootstrap=zig-out/bin/tiger_beetle_processor/bootstrap
@@ -230,12 +234,11 @@ machine with binutils installed, inspect the loader and dynamic dependencies exp
 
 ```sh
 readelf -lW "$tiger_beetle_processor_bootstrap" | rg 'Requesting program interpreter|ld-linux-aarch64'
-readelf -dW "$tiger_beetle_processor_bootstrap" | rg 'NEEDED|libc|libm|libdl'
+readelf -dW "$tiger_beetle_processor_bootstrap" | rg 'NEEDED'
 ```
 
-The package-level check is independent of the Lambda executable: `strings` on
-`lib/aarch64-linux-gnu.2.27/libtb_client.a` must show epoll, eventfd, and timerfd markers and no
-`io_uring` marker. The macOS archive remains the Darwin/kqueue build.
+The same marker checks apply to `assets/lib/aarch64-linux-gnu.2.27/libtb_client.a` in the
+[pinned client package](ZIG_WRAPPER_FOR_TIGERBEETLE.md#build-boundary).
 
 Intake, query, native completion, and both seat processors are single-threaded, statically linked
 executables:

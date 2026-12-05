@@ -6,12 +6,12 @@ const tigerbeetle_import_name = "tigerbeetle";
 
 fn add_tigerbeetle_c_module(
     b: *std.Build,
-    tigerbeetle_c_artifacts: *std.Build.Dependency,
+    tigerbeetle_assets: std.Build.LazyPath,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.Optimize,
 ) *std.Build.Module {
     const translated_c = b.addTranslateC(.{
-        .root_source_file = tigerbeetle_c_artifacts.path("include/tb_client.h"),
+        .root_source_file = tigerbeetle_assets.path(b, "tb_client.h"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -19,9 +19,7 @@ fn add_tigerbeetle_c_module(
 
     const module = translated_c.createModule();
     std.debug.assert(module.link_libc == true);
-    module.addObjectFile(tigerbeetle_c_artifacts.path(tigerbeetle_archive_path(target.result)));
-    module.linkSystemLibrary("m", .{ .needed = true, .use_pkg_config = .no });
-    module.linkSystemLibrary("dl", .{ .needed = true, .use_pkg_config = .no });
+    module.addObjectFile(tigerbeetle_assets.path(b, tigerbeetle_archive_path(target.result)));
     return module;
 }
 
@@ -112,7 +110,8 @@ pub fn build(b: *std.Build) void {
     b.step("fmt-check", "Check formatting of project Zig sources and tests")
         .dependOn(&fmt_check.step);
 
-    const tigerbeetle_c_artifacts = b.dependency("tigerbeetle_c_artifacts", .{});
+    const tigerbeetle_assets = b.dependency("tigerbeetle_client", .{})
+        .path("tigerbeetle-0.18.0/assets");
     const lambda_arch = b.option(
         lambda.Arch,
         "arch",
@@ -231,7 +230,7 @@ pub fn build(b: *std.Build) void {
     });
     const tigerbeetle_c_lambda = add_tigerbeetle_c_module(
         b,
-        tigerbeetle_c_artifacts,
+        tigerbeetle_assets,
         tiger_beetle_processor_target,
         optimize,
     );
@@ -503,7 +502,7 @@ pub fn build(b: *std.Build) void {
     const host_sqs = host_aws_sdk.module("sqs");
     const tigerbeetle_c_host = add_tigerbeetle_c_module(
         b,
-        tigerbeetle_c_artifacts,
+        tigerbeetle_assets,
         b.graph.host,
         .debug,
     );
@@ -986,7 +985,7 @@ pub fn build(b: *std.Build) void {
     const run_queue_cli_tests = b.addRunArtifact(queue_cli_tests);
     b.step("test-queue-cli", "Run queue-cli tests").dependOn(&run_queue_cli_tests.step);
 
-    const tigerbeetle_c_abi_macos_test_mod = b.createModule(.{
+    const tigerbeetle_c_abi_host_test_mod = b.createModule(.{
         .target = b.graph.host,
         .optimize = .debug,
         .root_source_file = b.path("tests/tigerbeetle_c_abi.zig"),
@@ -994,17 +993,17 @@ pub fn build(b: *std.Build) void {
             .{ .name = tigerbeetle_c_import_name, .module = tigerbeetle_c_host },
         },
     });
-    const tigerbeetle_c_abi_macos_test = b.addTest(.{
-        .root_module = tigerbeetle_c_abi_macos_test_mod,
+    const tigerbeetle_c_abi_host_test = b.addTest(.{
+        .root_module = tigerbeetle_c_abi_host_test_mod,
     });
-    const run_tigerbeetle_c_abi_macos_test = b.addRunArtifact(
-        tigerbeetle_c_abi_macos_test,
+    const run_tigerbeetle_c_abi_host_test = b.addRunArtifact(
+        tigerbeetle_c_abi_host_test,
     );
-    const tigerbeetle_c_abi_macos_step = b.step(
+    const tigerbeetle_c_abi_host_step = b.step(
         "test-tigerbeetle-c-abi",
-        "Run the TigerBeetle C ABI smoke test on Apple Silicon macOS",
+        "Run the native TigerBeetle C ABI smoke test",
     );
-    tigerbeetle_c_abi_macos_step.dependOn(&run_tigerbeetle_c_abi_macos_test.step);
+    tigerbeetle_c_abi_host_step.dependOn(&run_tigerbeetle_c_abi_host_test.step);
 
     const tigerbeetle_tests = b.addTest(.{
         .name = tigerbeetle_import_name,
@@ -1054,7 +1053,7 @@ pub fn build(b: *std.Build) void {
     });
     const tigerbeetle_c_linux = add_tigerbeetle_c_module(
         b,
-        tigerbeetle_c_artifacts,
+        tigerbeetle_assets,
         tigerbeetle_linux_target,
         .debug,
     );
@@ -1263,6 +1262,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_persistence_cli_tests.step);
     test_step.dependOn(&run_queue_cli_tests.step);
     test_step.dependOn(&run_tigerbeetle_tests.step);
+    test_step.dependOn(&run_tigerbeetle_c_abi_host_test.step);
     const check_step = b.step("check", "Run offline and loopback runtime Zig tests");
     check_step.dependOn(test_step);
     check_step.dependOn(runtime_test_step);
