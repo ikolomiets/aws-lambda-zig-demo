@@ -19,7 +19,7 @@
 </head>
 <body>
   <div class="sheet">
-    <header>
+    <header class="panel">
       <div class="masthead">
         <div class="identity">
           <img src="./assets/mark.svg" alt="" width="40" height="40">
@@ -28,14 +28,16 @@
         <div class="session-controls">
           <dl class="session-cell" id="session" data-state="idle">
             <dt class="annotation">Session</dt>
-            <dd><span class="lamp" aria-hidden="true"></span><span id="session-state">Signed out</span></dd>
+            <dd><span class="lamp" aria-hidden="true"></span><span id="session-state" aria-live="polite">Signed out</span></dd>
           </dl>
-          <button class="button primary" id="sign-in" type="button" disabled>Sign in with GitHub</button>
-          <button class="button" id="sign-out" type="button" hidden>Sign out</button>
+          <div class="session-actions">
+            <button class="button primary" id="sign-in" type="button" disabled>Sign in with GitHub</button>
+            <button class="button primary" id="sign-out" type="button" hidden>Sign out</button>
+          </div>
         </div>
       </div>
-      <p class="session-message" id="sign-in-message" role="status">Sign in with GitHub to use the Operations console.</p>
-      <noscript><p>Enable JavaScript to sign in.</p></noscript>
+      <p class="session-message" id="sign-in-message" role="status"></p>
+      <noscript><p class="session-message">Enable JavaScript to sign in.</p></noscript>
     </header>
 
     <main>

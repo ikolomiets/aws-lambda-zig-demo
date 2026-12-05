@@ -466,6 +466,12 @@ The block may appear at the bottom of a form or within a dedicated structural he
 
 Only include metadata that represents real application information.
 
+The Session indicator uses amber for **Redirecting** and **Verifying**, and
+emerald green for **Signed in**. **Signed out** uses inactive blue. A sign-in or
+session failure shows **Signed out** in ruby red. The Session cell keeps a
+steady width as its label changes. **Sign in with GitHub** and **Sign out** share
+the primary button style and size.
+
 Form-level status indicators may summarize:
 
 - Number of modified parameters.

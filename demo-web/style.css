@@ -57,14 +57,13 @@ button, input, textarea { font: inherit; }
   display: flex;
   justify-content: space-between;
   align-items: stretch;
-  border-block: 1px solid var(--engineering);
 }
 
 .identity {
   display: flex;
   align-items: center;
   gap: 0.75rem;
-  padding-block: 0.75rem;
+  padding: 0.75rem;
 }
 
 .identity img { flex: none; }
@@ -79,6 +78,7 @@ button, input, textarea { font: inherit; }
   display: flex;
   align-items: center;
   gap: 0.75rem;
+  padding-inline-end: 0.75rem;
 }
 
 .annotation, .section-number {
@@ -89,7 +89,7 @@ button, input, textarea { font: inherit; }
 
 .session-cell {
   align-self: stretch;
-  min-inline-size: 8rem;
+  flex: none;
   display: grid;
   align-content: center;
   gap: 0.25rem;
@@ -107,9 +107,24 @@ button, input, textarea { font: inherit; }
   font: 0.8125rem/1.35 var(--mono);
 }
 
-.session-message {
-  min-block-size: 2rem;
-  padding-block: 0.5rem;
+#session-state { inline-size: 11ch; } /* Width of Redirecting in the monospace font. */
+
+.session-actions {
+  display: grid;
+  min-inline-size: 0;
+}
+
+.session-actions > .button { grid-area: 1 / 1; }
+
+.session-actions > .button[hidden] {
+  /* Keep the inactive button in the shared grid area for sizing. */
+  display: inline-flex !important;
+  visibility: hidden;
+}
+
+.session-message:not(:empty) {
+  padding: 0.5rem 0.75rem;
+  border-block-start: 1px solid var(--construction);
   color: var(--drafting);
   font: 0.75rem/1.5 var(--mono);
 }
@@ -242,6 +257,8 @@ h1 {
 [data-state="processing"] { --lamp-color: var(--processing); }
 [data-state="attention"] { --lamp-color: var(--attention); }
 [data-state="rejected"] { --lamp-color: var(--rejected); }
+.session-cell:is([data-state="redirecting"], [data-state="verifying"]) { --lamp-color: var(--attention); }
+.session-cell[data-state="attention"] { --lamp-color: var(--inactive); }
 
 .status-row {
   display: flex;
@@ -511,7 +528,7 @@ input:disabled::placeholder { opacity: 0; }
   .session-controls {
     flex: 1 1 100%;
     justify-content: space-between;
-    padding-block: 0.5rem;
+    padding: 0.5rem 0.75rem;
     border-block-start: 1px solid var(--construction);
   }
 

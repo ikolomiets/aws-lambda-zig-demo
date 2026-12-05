@@ -5,7 +5,6 @@ const callback = new URL("/", location.origin).href;
 const attemptKey = "electrit.operations.sign-in";
 const callbackFields = ["code", "state", "error"];
 const maximumAccountId = (1n << 128n) - 2n;
-const idleMessage = "Your Operations credential stays in this tab.";
 
 const signInPrompt = document.querySelector("#sign-in-prompt");
 const signInButton = document.querySelector("#sign-in");
@@ -52,10 +51,10 @@ function updateStatus(element, message, state = "idle") {
   if (element.textContent !== message) element.textContent = message;
 }
 
-function showSignIn(label, message, state = "idle") {
+function showSignIn(label, state, message = "") {
   sessionCell.dataset.state = state;
-  sessionState.textContent = label;
-  updateStatus(signInMessage, message, state);
+  if (sessionState.textContent !== label) sessionState.textContent = label;
+  if (signInMessage.textContent !== message) signInMessage.textContent = message;
 }
 
 function showAccountHelp(error) {
@@ -95,7 +94,7 @@ function renderWorkspace(focus = false) {
   if (focus) (viewingEvents ? eventsTitle : lookupTitle).focus();
 }
 
-function clearSession(message, focusSignIn = false, state = "idle") {
+function clearSession(message = "", focusSignIn = false, state = "idle") {
   clearTimeout(expiryTimer);
   session?.controller.abort();
   session = null;
@@ -108,7 +107,7 @@ function clearSession(message, focusSignIn = false, state = "idle") {
   lookupForm.reset();
   renderOperation();
   renderSession();
-  showSignIn("Signed out", message, state);
+  showSignIn("Signed out", state, message);
   if (focusSignIn) signInButton.focus();
 }
 
@@ -125,7 +124,7 @@ function base64url(bytes) {
 
 async function beginSignIn() {
   signInButton.disabled = true;
-  showSignIn("Redirecting", "Opening GitHub sign-in through Operations…", "processing");
+  showSignIn("Redirecting", "redirecting");
   try {
     sessionStorage.removeItem(attemptKey);
     const state = base64url(crypto.getRandomValues(new Uint8Array(32)));
@@ -143,7 +142,7 @@ async function beginSignIn() {
     location.assign(authorize);
   } catch {
     signInButton.disabled = false;
-    showSignIn("Signed out", "Could not start sign-in. Open this page over HTTPS with tab storage enabled.", "rejected");
+    showSignIn("Signed out", "rejected", "Could not start sign-in. Open this page over HTTPS with tab storage enabled.");
   }
 }
 
@@ -166,7 +165,7 @@ async function request(path, { method = "GET", body, token, signal } = {}) {
 }
 
 async function finishSignIn(params) {
-  showSignIn("Verifying", "Verifying your sign-in with Operations…", "processing");
+  showSignIn("Verifying", "verifying");
   redemption = new AbortController();
   const { signal } = redemption;
   try {
@@ -182,15 +181,15 @@ async function finishSignIn(params) {
     const errors = params.getAll("error");
     if (!attempt || states.length !== 1 || states[0] !== attempt.state ||
         !/^[A-Za-z0-9_-]{43}$/.test(attempt.verifier)) {
-      showSignIn("Signed out", "This return does not match a sign-in in this tab. Start again here.", "rejected");
+      showSignIn("Signed out", "rejected", "This return does not match a sign-in in this tab. Start again here.");
       return;
     }
     if (codes.length === 0 && errors.length === 1 && errors[0] === "access_denied") {
-      showSignIn("Signed out", "GitHub sign-in was declined. You can try again when ready.", "attention");
+      showSignIn("Signed out", "attention", "GitHub sign-in was declined. You can try again when ready.");
       return;
     }
     if (codes.length !== 1 || !/^[a-f0-9]{64}$/.test(codes[0]) || errors.length !== 0) {
-      showSignIn("Signed out", "The sign-in return is incomplete or invalid. Start sign-in again.", "rejected");
+      showSignIn("Signed out", "rejected", "The sign-in return is incomplete or invalid. Start sign-in again.");
       return;
     }
     const grant = await request("/auth/github/redeem", {
@@ -212,13 +211,13 @@ async function finishSignIn(params) {
     };
     if (events && attempt.view === "lookup") history.replaceState(null, "", "#lookup");
     expiryTimer = setTimeout(() => clearSession("Your session expired. Sign in again to continue.", false, "attention"), lifetime);
-    showSignIn("Signed in", "Your Operations session is ready.", "accepted");
+    showSignIn("Signed in", "accepted");
   } catch (error) {
     if (signal.aborted) return;
     const message = error.status === 410
       ? "This sign-in code expired or was already used. Start sign-in again."
       : "Could not complete sign-in with Operations. Start sign-in again.";
-    showSignIn("Signed out", message, "rejected");
+    showSignIn("Signed out", "rejected", message);
   } finally {
     redemption = null;
     if (!signal.aborted) renderSession();
@@ -293,7 +292,7 @@ async function runOperation(method) {
 }
 
 signInButton.addEventListener("click", beginSignIn);
-signOutButton.addEventListener("click", () => clearSession("You signed out of this tab.", true));
+signOutButton.addEventListener("click", () => clearSession("", true));
 window.addEventListener("hashchange", () => renderWorkspace(true));
 if (!events) {
   openLookup.addEventListener("click", (event) => {
@@ -341,10 +340,10 @@ lookupForm.addEventListener("submit", (event) => {
 
 window.addEventListener("pagehide", () => {
   redemption?.abort();
-  if (session) clearSession(idleMessage);
+  if (session) clearSession();
 });
 window.addEventListener("pageshow", (event) => {
-  if (event.persisted) clearSession(idleMessage);
+  if (event.persisted) clearSession();
 });
 
 const params = new URLSearchParams(location.search);
