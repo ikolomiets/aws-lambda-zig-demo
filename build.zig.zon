@@ -35,7 +35,7 @@
         .tigerbeetle_client = .{
             // TigerBeetle ships these C assets together in its official Rust package.
             .url = "https://static.crates.io/crates/tigerbeetle/tigerbeetle-0.18.0.crate",
-            .hash = "N-V-__8AABuudQAaFo9M57rCJcOV0-UmhA0-p12IGXkp8g_E",
+            .hash = "N-V-__8AABuudQCnFVpGKqss1llm1gJ8Y8PSkxzBI5hEgAsy",
         },
         .aws_sdk = .{
             .url = "git+https://github.com/ikolomiets/aws-sdk-zig?ref=agent/http-transport-failure-diagnostics#5b61c4a8fdc6d2399383f1d6570a2c6e3ddde742",

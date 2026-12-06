@@ -33,10 +33,13 @@ assets directly and requires only the repository's Zig toolchain for this depend
 code imports the Zig wrapper as `tigerbeetle`.
 [TigerBeetle 0.18.0 release](https://github.com/tigerbeetle/tigerbeetle/releases/tag/0.18.0)
 
+Zig strips the crate's outer directory when fetching it. These paths are relative to the fetched
+package root.
+
 ```text
-tigerbeetle-0.18.0/assets/tb_client.h
-tigerbeetle-0.18.0/assets/lib/aarch64-macos/libtb_client.a
-tigerbeetle-0.18.0/assets/lib/aarch64-linux-gnu.2.27/libtb_client.a
+assets/tb_client.h
+assets/lib/aarch64-macos/libtb_client.a
+assets/lib/aarch64-linux-gnu.2.27/libtb_client.a
 ```
 
 The macOS archive uses kqueue. The Linux archive uses epoll and targets glibc 2.27 or later.

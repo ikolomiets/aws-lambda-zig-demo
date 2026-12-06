@@ -111,7 +111,7 @@ pub fn build(b: *std.Build) void {
         .dependOn(&fmt_check.step);
 
     const tigerbeetle_assets = b.dependency("tigerbeetle_client", .{})
-        .path("tigerbeetle-0.18.0/assets");
+        .path("assets");
     const lambda_arch = b.option(
         lambda.Arch,
         "arch",
