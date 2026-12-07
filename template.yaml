@@ -496,6 +496,25 @@ Resources:
                 httpMethod: POST
                 payloadFormatVersion: "2.0"
                 uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${AuthenticationFunction.Arn}/invocations
+          /.well-known/api-catalog:
+            get:
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: http_proxy
+                httpMethod: GET
+                payloadFormatVersion: "1.0"
+                uri: !Sub
+                  - https://${SchemaDomain}/.well-known/api-catalog
+                  - SchemaDomain: !ImportValue openapi-schemas-DistributionDomainName
+            head:
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: http_proxy
+                httpMethod: HEAD
+                payloadFormatVersion: "1.0"
+                uri: !Sub
+                  - https://${SchemaDomain}/.well-known/api-catalog
+                  - SchemaDomain: !ImportValue openapi-schemas-DistributionDomainName
           /openapi.yaml:
             get:
               responses: {}

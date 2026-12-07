@@ -1,0 +1,16 @@
+{
+  "linkset": [
+    {
+      "anchor": "/.well-known/api-catalog",
+      "item": [
+        { "href": "/operations" }
+      ]
+    },
+    {
+      "anchor": "/operations",
+      "service-desc": [
+        { "href": "/openapi.yaml", "type": "application/yaml" }
+      ]
+    }
+  ]
+}

@@ -54,11 +54,11 @@ if (assert_route_integrations "$wrong_method") >/dev/null 2>&1; then
     fail_test 'incorrect route method passed route checks'
 fi
 [ "$(printf '%s\n' "$api" | grep -c 'payloadFormatVersion: "2.0"')" -eq 9 ] || fail_test 'expected nine payload 2.0 integrations'
-[ "$(printf '%s\n' "$api" | grep -c '^          /')" -eq 11 ] || fail_test 'expected eleven paths'
+[ "$(printf '%s\n' "$api" | grep -c '^          /')" -eq 12 ] || fail_test 'expected twelve paths'
 [ "$(printf '%s\n' "$api" | grep -c 'type: aws_proxy')" -eq 9 ] || fail_test 'expected nine proxy integrations'
-[ "$(printf '%s\n' "$api" | grep -Ec '^            (get|head|post|put|patch|delete|options|trace):')" -eq 13 ] ||
-    fail_test 'expected exactly thirteen route methods'
-for schema_path in /openapi.yaml '/schemas/{version}/openapi.yaml'; do
+[ "$(printf '%s\n' "$api" | grep -Ec '^            (get|head|post|put|patch|delete|options|trace):')" -eq 15 ] ||
+    fail_test 'expected exactly fifteen route methods'
+for schema_path in /.well-known/api-catalog /openapi.yaml '/schemas/{version}/openapi.yaml'; do
     schema_route="$(route_definition "$api" "$schema_path")"
     for method in get head; do
         schema_method="$(awk -v method="            $method:" '
@@ -78,6 +78,10 @@ absent "$api" 'x-amazon-apigateway-any-method'
 absent "$api" 'Auth:'
 absent "$api" 'security:'
 absent "$api" 'DefaultRouteSettings:'
+
+schema_policy="$(sed -n '/^  SchemaBucketPolicy:/,/^Outputs:/p' "$REPOSITORY_ROOT/template-openapi-schemas.yaml")"
+contains_line "$schema_policy" "              - !Sub '\${SchemaBucket.Arn}/.well-known/api-catalog'"
+[ "$(grep -Fc '.well-known' <<<"$schema_policy")" -eq 1 ] || fail_test 'unexpected catalog policy resource'
 
 template="$REPOSITORY_ROOT/template.yaml"
 template_section() {

@@ -33,11 +33,20 @@ serving the document. [Operations OpenAPI source](../schemas/operations.openapi.
 
 | Method and path | Successful response |
 | --- | --- |
+| `GET /.well-known/api-catalog` | `200` with the API catalog as `application/linkset+json; profile="https://www.rfc-editor.org/info/rfc9727"`. |
 | `GET /openapi.yaml` | `200` with the current self-contained OpenAPI document as `application/yaml`. |
 | `GET /schemas/{version}/openapi.yaml` | `200` with the document for that version as `application/yaml`. |
-| `HEAD` on either path | `200` with the document's response headers and an empty body. |
+| `HEAD` on any of these paths | `200` with the same response headers as `GET` and an empty body. |
 
-Schema routes are unauthenticated and use the Operations API origin.
+Catalog and schema routes are unauthenticated and use the Operations API origin.
+The catalog's `item` link identifies `/operations`. Find the `service-desc`
+link with `/operations` as its anchor to discover the canonical `/openapi.yaml`.
+Resolve every Linkset `anchor` and `href` against the URL used to fetch the
+catalog. The paths keep clients on the AWS-generated hostname or the root-mapped
+custom hostname they used for discovery.
+[RFC 9727](https://www.rfc-editor.org/rfc/rfc9727.html#section-4),
+[RFC 9264](https://www.rfc-editor.org/rfc/rfc9264.html#section-4.2)
+
 Each published document embeds the
 [Seat Reservation schema](../schemas/seat-reservation.schema.json)
 and resolves references within the document. An unpublished version returns
@@ -65,7 +74,7 @@ Unsupported public methods and paths receive a native gateway `404` without a ha
 with Gateway handling CORS preflights when configured. Custom domains and
 certificates are managed separately by [api-domain.sh](../api-domain.sh), with
 manual Cloudflare DNS.
-CloudFront caches schema responses according to their release policy. See the
+CloudFront caches catalog and schema responses according to the policy in the
 [schema publishing procedure](DEPLOY_AWS_LAMBDA_WITH_SAM.md#publish-the-operations-api-schema).
 
 Successful submission and query responses use `Content-Type: application/json`. Both routes return

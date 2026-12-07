@@ -8,7 +8,7 @@ fail() {
 
 usage() {
     printf '%s\n' 'Usage: ./publish-openapi-schemas.sh [--render | --force-version]' \
-        'Publish the Operations API schema using the openapi-schemas stack.' \
+        'Publish the Operations API schema and discovery catalog using the openapi-schemas stack.' \
         'Use --render to validate references and write the bundled schema to stdout without AWS.' \
         'Use --force-version to replace the published snapshot for info.version.' \
         'Select the AWS CLI profile as usual. The Region defaults to ca-central-1.'
@@ -80,6 +80,8 @@ distribution="$(jq -er '.[] | select(.OutputKey == "DistributionId") | .OutputVa
 
 current_key=openapi.yaml
 version_key="schemas/$version/openapi.yaml"
+catalog_key=.well-known/api-catalog
+current_cache_control='public, max-age=0, s-maxage=300, must-revalidate'
 put_snapshot() {
     aws s3api put-object --region "$region" --bucket "$bucket" --key "$version_key" \
         --body "$document" "$@" --content-type application/yaml \
@@ -110,16 +112,21 @@ fi
 
 aws s3api put-object --region "$region" --bucket "$bucket" --key "$current_key" \
     --body "$document" --content-type application/yaml \
-    --cache-control 'public, max-age=0, s-maxage=300, must-revalidate' >/dev/null ||
+    --cache-control "$current_cache_control" >/dev/null ||
     fail 'Could not update /openapi.yaml.'
-invalidation_paths=("/$current_key")
+aws s3api put-object --region "$region" --bucket "$bucket" --key "$catalog_key" \
+    --body "$schema_dir/api-catalog.json" \
+    --content-type 'application/linkset+json; profile="https://www.rfc-editor.org/info/rfc9727"' \
+    --cache-control "$current_cache_control" >/dev/null ||
+    fail "Could not update /$catalog_key. Rerun the publisher with the same schema version."
+invalidation_paths=("/$current_key" "/$catalog_key")
 if [[ ${1:-} == --force-version ]]; then
     invalidation_paths+=("/$version_key")
 fi
 invalidation="$(aws cloudfront create-invalidation --region "$region" --distribution-id "$distribution" \
     --paths "${invalidation_paths[@]}" --query 'Invalidation.Id' --output text)" ||
-    fail 'Could not invalidate the published schema paths.'
+    fail 'Could not invalidate the published paths.'
 [[ -n "$invalidation" && "$invalidation" != None ]] || fail 'CloudFront returned no invalidation ID.'
 aws cloudfront wait invalidation-completed --region "$region" --distribution-id "$distribution" \
-    --id "$invalidation" || fail 'CloudFront did not finish invalidating the published schema paths.'
-printf 'Published Operations API schema %s\n/%s\n/%s\n' "$version" "$current_key" "$version_key"
+    --id "$invalidation" || fail 'CloudFront did not finish invalidating the published paths.'
+printf 'Published Operations API schema %s\n/%s\n/%s\n/%s\n' "$version" "$current_key" "$version_key" "$catalog_key"

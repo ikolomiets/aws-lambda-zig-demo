@@ -329,7 +329,7 @@ Both commands should report that `template.yaml` is valid.
 - `IntakeFunction`: `AWS::Serverless::Function`
 - `QueryFunction`: `AWS::Serverless::Function`
 - `OperationsApi`: `AWS::Serverless::HttpApi` and its generated `$default` stage
-  with schema routes that import the CloudFront hostname from the
+  with catalog and schema routes that import the CloudFront hostname from the
   [schema hosting stack](#publish-the-operations-api-schema)
 - `OperationsApiAccessLogGroup`: `AWS::Logs::LogGroup` with seven-day retention,
   deleted on stack deletion or replacement
@@ -2493,37 +2493,39 @@ with stack name `openapi-schemas` in the same AWS account and Region as
 Operations. The stack exports `openapi-schemas-DistributionDomainName` for
 `template.yaml`. It creates a private, encrypted S3 bucket and a CloudFront
 distribution that uses signed origin requests to read the schema objects.
+The bucket policy also allows the distribution to read the catalog object at
+`.well-known/api-catalog`.
 Hosting can incur S3 and CloudFront usage charges. CloudFormation protects the
 export while Operations imports it. If the hosting stack is deleted after
 the import is removed, CloudFormation retains the bucket and its snapshots.
 
-The commands below target the development deployment. Set
-`OPERATIONS_API_HOST` to the custom API hostname for that deployment. Renew
-the `dev` SSO session if needed.
+The commands below target the development deployment. For the discovery
+rollout, update the schema hosting stack and publish the catalog before
+adding the API routes. Renew the `dev` SSO session if needed.
 
 ```sh
-export OPERATIONS_API_HOST=api.example.com
 aws sso login --profile dev
-./api-domain.sh verify "$OPERATIONS_API_HOST" --profile dev --region ca-central-1
 aws cloudformation deploy --profile dev --region ca-central-1 \
   --stack-name openapi-schemas --template-file template-openapi-schemas.yaml
 AWS_PROFILE=dev AWS_REGION=ca-central-1 ./publish-openapi-schemas.sh
 ```
 
 The [publisher](../publish-openapi-schemas.sh) uses Bash, `jq`, and AWS CLI v2.
-Its `--render` option validates references and emits the document without AWS.
-The document uses JSON syntax compatible with YAML 1.2 and is served as
-`application/yaml`. Publishing requires stack-output discovery, S3
-`PutObject` and `GetObject` for the schema objects, and CloudFront
-`CreateInvalidation` and `GetInvalidation`. Lambda execution permissions are
-independent of schema publishing.
+Its `--render` option validates references and emits only the bundled schema
+without AWS. The document uses JSON syntax compatible with YAML 1.2 and is
+served as `application/yaml`. Publishing requires stack-output discovery, S3
+`PutObject` for the schema and catalog objects, S3 `GetObject` for the
+versioned schema, and CloudFront `CreateInvalidation` and `GetInvalidation`.
+Lambda execution permissions are independent of schema publishing.
 
 The publisher reads the stable `MAJOR.MINOR.PATCH` version from `info.version`
 and conditionally creates `schemas/<version>/openapi.yaml`. An identical retry
 can continue. By default, a different document at the same version fails before
-the publisher updates `/openapi.yaml`. Normal publishing invalidates only
-`/openapi.yaml`. Browsers revalidate the current document on reuse. CloudFront can
-cache it for up to five minutes between invalidations.
+the publisher updates `/openapi.yaml`. After the current schema upload, the
+publisher uploads `/.well-known/api-catalog` and invalidates both URLs in one
+CloudFront request. Browsers revalidate both objects on reuse. CloudFront can
+cache them for up to five minutes between invalidations. If the catalog upload
+or invalidation fails, rerun the publisher with the same schema version.
 
 Replacing a snapshot at the same version requires the current `openapi-schemas`
 template, whose bucket policy accepts ETag-guarded writes. An older deployment
@@ -2537,18 +2539,21 @@ aws cloudformation deploy --profile dev --region ca-central-1 \
 ```
 
 The override uses the ETag of the existing snapshot to protect against concurrent
-changes to that object. It then updates the current document and invalidates
-both paths in CloudFront. If an override fails after writing the snapshot, rerun
-with `--force-version` to refresh both paths. Browsers and downstream caches may
-hold a previously downloaded snapshot for up to a year.
+changes to that object. It updates the current document and the catalog, and
+includes the versioned path in the same CloudFront invalidation. If an override
+fails after writing the snapshot, rerun with `--force-version` to refresh all
+three paths. Browsers and downstream caches may hold a previously downloaded
+snapshot for up to a year.
 [CloudFront invalidation](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/Invalidation.html)
 
-The publisher prints both schema paths after the invalidation completes.
+The publisher prints the schema and catalog paths after the invalidation completes.
 
-For the initial API rollout on an existing stack, start with the deployed
-CloudFormation template from `get-template --template-stage Original`. Add
-the schema paths from `Resources.OperationsApi.Properties.DefinitionBody` in
-`template.yaml` and keep the deployed artifact references. With
+After publishing, add the discovery routes to the existing Operations stack.
+Start with the deployed CloudFormation template from
+`get-template --template-stage Original`. Copy `GET` and `HEAD` for
+`/.well-known/api-catalog` from `Resources.OperationsApi.Properties.DefinitionBody.paths`
+in `template.yaml` and keep the deployed artifact references. Include the two
+schema paths from the same definition if the stack is missing them. With
 `create-change-set`, reuse each existing stack parameter with
 `UsePreviousValue`. Wait for the change set
 to finish creating and inspect it. Execute it only if the sole resource change
@@ -2556,22 +2561,50 @@ is an in-place modification of `OperationsApi` with
 `Replacement: False`. Wait for the stack update to finish before probing the
 public URLs.
 
-```sh
+Probe the AWS-generated origin and each root-mapped custom hostname. Set
+`OPERATIONS_API_HOST` to a custom hostname and repeat the block for each
+additional hostname. The probe follows the catalog's `service-desc` link for
+`/operations` and checks `GET` and `HEAD` on the catalog.
+
+```bash
 (
   set -eu
+  export AWS_PROFILE=dev AWS_REGION=ca-central-1 AWS_PAGER=
   schema_probe_dir="$(mktemp -d)"
   trap 'rm -rf "$schema_probe_dir"' EXIT
-  origin="https://$OPERATIONS_API_HOST"
+  aws_origin="$(aws cloudformation describe-stacks --stack-name "${STACK_NAME:-aws-lambda-zig-demo}" \
+    --query "Stacks[0].Outputs[?OutputKey=='OperationsApiUrl'].OutputValue | [0]" --output text)"
+  case "$aws_origin" in https://*) ;; *) exit 1 ;; esac
+  origins=("${aws_origin%/}")
+  if [ -n "${OPERATIONS_API_HOST:-}" ]; then
+    origins+=("https://$OPERATIONS_API_HOST")
+  fi
   version="$(jq -er '.info.version' schemas/operations.openapi.json)"
-  curl -fsS "$origin/openapi.yaml" -o "$schema_probe_dir/current"
-  curl -fsS "$origin/schemas/$version/openapi.yaml" -o "$schema_probe_dir/snapshot"
-  cmp "$schema_probe_dir/current" "$schema_probe_dir/snapshot"
-  for schema_path in /openapi.yaml "/schemas/$version/openapi.yaml"; do
-    curl -fsSI "$origin$schema_path" | grep -Ei '^content-type: application/yaml'
+  catalog_type='application/linkset+json; profile="https://www.rfc-editor.org/info/rfc9727"'
+  for origin in "${origins[@]}"; do
+    printf 'Checking %s\n' "$origin"
+    catalog_url="$origin/.well-known/api-catalog"
+    catalog_get="$(curl -fsS -o "$schema_probe_dir/catalog" -w '%{http_code} %{content_type}' "$catalog_url")"
+    [ "$catalog_get" = "200 $catalog_type" ]
+    catalog_head="$(curl -fsSI -o /dev/null -w '%{http_code} %{content_type} %{size_download}' "$catalog_url")"
+    [ "$catalog_head" = "200 $catalog_type 0" ]
+    schema_path="$(jq -er '
+      .linkset as $links
+      | ($links[] | select(.anchor == "/.well-known/api-catalog") | .item[].href) as $api
+      | select($api == "/operations")
+      | $links[] | select(.anchor == $api) | ."service-desc"[].href
+    ' "$schema_probe_dir/catalog")"
+    [ "$schema_path" = /openapi.yaml ]
+    curl -fsS "$origin$schema_path" -o "$schema_probe_dir/current"
+    [ "$(jq -er '.info.version' "$schema_probe_dir/current")" = "$version" ]
+    curl -fsS "$origin/schemas/$version/openapi.yaml" -o "$schema_probe_dir/snapshot"
+    cmp "$schema_probe_dir/current" "$schema_probe_dir/snapshot"
+    for schema_path in /openapi.yaml "/schemas/$version/openapi.yaml"; do
+      curl -fsSI "$origin$schema_path" | grep -Ei '^content-type: application/yaml'
+    done
+    http_status="$(curl -sS -o /dev/null -w '%{http_code}' "$origin/schemas/0.0.0/openapi.yaml")"
+    case "$http_status" in 403|404) ;; *) exit 1 ;; esac
   done
-  http_status="$(curl -sS -o /dev/null -w '%{http_code}' "$origin/schemas/0.0.0/openapi.yaml")"
-  case "$http_status" in 403|404) ;; *) exit 1 ;; esac
-  ./api-domain.sh verify "$OPERATIONS_API_HOST" --profile dev --region ca-central-1
 )
 ```
 

@@ -45,11 +45,13 @@ case "$service $action" in
                     --if-none-match)
                         [[ $condition_value == '*' ]]
                         case "${SCENARIO:-}" in
-                            retry|conflict|read_failure|force|force_retry|force_race|force_policy_deny)
-                                printf 'Error (PreconditionFailed)\n' >&2; exit 254 ;;
                             concurrent) printf 'Error (ConditionalRequestConflict)\n' >&2; exit 254 ;;
                             snapshot_failure) printf 'Error (AccessDenied)\n' >&2; exit 254 ;;
                         esac
+                        if [[ -e "$MOCK_DIR/snapshot" ]]; then
+                            printf 'Error (PreconditionFailed)\n' >&2
+                            exit 254
+                        fi
                         ;;
                     --if-match)
                         [[ $condition_value == '"fixture-etag"' ]]
@@ -72,6 +74,13 @@ case "$service $action" in
                 [[ "${SCENARIO:-}" != current_failure ]] || exit 254
                 cp "$body" "$MOCK_DIR/current"
                 ;;
+            .well-known/api-catalog)
+                [[ $# -eq 4 && $1 == --content-type && $3 == --cache-control ]]
+                [[ $2 == 'application/linkset+json; profile="https://www.rfc-editor.org/info/rfc9727"' ]]
+                [[ $4 == 'public, max-age=0, s-maxage=300, must-revalidate' ]]
+                [[ "${SCENARIO:-}" != catalog_failure ]] || exit 254
+                cp "$body" "$MOCK_DIR/catalog"
+                ;;
             *) exit 2 ;;
         esac
         ;;
@@ -83,7 +92,7 @@ case "$service $action" in
         printf '%s\n' '"fixture-etag"'
         ;;
     'cloudfront create-invalidation')
-        paths=/openapi.yaml
+        paths='/openapi.yaml /.well-known/api-catalog'
         case "${SCENARIO:-}" in
             force|force_retry) paths="$paths /$MOCK_VERSION_KEY" ;;
         esac
@@ -103,6 +112,8 @@ publisher=./publish-openapi-schemas.sh
 "$publisher" --render >preview
 "$publisher" --render | cmp -s preview - || fail 'render is not deterministic'
 [[ ! -e calls ]] || fail 'render called AWS'
+jq -es 'length == 1 and (.[0] | has("openapi") and (has("linkset") | not))' preview >/dev/null ||
+    fail 'render must emit only the OpenAPI document'
 jq -e '
     .components.schemas
     | .SeatReservationSubmission.properties.body."$ref" == "#/components/schemas/SeatReservationBody"
@@ -165,11 +176,24 @@ jq -e '
     and $responses.Unauthorized.content["text/plain"].schema.type == "string"
 ' preview >/dev/null || fail 'rendered OpenAPI authentication responses'
 
+assert_publication_steps() {
+    diff -u <(printf '%s\n' "$@") <(sed -En \
+        -e 's/^s3api (put|get)-object .* --key ([^ ]+) .*/\1 \2/p' \
+        -e 's/^cloudfront (create-invalidation|wait) .*/\1/p' calls) || fail 'unexpected publication sequence'
+}
+
 "$publisher" >output
 cmp -s preview snapshot && cmp -s snapshot current || fail 'published document differs from preview'
+cmp -s schemas/api-catalog.json catalog || fail 'published catalog differs from source'
+jq -es '. == [{"linkset": [
+    {"anchor": "/.well-known/api-catalog", "item": [{"href": "/operations"}]},
+    {"anchor": "/operations", "service-desc": [{"href": "/openapi.yaml", "type": "application/yaml"}]}
+]}]' catalog >/dev/null || fail 'published Linkset contract'
+assert_publication_steps "put $MOCK_VERSION_KEY" 'put openapi.yaml' 'put .well-known/api-catalog' create-invalidation wait
 grep -Fxq '/openapi.yaml' output || fail 'missing current schema path'
 grep -Fxq "/$MOCK_VERSION_KEY" output || fail 'missing versioned schema path'
-SCENARIO=retry "$publisher" >output
+grep -Fxq '/.well-known/api-catalog' output || fail 'missing catalog path'
+"$publisher" >output
 SCENARIO=concurrent "$publisher" >output
 cmp -s preview current || fail 'identical retry changed content'
 
@@ -199,12 +223,24 @@ if grep -Eq 'put-object .*--key openapi.yaml |^cloudfront ' calls; then fail 'po
 SCENARIO=force "$publisher" --force-version >output
 cmp -s preview snapshot && cmp -s snapshot current || fail 'override content differs from preview'
 grep -q 'put-object .*--if-match ' calls || fail 'override skipped the conditional write'
+assert_publication_steps "put $MOCK_VERSION_KEY" "get $MOCK_VERSION_KEY" "put $MOCK_VERSION_KEY" \
+    'put openapi.yaml' 'put .well-known/api-catalog' create-invalidation wait
 : >calls
 SCENARIO=force_retry "$publisher" --force-version >output
 if grep -q 'put-object .*--if-match ' calls; then fail 'identical override retry replaced the snapshot'; fi
 expect_failure current_failure 'Could not update'
 cmp -s preview snapshot || fail 'current failure did not preserve the version'
-if grep -q '^cloudfront ' calls; then fail 'current failure invalidated the cache'; fi
+assert_publication_steps "put $MOCK_VERSION_KEY" "get $MOCK_VERSION_KEY" 'put openapi.yaml'
+rm -f snapshot current catalog
+expect_failure catalog_failure 'Could not update /.well-known/api-catalog'
+assert_publication_steps "put $MOCK_VERSION_KEY" 'put openapi.yaml' 'put .well-known/api-catalog'
+cmp -s preview snapshot && cmp -s snapshot current || fail 'catalog failure did not preserve the schema uploads'
+[[ ! -e catalog ]] || fail 'catalog failure left a catalog object'
+: >calls
+"$publisher" >output
+assert_publication_steps "put $MOCK_VERSION_KEY" "get $MOCK_VERSION_KEY" \
+    'put openapi.yaml' 'put .well-known/api-catalog' create-invalidation wait
+cmp -s schemas/api-catalog.json catalog || fail 'retry did not publish the catalog'
 expect_failure invalidation_failure 'Could not invalidate'
 cmp -s preview current || fail 'invalidation failure did not preserve the upload'
 
