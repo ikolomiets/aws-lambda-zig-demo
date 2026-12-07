@@ -3,16 +3,11 @@
   "info": {
     "title": "Operations API",
     "version": "1.0.0",
-    "description": "Submit Seat Reservation Operations and poll for their Results."
+    "description": "Obtain Operations PASETOs through GitHub sign-in, exchange them to add Processor Grants, and submit and query Seat Reservation Operations."
   },
   "servers": [
     {
       "url": "/"
-    }
-  ],
-  "security": [
-    {
-      "PasetoBearer": []
     }
   ],
   "paths": {
@@ -20,6 +15,11 @@
       "post": {
         "operationId": "submitOperation",
         "summary": "Submit an Operation",
+        "security": [
+          {
+            "PasetoBearer": []
+          }
+        ],
         "description": "Intake persists the Operation and publishes work for asynchronous execution.\nThe processor checks the Body after Intake accepts the submission. The caller's\nserialized Body, including escaping and internal whitespace, is limited to\n4,096 bytes. The verified PASETO subject determines the tenant.\n\nIf the outcome of submission is uncertain, retry with the same UUID, tenant,\nname, and Body. A matching retry may republish pending work or return the\nexisting completed Operation.\n",
         "requestBody": {
           "required": true,
@@ -91,6 +91,11 @@
       "get": {
         "operationId": "getOperation",
         "summary": "Get the current Operation",
+        "security": [
+          {
+            "PasetoBearer": []
+          }
+        ],
         "description": "Returns the Operation only to its tenant. A cached view can briefly lag Completion.",
         "parameters": [
           {
@@ -151,6 +156,487 @@
           }
         }
       }
+    },
+    "/auth/github/exchange": {
+      "post": {
+        "operationId": "exchangeGitHubToken",
+        "summary": "Exchange a GitHub user token for an Operations PASETO",
+        "description": "Send an empty body and one Bearer token issued to the deployment's GitHub OAuth App. Operations checks the token with GitHub and issues a PASETO with the subject `github:<numeric-account-id>` and a lifetime of 28,800 seconds.",
+        "security": [
+          {
+            "GitHubBearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/IssuedPaseto"
+          },
+          "400": {
+            "$ref": "#/components/responses/AuthenticationBadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/AuthenticationUnauthorized"
+          },
+          "429": {
+            "$ref": "#/components/responses/Throttled"
+          },
+          "500": {
+            "$ref": "#/components/responses/AuthenticationInternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/AuthenticationUnavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/GatewayError"
+          }
+        }
+      }
+    },
+    "/auth/paseto/exchange": {
+      "post": {
+        "operationId": "exchangeProcessorGrants",
+        "summary": "Exchange an Operations PASETO for one with Processor Grants",
+        "description": "The input token must be valid and have absent or null Processor Grants. A token with non-null grants receives 403. The issued token preserves the verified subject and keeps the current expiration unless the request supplies an earlier one. The decoded body may be at most 4,096 bytes and the signed claims must fit within 512 bytes.",
+        "security": [
+          {
+            "PasetoBearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProcessorGrantsExchange"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/IssuedPaseto"
+          },
+          "400": {
+            "$ref": "#/components/responses/AuthenticationBadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/AuthenticationUnauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/AuthenticationDenied",
+            "description": "The input PASETO already carries non-null Processor Grants."
+          },
+          "429": {
+            "$ref": "#/components/responses/Throttled"
+          },
+          "500": {
+            "$ref": "#/components/responses/AuthenticationInternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/AuthenticationUnavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/GatewayError"
+          }
+        }
+      }
+    },
+    "/auth/github/device/start": {
+      "post": {
+        "operationId": "startGitHubDeviceSignIn",
+        "summary": "Start GitHub device sign-in",
+        "description": "Send an empty body. The deployment's GitHub OAuth App must have device flow enabled. Show the user the verification URL and user code so they can approve the app on GitHub. Retain the private device code for polling.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Instructions and polling credentials for the Pending Sign-in.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/NoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitHubDeviceSignIn"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/AuthenticationBadRequest"
+          },
+          "429": {
+            "$ref": "#/components/responses/Throttled"
+          },
+          "500": {
+            "$ref": "#/components/responses/AuthenticationInternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/AuthenticationUnavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/GatewayError"
+          }
+        }
+      }
+    },
+    "/auth/github/device/poll": {
+      "post": {
+        "operationId": "pollGitHubDeviceSignIn",
+        "summary": "Poll for GitHub device approval",
+        "description": "Send the private device code to the same Operations origin. Wait at least the returned interval before the first poll and follow the latest interval or Retry-After for subsequent polls. Stop on denial or expiration. The first successful poll consumes the code and issues an Operations PASETO for the verified GitHub account with a lifetime of 28,800 seconds. The decoded body may be at most 1,024 bytes.",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "device_code"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "device_code": {
+                    "$ref": "#/components/schemas/OperationsSignInCode"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/IssuedPaseto"
+          },
+          "202": {
+            "description": "GitHub approval is pending. Wait at least the returned interval before polling again.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/NoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error",
+                    "interval"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "string",
+                      "const": "authorization_pending"
+                    },
+                    "interval": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "description": "Minimum wait before the next poll, in seconds."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/AuthenticationBadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/AuthenticationDenied",
+            "description": "The user denied device approval on GitHub."
+          },
+          "410": {
+            "$ref": "#/components/responses/SignInGone"
+          },
+          "429": {
+            "description": "A poll arrived too early, GitHub requested a slowdown, or API Gateway throttled the request. For a Lambda slowdown, wait at least Retry-After seconds. For a gateway throttle without Retry-After, back off.",
+            "headers": {
+              "Retry-After": {
+                "description": "Present on a Lambda slowdown. Minimum wait before the next poll, in seconds.",
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "Cache-Control": {
+                "description": "Set to no-store on a Lambda slowdown.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string",
+                      "const": "slow_down"
+                    }
+                  }
+                },
+                "example": {
+                  "error": "slow_down"
+                }
+              }
+            }
+          },
+          "500": {
+            "$ref": "#/components/responses/AuthenticationInternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/AuthenticationUnavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/GatewayError"
+          }
+        }
+      }
+    },
+    "/auth/github/authorize": {
+      "get": {
+        "operationId": "authorizeGitHubBrowserSignIn",
+        "summary": "Start GitHub browser sign-in",
+        "description": "Navigate the browser to this endpoint with fresh app state and an S256 PKCE challenge. Keep the original state and the independent verifier in the initiating tab for the app callback and redemption. Browser sign-in requires a configured GitHub callback and a registered HTTPS app callback.",
+        "security": [],
+        "parameters": [
+          {
+            "name": "redirect_uri",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/RegisteredAppCallback"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "required": true,
+            "description": "Fresh app-generated state returned to the app callback.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[ -~]+$"
+            }
+          },
+          {
+            "name": "code_challenge",
+            "in": "query",
+            "required": true,
+            "description": "Unpadded base64url encoding of the SHA-256 digest of the app's PKCE verifier.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{43}$"
+            }
+          },
+          {
+            "name": "code_challenge_method",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "S256"
+            }
+          }
+        ],
+        "responses": {
+          "302": {
+            "description": "Redirect to GitHub for approval with a browser binding cookie.",
+            "headers": {
+              "Location": {
+                "required": true,
+                "description": "GitHub authorization URL with Operations-generated state and S256 challenge.",
+                "schema": {
+                  "type": "string",
+                  "format": "uri"
+                }
+              },
+              "Set-Cookie": {
+                "required": true,
+                "description": "Sets the binding cookie named `__Host-operations-github-<upstream-state>` for ten minutes with Path=/, Secure, HttpOnly, and SameSite=Lax.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/NoStore"
+              },
+              "Referrer-Policy": {
+                "$ref": "#/components/headers/NoReferrer"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/AuthenticationBadRequest"
+          },
+          "429": {
+            "$ref": "#/components/responses/Throttled"
+          },
+          "500": {
+            "$ref": "#/components/responses/AuthenticationInternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/AuthenticationUnavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/GatewayError"
+          }
+        }
+      }
+    },
+    "/auth/github/callback": {
+      "get": {
+        "operationId": "handleGitHubBrowserCallback",
+        "summary": "Handle the GitHub browser callback",
+        "description": "GitHub redirects the initiating browser here with Operations-generated state and exactly one of code or error. The browser sends the matching binding cookie. The callback must complete within ten minutes of authorization. On return to the app, validate the original app state before acting on the approval or denial.",
+        "security": [
+          {
+            "GitHubBrowserBinding": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "state",
+            "in": "query",
+            "required": true,
+            "description": "Upstream state generated by Operations and returned by GitHub.",
+            "schema": {
+              "$ref": "#/components/schemas/OperationsSignInCode"
+            }
+          },
+          {
+            "name": "code",
+            "in": "query",
+            "description": "GitHub authorization code for an approval. Required when error is absent.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024,
+              "pattern": "^[!-~]+$"
+            }
+          },
+          {
+            "name": "error",
+            "in": "query",
+            "description": "GitHub denial. Required when code is absent.",
+            "schema": {
+              "type": "string",
+              "const": "access_denied"
+            }
+          }
+        ],
+        "responses": {
+          "302": {
+            "description": "Redirect to the registered app callback after approval or denial.",
+            "headers": {
+              "Location": {
+                "required": true,
+                "description": "Registered app callback with the original app state and either a one-time Operations code or error=access_denied.",
+                "schema": {
+                  "type": "string",
+                  "format": "uri"
+                }
+              },
+              "Set-Cookie": {
+                "required": true,
+                "description": "Clears the state-bound browser binding cookie with Max-Age=0.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/NoStore"
+              },
+              "Referrer-Policy": {
+                "$ref": "#/components/headers/NoReferrer"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/AuthenticationBadRequest"
+          },
+          "410": {
+            "$ref": "#/components/responses/SignInGone"
+          },
+          "429": {
+            "$ref": "#/components/responses/Throttled"
+          },
+          "500": {
+            "$ref": "#/components/responses/AuthenticationInternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/AuthenticationUnavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/GatewayError"
+          }
+        }
+      }
+    },
+    "/auth/github/redeem": {
+      "post": {
+        "operationId": "redeemGitHubBrowserCode",
+        "summary": "Redeem the browser code for an Operations PASETO",
+        "description": "After validating the returned app state, redeem the one-time Operations code with the original registered callback URL and app PKCE verifier. The code expires 60 seconds after GitHub identity verification or at the original ten-minute sign-in deadline, whichever comes first. Successful redemption consumes the code and issues a PASETO with a lifetime of 28,800 seconds. The decoded body may be at most 4,096 bytes.",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "code",
+                  "redirect_uri",
+                  "code_verifier"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "code": {
+                    "$ref": "#/components/schemas/OperationsSignInCode"
+                  },
+                  "redirect_uri": {
+                    "$ref": "#/components/schemas/RegisteredAppCallback"
+                  },
+                  "code_verifier": {
+                    "type": "string",
+                    "description": "Original app PKCE verifier used to compute the S256 challenge.",
+                    "pattern": "^[A-Za-z0-9._~-]{43,128}$"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/IssuedPaseto"
+          },
+          "400": {
+            "$ref": "#/components/responses/AuthenticationBadRequest"
+          },
+          "410": {
+            "$ref": "#/components/responses/SignInGone"
+          },
+          "429": {
+            "$ref": "#/components/responses/Throttled"
+          },
+          "500": {
+            "$ref": "#/components/responses/AuthenticationInternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/AuthenticationUnavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/GatewayError"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -158,7 +644,36 @@
       "PasetoBearer": {
         "type": "http",
         "scheme": "bearer",
-        "bearerFormat": "PASETO v4.public"
+        "bearerFormat": "PASETO v4.public",
+        "description": "A valid Operations PASETO. The verified subject determines the Operation Tenant."
+      },
+      "GitHubBearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "GitHub OAuth App user access token",
+        "description": "A user access token issued to the deployment's configured GitHub OAuth App."
+      },
+      "GitHubBrowserBinding": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "Cookie",
+        "description": "The initiating browser sends the cookie set by the authorize redirect. Its name is `__Host-operations-github-<state>`, where state is the upstream state returned by GitHub in this callback."
+      }
+    },
+    "headers": {
+      "NoStore": {
+        "required": true,
+        "schema": {
+          "type": "string",
+          "const": "no-store"
+        }
+      },
+      "NoReferrer": {
+        "required": true,
+        "schema": {
+          "type": "string",
+          "const": "no-referrer"
+        }
       }
     },
     "responses": {
@@ -206,9 +721,248 @@
       },
       "GatewayError": {
         "description": "API Gateway rejection or integration failure. The gateway determines the response format."
+      },
+      "IssuedPaseto": {
+        "description": "An issued PASETO to use as the Bearer credential for Operation requests.",
+        "headers": {
+          "Cache-Control": {
+            "$ref": "#/components/headers/NoStore"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/IssuedPaseto"
+            }
+          }
+        }
+      },
+      "AuthenticationBadRequest": {
+        "description": "Invalid authentication input, request size, or sign-in binding.",
+        "headers": {
+          "Cache-Control": {
+            "$ref": "#/components/headers/NoStore"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/AuthenticationError"
+            },
+            "example": {
+              "error": "bad_request"
+            }
+          }
+        }
+      },
+      "AuthenticationUnauthorized": {
+        "description": "The Bearer credential is missing, ambiguous, malformed, expired, or rejected.",
+        "headers": {
+          "Cache-Control": {
+            "$ref": "#/components/headers/NoStore"
+          },
+          "WWW-Authenticate": {
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "Bearer"
+            }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/AuthenticationError"
+            },
+            "example": {
+              "error": "unauthorized"
+            }
+          }
+        }
+      },
+      "AuthenticationDenied": {
+        "description": "Authentication Lambda denied the request.",
+        "headers": {
+          "Cache-Control": {
+            "$ref": "#/components/headers/NoStore"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/AuthenticationError"
+            },
+            "example": {
+              "error": "access_denied"
+            }
+          }
+        }
+      },
+      "SignInGone": {
+        "description": "The Pending Sign-in or its code is expired or unavailable for use. Start a new sign-in if credentials are still needed.",
+        "headers": {
+          "Cache-Control": {
+            "$ref": "#/components/headers/NoStore"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/AuthenticationError"
+            },
+            "example": {
+              "error": "expired_or_consumed"
+            }
+          }
+        }
+      },
+      "AuthenticationInternalError": {
+        "description": "An authentication configuration or internal failure prevented completion.",
+        "headers": {
+          "Cache-Control": {
+            "$ref": "#/components/headers/NoStore"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/AuthenticationError"
+            },
+            "example": {
+              "error": "internal_error"
+            }
+          }
+        }
+      },
+      "AuthenticationUnavailable": {
+        "description": "An upstream service or storage operation is temporarily unavailable, or the authentication attempt exceeded its processing deadline.",
+        "headers": {
+          "Cache-Control": {
+            "$ref": "#/components/headers/NoStore"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/AuthenticationError"
+            },
+            "example": {
+              "error": "service_unavailable"
+            }
+          }
+        }
       }
     },
     "schemas": {
+      "IssuedPaseto": {
+        "type": "object",
+        "required": [
+          "access_token",
+          "token_type",
+          "expires_in"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "access_token": {
+            "type": "string",
+            "pattern": "^v4\\.public\\."
+          },
+          "token_type": {
+            "type": "string",
+            "const": "Bearer"
+          },
+          "expires_in": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Remaining whole seconds at issuance. GitHub flows issue 28,800 seconds. A Processor Grants exchange may return zero."
+          }
+        }
+      },
+      "AuthenticationError": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "error": {
+            "type": "string",
+            "enum": [
+              "bad_request",
+              "unauthorized",
+              "access_denied",
+              "expired_or_consumed",
+              "internal_error",
+              "service_unavailable"
+            ]
+          }
+        }
+      },
+      "ProcessorGrantsExchange": {
+        "type": "object",
+        "required": [
+          "processor_grants"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "processor_grants": {
+            "description": "Any JSON value, including null. The selected processor interprets this claim."
+          },
+          "exp": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Optional RFC 3339 expiration. The instant must be later than now and strictly earlier than the input token's expiration. Omission preserves the current expiration."
+          }
+        }
+      },
+      "GitHubDeviceSignIn": {
+        "type": "object",
+        "required": [
+          "device_code",
+          "user_code",
+          "verification_uri",
+          "interval",
+          "expires_in"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "device_code": {
+            "$ref": "#/components/schemas/OperationsSignInCode"
+          },
+          "user_code": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9-]{1,32}$",
+            "description": "Public code the user enters at the verification URL."
+          },
+          "verification_uri": {
+            "type": "string",
+            "format": "uri",
+            "const": "https://github.com/login/device"
+          },
+          "interval": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Minimum wait before polling, in seconds."
+          },
+          "expires_in": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Remaining sign-in lifetime, in whole seconds."
+          }
+        }
+      },
+      "OperationsSignInCode": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$",
+        "description": "A 64-character lowercase hexadecimal value generated by Operations."
+      },
+      "RegisteredAppCallback": {
+        "type": "string",
+        "format": "uri",
+        "pattern": "^[Hh][Tt][Tt][Pp][Ss]://",
+        "maxLength": 2048,
+        "description": "Exact registered HTTPS app callback URL, including any static query string."
+      },
       "OperationSubmission": {
         "oneOf": [
           {

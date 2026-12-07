@@ -12,6 +12,9 @@ export PATH="$work_dir/bin:$PATH"
 cd "$work_dir"
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+schema_version="$(jq -er '.info.version' schemas/operations.openapi.json)"
+export MOCK_VERSION_KEY="schemas/$schema_version/openapi.yaml"
+
 cat >bin/aws <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -34,7 +37,7 @@ case "$service $action" in
         key=$4 body=$6
         shift 6
         case "$key" in
-            schemas/1.0.0/openapi.yaml)
+            "$MOCK_VERSION_KEY")
                 condition=$1 condition_value=$2
                 shift 2
                 [[ $* == '--content-type application/yaml --cache-control public, max-age=31536000, immutable' ]]
@@ -73,7 +76,7 @@ case "$service $action" in
         esac
         ;;
     's3api get-object')
-        [[ $1 == --bucket && $2 == fixture-bucket && $3 == --key && $4 == schemas/1.0.0/openapi.yaml ]]
+        [[ $1 == --bucket && $2 == fixture-bucket && $3 == --key && $4 == "$MOCK_VERSION_KEY" ]]
         [[ $5 == --query && $6 == ETag && $7 == --output && $8 == text ]]
         [[ "${SCENARIO:-}" != read_failure ]] || exit 254
         cp "$MOCK_DIR/snapshot" "$9"
@@ -82,7 +85,7 @@ case "$service $action" in
     'cloudfront create-invalidation')
         paths=/openapi.yaml
         case "${SCENARIO:-}" in
-            force|force_retry) paths="$paths /schemas/1.0.0/openapi.yaml" ;;
+            force|force_retry) paths="$paths /$MOCK_VERSION_KEY" ;;
         esac
         [[ $* == "--distribution-id fixture-distribution --paths $paths --query Invalidation.Id --output text" ]]
         [[ "${SCENARIO:-}" != invalidation_failure ]] || exit 254
@@ -116,10 +119,56 @@ jq -e --slurpfile seat schemas/seat-reservation.schema.json '
     | $seat[0]."$defs" | keys | all(. as $name | $schemas | has("SeatReservation" + $name))
 ' preview >/dev/null || fail 'missing public components'
 
+jq -e '
+    (has("security") | not)
+    and (.paths | map_values(map_values(.security))) == {
+        "/operations": {"post": [{"PasetoBearer": []}]},
+        "/operations/{id}": {"get": [{"PasetoBearer": []}]},
+        "/auth/github/exchange": {"post": [{"GitHubBearer": []}]},
+        "/auth/paseto/exchange": {"post": [{"PasetoBearer": []}]},
+        "/auth/github/device/start": {"post": []},
+        "/auth/github/device/poll": {"post": []},
+        "/auth/github/authorize": {"get": []},
+        "/auth/github/callback": {"get": [{"GitHubBrowserBinding": []}]},
+        "/auth/github/redeem": {"post": []}
+    }
+    and (.components.securitySchemes | map_values(del(.description))) == {
+        "PasetoBearer": {"type": "http", "scheme": "bearer", "bearerFormat": "PASETO v4.public"},
+        "GitHubBearer": {"type": "http", "scheme": "bearer", "bearerFormat": "GitHub OAuth App user access token"},
+        "GitHubBrowserBinding": {"type": "apiKey", "in": "header", "name": "Cookie"}
+    }
+' preview >/dev/null || fail 'rendered OpenAPI route security'
+
+jq -e '
+    .paths as $paths
+    | .components.responses as $responses
+    | $paths["/auth/github/device/poll"].post.responses as $poll
+    | ([
+        $paths["/auth/github/exchange"].post,
+        $paths["/auth/paseto/exchange"].post,
+        $paths["/auth/github/device/poll"].post,
+        $paths["/auth/github/redeem"].post
+    ] | all(.responses["200"]."$ref" == "#/components/responses/IssuedPaseto"))
+    and ([$paths["/auth/github/authorize"], $paths["/auth/github/callback"]]
+        | all(.get.responses["302"]
+            | (has("content") | not)
+            and (.headers | keys) == ["Cache-Control", "Location", "Referrer-Policy", "Set-Cookie"]))
+    and $poll["202"].content["application/json"].schema.properties.error.const == "authorization_pending"
+    and $poll["429"].headers["Retry-After"].schema.minimum == 1
+    and $poll["410"]."$ref" == "#/components/responses/SignInGone"
+    and ([$paths["/auth/github/exchange"].post, $paths["/auth/paseto/exchange"].post]
+        | all(.responses["401"]."$ref" == "#/components/responses/AuthenticationUnauthorized"))
+    and ([$paths["/operations"].post, $paths["/operations/{id}"].get]
+        | all(.responses["401"]."$ref" == "#/components/responses/Unauthorized"))
+    and $responses.AuthenticationUnauthorized.headers["WWW-Authenticate"].schema.const == "Bearer"
+    and $responses.AuthenticationUnauthorized.content["application/json"].example.error == "unauthorized"
+    and $responses.Unauthorized.content["text/plain"].schema.type == "string"
+' preview >/dev/null || fail 'rendered OpenAPI authentication responses'
+
 "$publisher" >output
 cmp -s preview snapshot && cmp -s snapshot current || fail 'published document differs from preview'
 grep -Fxq '/openapi.yaml' output || fail 'missing current schema path'
-grep -Fxq '/schemas/1.0.0/openapi.yaml' output || fail 'missing versioned schema path'
+grep -Fxq "/$MOCK_VERSION_KEY" output || fail 'missing versioned schema path'
 SCENARIO=retry "$publisher" >output
 SCENARIO=concurrent "$publisher" >output
 cmp -s preview current || fail 'identical retry changed content'

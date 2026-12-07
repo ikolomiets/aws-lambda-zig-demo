@@ -2562,7 +2562,7 @@ public URLs.
   schema_probe_dir="$(mktemp -d)"
   trap 'rm -rf "$schema_probe_dir"' EXIT
   origin="https://$OPERATIONS_API_HOST"
-  version=1.0.0
+  version="$(jq -er '.info.version' schemas/operations.openapi.json)"
   curl -fsS "$origin/openapi.yaml" -o "$schema_probe_dir/current"
   curl -fsS "$origin/schemas/$version/openapi.yaml" -o "$schema_probe_dir/snapshot"
   cmp "$schema_probe_dir/current" "$schema_probe_dir/snapshot"

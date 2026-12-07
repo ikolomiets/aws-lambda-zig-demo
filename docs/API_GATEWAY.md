@@ -25,10 +25,11 @@ format 2.0. Separate deployments use separate stacks.
 | `POST /operations` | Intake | `200` with the current persisted Operation output view; execution is asynchronous. |
 | `GET /operations/{id}` | Query | `200` with the authorized Operation output view, including its Result when completed. |
 
-The [Operations OpenAPI source](../schemas/operations.openapi.json) describes
-these two routes for `SeatReservation` clients. The Operation `name` selects
-the branch for the Operation Body and Result. The server URL `/` resolves to
-the root of the origin serving the document.
+The OpenAPI document describes both Operation routes for `SeatReservation`
+clients and all seven Authentication Lambda routes, including each route's
+credential requirements. The Operation `name` selects the branch for the
+Operation Body and Result. The server URL `/` resolves to the root of the origin
+serving the document. [Operations OpenAPI source](../schemas/operations.openapi.json)
 
 | Method and path | Successful response |
 | --- | --- |
