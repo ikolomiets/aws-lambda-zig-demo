@@ -187,6 +187,7 @@ The independent privacy scanner still runs in CI and the optional commit hook.
 | `deploy.sh`, `wireguard-gateway-setup.sh`, `lambda_logs.sh`: processor names, options, and selectors | `bash tests/processor_interface_test.sh` |
 | `deploy.sh`, `template.yaml`: Operations API routes, discovery, probes, throttling, access logs, GitHub sign-in wiring, storage, permissions, and CORS | `bash tests/operations_api_test.sh` |
 | `deploy-demo-web.sh`, `template-demo-web.json`: public asset selection, S3 publishing, cache refresh, and callback request privacy | `bash tests/deploy_demo_web_test.sh` |
+| `publish-openapi-schemas.sh`, `schemas/`, `template-openapi-schemas.yaml`: public bundling, local references, conditional snapshots, S3 errors, and current URL refresh | `bash tests/publish_openapi_schemas_test.sh`, `./publish-openapi-schemas.sh --render`, and fixture-profile `sam validate --lint --template-file template-openapi-schemas.yaml --region ca-central-1` |
 | `api-domain.sh`: custom-domain parsing, certificate/domain reuse, DNS instructions, mappings, and HTTPS probes | `bash tests/api_domain_test.sh` |
 | `events.sh`: credentials, HTTP origin selection, Event commands, and polling | `bash tests/events_wrapper_test.sh` |
 | `scripts/backfill_seat_event_metadata.sh`: scan pagination, dry run, guarded writes, and reruns | `bash tests/backfill_seat_event_metadata_test.sh` |

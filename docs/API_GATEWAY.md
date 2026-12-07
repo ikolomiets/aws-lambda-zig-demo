@@ -1,9 +1,10 @@
 # Operations API Gateway specification
 
 This document specifies the public HTTP boundary for Operation submission,
-querying, and GitHub authentication, including its AWS integration.
-The [ingress ADR](adr/0008-api-gateway-operation-ingress.md) records the design
-trade-offs. The [deployment guide](DEPLOY_AWS_LAMBDA_WITH_SAM.md) owns provisioning,
+querying, authentication, and schema discovery, including its AWS integration.
+The [ingress ADR](adr/0008-api-gateway-operation-ingress.md) and
+[schema publication ADR](adr/0010-public-operations-schema.md) record the design
+decisions. The [deployment guide](DEPLOY_AWS_LAMBDA_WITH_SAM.md) owns provisioning,
 packaging, infrastructure updates, and cleanup procedures.
 
 The [Operation vocabulary](../GLOSSARY.md),
@@ -15,14 +16,37 @@ domain semantics used here.
 ## Public HTTP contract
 
 One stack-owned AWS API Gateway HTTP API exposes the common HTTPS origin in the
-`OperationsApiUrl` stack output. It uses the AWS-generated hostname, Lambda proxy
-payload format 2.0, and the `$default` stage. Paths have no stage or version prefix.
-Separate deployments use separate stacks.
+`OperationsApiUrl` stack output. It uses the AWS-generated hostname and the
+`$default` stage. Operation and authentication routes use Lambda proxy payload
+format 2.0. Separate deployments use separate stacks.
 
 | Method and path | Lambda | Successful response |
 | --- | --- | --- |
 | `POST /operations` | Intake | `200` with the current persisted Operation output view; execution is asynchronous. |
 | `GET /operations/{id}` | Query | `200` with the authorized Operation output view, including its Result when completed. |
+
+The [Operations OpenAPI source](../schemas/operations.openapi.json) describes
+these two routes for `SeatReservation` clients. The Operation `name` selects
+the branch for the Operation Body and Result. The server URL `/` resolves to
+the root of the origin serving the document.
+
+| Method and path | Successful response |
+| --- | --- |
+| `GET /openapi.yaml` | `200` with the current self-contained OpenAPI document as `application/yaml`. |
+| `GET /schemas/{version}/openapi.yaml` | `200` with the document for that version as `application/yaml`. |
+| `HEAD` on either path | `200` with the document's response headers and an empty body. |
+
+Schema routes are unauthenticated and use the Operations API origin.
+Each published document embeds the
+[Seat Reservation schema](../schemas/seat-reservation.schema.json)
+and resolves references within the document. An unpublished version returns
+an error from the schema origin.
+
+`info.version` identifies the OpenAPI document release. The two public source
+documents use patch versions for compatible corrections, minor versions for
+compatible additions, and major versions for breaking changes. Changes to
+public Body or Result definitions affect the OpenAPI document version according
+to their impact on clients. [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html)
 
 The Authentication Lambda serves seven named routes on the same origin.
 
@@ -40,9 +64,10 @@ Unsupported public methods and paths receive a native gateway `404` without a ha
 with Gateway handling CORS preflights when configured. Custom domains and
 certificates are managed separately by [api-domain.sh](../api-domain.sh), with
 manual Cloudflare DNS.
-Gateway response caching is outside the current integration.
+CloudFront caches schema responses according to their release policy. See the
+[schema publishing procedure](DEPLOY_AWS_LAMBDA_WITH_SAM.md#publish-the-operations-api-schema).
 
-Successful responses use `Content-Type: application/json`. Both routes return
+Successful submission and query responses use `Content-Type: application/json`. Both routes return
 bodyless Operation views: `id`, `tenant`, `name`, `state`, `last_updated`,
 `expires_at`, and `hash`. A `COMPLETED` view additionally contains `result`;
 a `SUBMITTED` view does not. The Result is the existing
@@ -74,7 +99,7 @@ as other malformed credentials.
 
 The complete verified `sub` claim is the sole source of Operation Tenant.
 Intake and Query treat it as an opaque identifier. Operation submission JSON cannot supply
-tenant, lifecycle metadata, hash, Result, Processor Context, Processor Grants, or internal routing.
+tenant, timestamps, hash, Result, Processor Context, Processor Grants, or internal routing.
 Intake forwards the optional signed `processor_grants` claim to the selected processor as
 an opaque JSON value. It sends an explicit null when the token omits the claim.
 Query looks up the globally keyed Operation UUID and compares the stored tenant
@@ -499,12 +524,10 @@ if (["code", "state", "error"].some((name) => params.has(name))) {
 
 ### Submission, paths, and request bodies
 
-Submission accepts the existing Operation input JSON containing `id`, `name`, and
-`body`. Name-based queue selection uses the exact `<name>Queue` environment
-mapping; unknown, reserved, or unconfigured names fail existing validation.
-The same ingress rules apply to TigerBeetle and SeatReservation Operations.
-Their Body schemas belong to the [processor reference](TIGER_BEETLE_PROCESSOR.md)
-and [seat reference](SEAT_RESERVATION.md).
+Submission accepts `id`, `name`, and `body`, with optional `state` set to
+`SUBMITTED`. Name-based queue selection uses the exact `<name>Queue` environment
+mapping. Unknown, reserved, or unconfigured names fail Intake validation.
+The selected processor validates the Body asynchronously after submission.
 
 Query extracts its UUID exclusively from the exact application path
 `/operations/{id}`. Uppercase hexadecimal is accepted and normalized in output.
@@ -587,15 +610,16 @@ republish work. The repository defines no new SDK or automatic retry policy.
 ## AWS integration and ownership
 
 [template.yaml](../template.yaml) owns `OperationsApi`, its generated default
-stage, Lambda proxy integrations, and the common URL output.
-The inline OpenAPI definition is the infrastructure routing declaration;
-the application contract is specified above.
+stage, proxy integrations, and the common URL output.
+The inline OpenAPI definition declares infrastructure routing. The standalone
+client contract describes Operation submission and query wire formats.
 
 | Resource | Contract |
 | --- | --- |
 | `IntakeApiPermission` | `lambda:InvokeFunction` for `apigateway.amazonaws.com`, scoped to the stack account and this API's `$default/POST/operations`. |
 | `QueryApiPermission` | Same service/account scope, restricted to this API's `$default/GET/operations/*`. |
 | Authentication invocation grants | One grant for each authentication method and path, scoped to this API's `$default` stage, service and account. |
+| Schema proxies | HTTP proxy integrations import `openapi-schemas-DistributionDomainName` from the same account and Region. CloudFront signs reads from the private S3 origin. |
 | `OperationsApiAccessLogGroup` | Stack-owned log destination, seven-day retention, deletion on stack deletion or replacement. |
 | `OperationsApiAccessLogPolicy` | Stack-owned service log-delivery permission, created before the API/stage and deleted with the stack or on replacement. |
 
@@ -613,9 +637,9 @@ log-delivery permissions. See the deployment guide's
 [resource contract](DEPLOY_AWS_LAMBDA_WITH_SAM.md#4-understand-what-the-template-creates)
 for operational prerequisites.
 
-Full stack deployment owns routes, permissions, throttle settings, logging, and
-outputs. `deploy.sh --dev` updates function code only. Gateway configuration
-changes require a full stack update. Stack cleanup removes the API, stage,
+The CloudFormation stack owns routes, permissions, throttle settings, logging,
+and outputs. `deploy.sh --dev` updates function code only. Gateway configuration
+changes require a stack update. Stack cleanup removes the API, stage,
 invocation grants, access-log group, delivery policy, and remaining access-log
 records. Existing Lambda application-log retention is a separate policy.
 

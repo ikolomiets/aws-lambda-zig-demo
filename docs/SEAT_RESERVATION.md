@@ -65,6 +65,18 @@ depending on local planning tickets.
 
 ## Implementation boundaries
 
+The [Seat Reservation JSON Schema](../schemas/seat-reservation.schema.json)
+defines the public `Body` and `Result` referenced by the
+[Operations OpenAPI source](../schemas/operations.openapi.json).
+The root `x-schema-version` field identifies the document release.
+[Schema release policy](API_GATEWAY.md#public-http-contract)
+
+The [Processor Message codec](../src/processor_message.zig) validates the SQS
+envelope, enforces serialized byte limits, and rejects duplicate decoded keys.
+The Seat Reservation processors validate delivery-specific Body and Context
+shapes and relationships such as sale-window ordering, grant scope, and
+whether completion evidence matches Context.
+
 The pure [seat domain module](../src/seat_reservation.zig) defines typed commands,
 Context, public Results, native input serialization, and pre-effect size admission.
 It performs no AWS transport, queue publication, or native calls. The
@@ -550,7 +562,9 @@ Public Results contain the existing `type`/`payload` wrapper:
 
 Completion accepts legacy reservation IDs in stored Results, including
 confirmation Results that used the `reservation_id` field, when reading an
-authoritative winner. Query returns the saved Result as written.
+authoritative winner. Stored Event details may contain only `event_id`, `state`,
+`timeout_seconds`, and `classes`, including within an Event list. Query returns
+the saved Result as written.
 
 Failure payloads contain only `code`: `invalid_request`, `event_unavailable`,
 `unknown_class`, `event_not_ready`, `event_failed`, `outside_sale_window`, `insufficient_seats`,

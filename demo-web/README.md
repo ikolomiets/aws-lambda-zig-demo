@@ -127,14 +127,14 @@ the dedicated bucket explicitly and invalidate their CloudFront paths.
 
 ## GitHub browser sign-in and callback privacy
 
-Keep `GITHUB_OAUTH_CALLBACK_URL` and the GitHub OAuth App authorization callback
-set to `https://api.electrit.com/auth/github/callback`. Keep
+Set `GITHUB_OAUTH_CALLBACK_URL` and the GitHub OAuth App authorization callback
+to `/auth/github/callback` on the Operations API origin, for example
+`https://api.example.com/auth/github/callback`. Keep
 `https://demo.electrit.com/` in the `GITHUB_BROWSER_REDIRECT_URIS` JSON array
 and `https://demo.electrit.com` in the comma-separated
-`OPERATIONS_BROWSER_ORIGINS` setting. The app uses `https://api.electrit.com`
-for authorization, redemption, and Operations requests. If the API origin
-changes separately, update both the `operations-api-origin` meta tag and
-`connect-src` in `index.html`. See the
+`OPERATIONS_BROWSER_ORIGINS` setting. The app uses the API origin for
+authorization, redemption, and Operations requests. Set the same origin in
+the `operations-api-origin` meta tag and `connect-src` in `index.html`. See the
 [browser sign-in and CORS setup](../docs/DEPLOY_AWS_LAMBDA_WITH_SAM.md#browser-sign-in-and-cors).
 
 On the HTTPS callback, CloudFront serves the root document without redirecting
@@ -225,7 +225,7 @@ and [Cloudflare DNS proxy status](https://developers.cloudflare.com/dns/proxy-st
 2. In a fresh browser tab, choose **Sign in with GitHub** and approve access.
    Verify the browser returns to `https://demo.electrit.com/`, clears the
    callback parameters, and signs in after a successful
-   `POST https://api.electrit.com/auth/github/redeem`. Check for CORS errors
+   `POST /auth/github/redeem` on the configured API origin. Check for CORS errors
    without copying credential-bearing requests or URLs.
 3. Confirm **Recent Events** loads above the creation form and Event details.
    With a known Event, select it and verify the UUID, state, UTC sale window,

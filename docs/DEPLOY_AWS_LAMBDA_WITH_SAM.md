@@ -43,6 +43,7 @@ The gateway is disabled by default; enabling it adds EC2 and Elastic IP charges.
 - [Gateway operation](#7-configure-and-operate-the-wireguard-gateway) · [Gateway diagnostics](#diagnose-failures) · [Key rotation](#rotate-wireguard-keys)
 - [API checks](#8-test-query-get-and-intake-post) · [API access logs](#inspect-api-access-logs) · [Lambda logs](#9-download-lambda-logs)
 - [Custom API domain and Cloudflare DNS](#custom-api-domain-and-cloudflare-dns)
+- [Publish the Operations API schema](#publish-the-operations-api-schema)
 - [Operation persistence utility](#10-create-read-update-and-delete-persisted-operations) · [Seat Event utility](#seat-event-metadata-utility) · [Ledger counter utility](#global-ledger-counter-utility) · [Queue utility](#11-send-receive-and-check-queued-operations)
 - [Persistence configuration diagnostics](#troubleshoot-persistence-command-configuration) · [Lambda initialization diagnostics](#troubleshoot-lambda-initialization)
 - [Stack deletion](#13-delete-the-sam-stack) · [Security note](#security-note)
@@ -328,6 +329,8 @@ Both commands should report that `template.yaml` is valid.
 - `IntakeFunction`: `AWS::Serverless::Function`
 - `QueryFunction`: `AWS::Serverless::Function`
 - `OperationsApi`: `AWS::Serverless::HttpApi` and its generated `$default` stage
+  with schema routes that import the CloudFront hostname from the
+  [schema hosting stack](#publish-the-operations-api-schema)
 - `OperationsApiAccessLogGroup`: `AWS::Logs::LogGroup` with seven-day retention,
   deleted on stack deletion or replacement
 - `OperationsApiAccessLogPolicy`: stack-owned `AWS::Logs::ResourcePolicy` allowing
@@ -2482,6 +2485,121 @@ successful verification, `1` operational/verification failure, `2` invalid
 configuration, `3` pending certificate validation or AWS resource readiness.
 `bash tests/api_domain_test.sh` establishes reconciliation and probe behavior
 with external commands mocked, without live AWS or DNS validation.
+
+## Publish the Operations API schema
+
+Deploy [template-openapi-schemas.yaml](../template-openapi-schemas.yaml) first
+with stack name `openapi-schemas` in the same AWS account and Region as
+Operations. The stack exports `openapi-schemas-DistributionDomainName` for
+`template.yaml`. It creates a private, encrypted S3 bucket and a CloudFront
+distribution that uses signed origin requests to read the schema objects.
+Hosting can incur S3 and CloudFront usage charges. CloudFormation protects the
+export while Operations imports it. If the hosting stack is deleted after
+the import is removed, CloudFormation retains the bucket and its snapshots.
+
+The commands below target the development deployment. Set
+`OPERATIONS_API_HOST` to the custom API hostname for that deployment. Renew
+the `dev` SSO session if needed.
+
+```sh
+export OPERATIONS_API_HOST=api.example.com
+aws sso login --profile dev
+./api-domain.sh verify "$OPERATIONS_API_HOST" --profile dev --region ca-central-1
+aws cloudformation deploy --profile dev --region ca-central-1 \
+  --stack-name openapi-schemas --template-file template-openapi-schemas.yaml
+AWS_PROFILE=dev AWS_REGION=ca-central-1 ./publish-openapi-schemas.sh
+```
+
+The [publisher](../publish-openapi-schemas.sh) uses Bash, `jq`, and AWS CLI v2.
+Its `--render` option validates references and emits the document without AWS.
+The document uses JSON syntax compatible with YAML 1.2 and is served as
+`application/yaml`. Publishing requires stack-output discovery, S3
+`PutObject` and `GetObject` for the schema objects, and CloudFront
+`CreateInvalidation` and `GetInvalidation`. Lambda execution permissions are
+independent of schema publishing.
+
+The publisher reads the stable `MAJOR.MINOR.PATCH` version from `info.version`
+and conditionally creates `schemas/<version>/openapi.yaml`. An identical retry
+can continue. By default, a different document at the same version fails before
+the publisher updates `/openapi.yaml`. Normal publishing invalidates only
+`/openapi.yaml`. Browsers revalidate the current document on reuse. CloudFront can
+cache it for up to five minutes between invalidations.
+
+Replacing a snapshot at the same version requires the current `openapi-schemas`
+template, whose bucket policy accepts ETag-guarded writes. An older deployment
+that requires `If-None-Match` returns an explicit `AccessDenied` on replacement.
+Update that hosting stack before retrying the override.
+
+```sh
+aws cloudformation deploy --profile dev --region ca-central-1 \
+  --stack-name openapi-schemas --template-file template-openapi-schemas.yaml &&
+  AWS_PROFILE=dev AWS_REGION=ca-central-1 ./publish-openapi-schemas.sh --force-version
+```
+
+The override uses the ETag of the existing snapshot to protect against concurrent
+changes to that object. It then updates the current document and invalidates
+both paths in CloudFront. If an override fails after writing the snapshot, rerun
+with `--force-version` to refresh both paths. Browsers and downstream caches may
+hold a previously downloaded snapshot for up to a year.
+[CloudFront invalidation](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/Invalidation.html)
+
+The publisher prints both schema paths after the invalidation completes.
+
+For the initial API rollout on an existing stack, start with the deployed
+CloudFormation template from `get-template --template-stage Original`. Add
+the schema paths from `Resources.OperationsApi.Properties.DefinitionBody` in
+`template.yaml` and keep the deployed artifact references. With
+`create-change-set`, reuse each existing stack parameter with
+`UsePreviousValue`. Wait for the change set
+to finish creating and inspect it. Execute it only if the sole resource change
+is an in-place modification of `OperationsApi` with
+`Replacement: False`. Wait for the stack update to finish before probing the
+public URLs.
+
+```sh
+(
+  set -eu
+  schema_probe_dir="$(mktemp -d)"
+  trap 'rm -rf "$schema_probe_dir"' EXIT
+  origin="https://$OPERATIONS_API_HOST"
+  version=1.0.0
+  curl -fsS "$origin/openapi.yaml" -o "$schema_probe_dir/current"
+  curl -fsS "$origin/schemas/$version/openapi.yaml" -o "$schema_probe_dir/snapshot"
+  cmp "$schema_probe_dir/current" "$schema_probe_dir/snapshot"
+  for schema_path in /openapi.yaml "/schemas/$version/openapi.yaml"; do
+    curl -fsSI "$origin$schema_path" | grep -Ei '^content-type: application/yaml'
+  done
+  http_status="$(curl -sS -o /dev/null -w '%{http_code}' "$origin/schemas/0.0.0/openapi.yaml")"
+  case "$http_status" in 403|404) ;; *) exit 1 ;; esac
+  ./api-domain.sh verify "$OPERATIONS_API_HOST" --profile dev --region ca-central-1
+)
+```
+
+### Restore the current schema from a snapshot
+
+Set `schema_version` to a previously published version and run the following
+commands. Restoring the current document only requires changing the S3 object
+and expiring its CloudFront cache entry.
+
+```sh
+(
+  set -eu
+  export AWS_PROFILE=dev AWS_REGION=ca-central-1 AWS_PAGER=
+  schema_version=1.0.0
+  snapshot="$(mktemp)"
+  trap 'rm -f "$snapshot"' EXIT
+  outputs="$(aws cloudformation describe-stacks --stack-name openapi-schemas \
+    --query 'Stacks[0].Outputs' --output json)"
+  bucket="$(jq -er '.[] | select(.OutputKey == "SchemaBucketName") | .OutputValue' <<<"$outputs")"
+  distribution="$(jq -er '.[] | select(.OutputKey == "DistributionId") | .OutputValue' <<<"$outputs")"
+  aws s3api get-object --bucket "$bucket" --key "schemas/$schema_version/openapi.yaml" "$snapshot" >/dev/null
+  aws s3api put-object --bucket "$bucket" --key openapi.yaml --body "$snapshot" \
+    --content-type application/yaml --cache-control 'public, max-age=0, s-maxage=300, must-revalidate' >/dev/null
+  invalidation="$(aws cloudfront create-invalidation --distribution-id "$distribution" \
+    --paths /openapi.yaml --query 'Invalidation.Id' --output text)"
+  aws cloudfront wait invalidation-completed --distribution-id "$distribution" --id "$invalidation"
+)
+```
 
 ## 8. Test query GET and intake POST
 

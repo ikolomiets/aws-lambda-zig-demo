@@ -1,0 +1,326 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "x-schema-version": "1.0.0",
+  "title": "Seat Reservation Operation",
+  "description": "Use the Body definition for submission and the Result definition for a completed Operation.",
+  "anyOf": [
+    { "$ref": "#/$defs/Body" },
+    { "$ref": "#/$defs/Result" }
+  ],
+  "$defs": {
+    "Body": {
+      "description": "The six public commands. Seat Reservation validates them after Intake. The sale start must precede the sale end.",
+      "oneOf": [
+        { "$ref": "#/$defs/CreateEvent" },
+        { "$ref": "#/$defs/ReserveSeats" },
+        { "$ref": "#/$defs/ConfirmSeats" },
+        { "$ref": "#/$defs/CheckSeats" },
+        { "$ref": "#/$defs/GetEvent" },
+        { "$ref": "#/$defs/GetEvents" }
+      ]
+    },
+    "CreateEvent": {
+      "type": "object",
+      "required": ["command", "classes", "timeout_seconds", "description", "sale_starts_at", "sale_ends_at"],
+      "additionalProperties": false,
+      "properties": {
+        "command": { "const": "create_event" },
+        "classes": { "$ref": "#/$defs/ClassCapacities" },
+        "timeout_seconds": { "$ref": "#/$defs/PositiveU32" },
+        "description": { "$ref": "#/$defs/EventDescription" },
+        "sale_starts_at": { "$ref": "#/$defs/UnixSeconds" },
+        "sale_ends_at": { "$ref": "#/$defs/UnixSeconds" }
+      }
+    },
+    "ReserveSeats": {
+      "type": "object",
+      "required": ["command", "event_id", "class", "quantity"],
+      "additionalProperties": false,
+      "properties": {
+        "command": { "const": "reserve_seats" },
+        "event_id": { "$ref": "#/$defs/Uuid" },
+        "class": { "$ref": "#/$defs/ClassTag" },
+        "quantity": { "$ref": "#/$defs/PositiveU32" }
+      }
+    },
+    "ConfirmSeats": {
+      "type": "object",
+      "required": ["command", "event_id", "reservation_id"],
+      "additionalProperties": false,
+      "properties": {
+        "command": { "const": "confirm_seats" },
+        "event_id": { "$ref": "#/$defs/Uuid" },
+        "reservation_id": { "$ref": "#/$defs/ReservationUuid" }
+      }
+    },
+    "CheckSeats": {
+      "type": "object",
+      "required": ["command", "event_id"],
+      "additionalProperties": false,
+      "properties": {
+        "command": { "const": "check_seats" },
+        "event_id": { "$ref": "#/$defs/Uuid" }
+      }
+    },
+    "GetEvent": {
+      "type": "object",
+      "required": ["command", "event_id"],
+      "additionalProperties": false,
+      "properties": {
+        "command": { "const": "get_event" },
+        "event_id": { "$ref": "#/$defs/Uuid" }
+      }
+    },
+    "GetEvents": {
+      "type": "object",
+      "required": ["command"],
+      "additionalProperties": false,
+      "properties": {
+        "command": { "const": "get_events" }
+      }
+    },
+    "Result": {
+      "description": "The persisted Result envelope. Its compact JSON is limited to 98,304 bytes. Query returns the saved shape, including legacy variants.",
+      "oneOf": [
+        { "$ref": "#/$defs/SuccessResult" },
+        { "$ref": "#/$defs/FailureResult" }
+      ]
+    },
+    "SuccessResult": {
+      "type": "object",
+      "required": ["type", "payload"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "SUCCESS" },
+        "payload": {
+          "oneOf": [
+            { "$ref": "#/$defs/CreateEventPayload" },
+            { "$ref": "#/$defs/ReserveSeatsPayload" },
+            { "$ref": "#/$defs/ConfirmSeatsPayload" },
+            { "$ref": "#/$defs/LegacyConfirmSeatsPayload" },
+            { "$ref": "#/$defs/CheckSeatsPayload" },
+            { "$ref": "#/$defs/StoredEventDetails" },
+            { "$ref": "#/$defs/StoredEventList" }
+          ]
+        }
+      }
+    },
+    "FailureResult": {
+      "type": "object",
+      "required": ["type", "payload"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "FAILURE" },
+        "payload": {
+          "oneOf": [
+            { "$ref": "#/$defs/AdmissionFailure" },
+            {
+              "type": "object",
+              "required": ["code"],
+              "additionalProperties": false,
+              "properties": {
+                "code": {
+                  "enum": ["insufficient_seats", "reservation_expired", "invalid_reservation", "operation_rejected"]
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "AdmissionFailure": {
+      "type": "object",
+      "required": ["code"],
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "enum": [
+            "invalid_request", "event_unavailable", "unknown_class", "event_not_ready",
+            "event_failed", "outside_sale_window"
+          ]
+        }
+      }
+    },
+    "CreateEventPayload": {
+      "type": "object",
+      "required": ["event_id"],
+      "additionalProperties": false,
+      "properties": {
+        "event_id": { "$ref": "#/$defs/Uuid" }
+      }
+    },
+    "ReserveSeatsPayload": {
+      "type": "object",
+      "required": ["event_id", "class", "quantity", "reservation_id"],
+      "additionalProperties": false,
+      "properties": {
+        "event_id": { "$ref": "#/$defs/Uuid" },
+        "class": { "$ref": "#/$defs/ClassTag" },
+        "quantity": { "$ref": "#/$defs/PositiveU32" },
+        "reservation_id": { "$ref": "#/$defs/StoredReservationId" }
+      }
+    },
+    "ConfirmSeatsPayload": {
+      "type": "object",
+      "required": ["event_id", "confirmation_id"],
+      "additionalProperties": false,
+      "properties": {
+        "event_id": { "$ref": "#/$defs/Uuid" },
+        "confirmation_id": { "$ref": "#/$defs/ReservationUuid" }
+      }
+    },
+    "LegacyConfirmSeatsPayload": {
+      "description": "A saved confirmation Result using the former field name.",
+      "type": "object",
+      "required": ["event_id", "reservation_id"],
+      "additionalProperties": false,
+      "properties": {
+        "event_id": { "$ref": "#/$defs/Uuid" },
+        "reservation_id": { "$ref": "#/$defs/StoredReservationId" }
+      }
+    },
+    "CheckSeatsPayload": {
+      "type": "object",
+      "required": ["event_id", "classes"],
+      "additionalProperties": false,
+      "properties": {
+        "event_id": { "$ref": "#/$defs/Uuid" },
+        "classes": {
+          "$ref": "#/$defs/ClassMap",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["total", "available"],
+            "additionalProperties": false,
+            "properties": {
+              "total": { "$ref": "#/$defs/PositiveU32" },
+              "available": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 4294967295,
+                "description": "The processor ensures this is at most total."
+              }
+            }
+          }
+        }
+      }
+    },
+    "EventDetailsFields": {
+      "type": "object",
+      "required": ["event_id", "state", "timeout_seconds", "classes"],
+      "properties": {
+        "event_id": { "$ref": "#/$defs/Uuid" },
+        "state": { "enum": ["creating", "ready", "failed"] },
+        "timeout_seconds": { "$ref": "#/$defs/PositiveU32" },
+        "classes": { "$ref": "#/$defs/ClassCapacities" }
+      }
+    },
+    "EventDetails": {
+      "$ref": "#/$defs/EventDetailsFields",
+      "required": ["description", "created_at", "sale_starts_at", "sale_ends_at"],
+      "unevaluatedProperties": false,
+      "properties": {
+        "description": { "$ref": "#/$defs/EventDescription" },
+        "created_at": { "$ref": "#/$defs/UnixSeconds" },
+        "sale_starts_at": { "$ref": "#/$defs/UnixSeconds" },
+        "sale_ends_at": { "$ref": "#/$defs/UnixSeconds" }
+      }
+    },
+    "StoredEventDetails": {
+      "oneOf": [
+        { "$ref": "#/$defs/EventDetails" },
+        {
+          "description": "A saved Event details Result from before Event descriptions and timestamps.",
+          "$ref": "#/$defs/EventDetailsFields",
+          "unevaluatedProperties": false
+        }
+      ]
+    },
+    "EventList": {
+      "$ref": "#/$defs/EventListFields",
+      "properties": {
+        "events": { "items": { "$ref": "#/$defs/EventDetails" } }
+      }
+    },
+    "StoredEventList": {
+      "$ref": "#/$defs/EventListFields",
+      "properties": {
+        "events": { "items": { "$ref": "#/$defs/StoredEventDetails" } }
+      }
+    },
+    "EventListFields": {
+      "type": "object",
+      "required": ["events"],
+      "additionalProperties": false,
+      "properties": {
+        "events": {
+          "type": "array",
+          "maxItems": 100,
+          "description": "The processor requires distinct Event UUIDs."
+        }
+      }
+    },
+    "Uuid": {
+      "type": "string",
+      "minLength": 36,
+      "maxLength": 36,
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "ReservationUuid": {
+      "$ref": "#/$defs/Uuid",
+      "not": {
+        "enum": ["00000000-0000-0000-0000-000000000000", "ffffffff-ffff-ffff-ffff-ffffffffffff"]
+      }
+    },
+    "StoredReservationId": {
+      "oneOf": [
+        { "$ref": "#/$defs/ReservationUuid" },
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 39,
+          "pattern": "^[1-9]",
+          "not": { "pattern": "[^0-9]" },
+          "description": "Legacy decimal ID. The processor bounds it to 1 through 2^128 minus 2."
+        }
+      ]
+    },
+    "PositiveU32": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295
+    },
+    "UnixSeconds": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "EventDescription": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "description": "1 to 512 UTF-8 bytes."
+    },
+    "ClassTag": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 54,
+      "description": "1 to 54 UTF-8 bytes with case and spelling preserved.",
+      "not": {
+        "anyOf": [
+          { "enum": ["capacity", "allocation"] },
+          { "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]" }
+        ]
+      }
+    },
+    "ClassMap": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 31,
+      "propertyNames": { "$ref": "#/$defs/ClassTag" }
+    },
+    "ClassCapacities": {
+      "$ref": "#/$defs/ClassMap",
+      "additionalProperties": { "$ref": "#/$defs/PositiveU32" }
+    }
+  }
+}

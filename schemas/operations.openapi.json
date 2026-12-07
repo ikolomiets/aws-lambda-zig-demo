@@ -1,0 +1,346 @@
+{
+  "openapi": "3.1.1",
+  "info": {
+    "title": "Operations API",
+    "version": "1.0.0",
+    "description": "Submit Seat Reservation Operations and poll for their Results."
+  },
+  "servers": [
+    {
+      "url": "/"
+    }
+  ],
+  "security": [
+    {
+      "PasetoBearer": []
+    }
+  ],
+  "paths": {
+    "/operations": {
+      "post": {
+        "operationId": "submitOperation",
+        "summary": "Submit an Operation",
+        "description": "Intake persists the Operation and publishes work for asynchronous execution.\nThe processor checks the Body after Intake accepts the submission. The caller's\nserialized Body, including escaping and internal whitespace, is limited to\n4,096 bytes. The verified PASETO subject determines the tenant.\n\nIf the outcome of submission is uncertain, retry with the same UUID, tenant,\nname, and Body. A matching retry may republish pending work or return the\nexisting completed Operation.\n",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OperationSubmission"
+              },
+              "example": {
+                "id": "00000000-0000-0000-0000-000000000001",
+                "name": "SeatReservation",
+                "body": {
+                  "command": "get_events"
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Operation"
+          },
+          "400": {
+            "description": "Missing or invalid submission input.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "The UUID already identifies an Operation with a different tenant, name, or Body.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/Throttled"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "description": "Queue publication failed or is uncertain. Retry with the original input.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/GatewayError"
+          }
+        }
+      }
+    },
+    "/operations/{id}": {
+      "get": {
+        "operationId": "getOperation",
+        "summary": "Get the current Operation",
+        "description": "Returns the Operation only to its tenant. A cached view can briefly lag Completion.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Hyphenated Operation UUID. Hexadecimal letters may be uppercase or lowercase.",
+            "schema": {
+              "$ref": "#/components/schemas/OperationId"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Operation"
+          },
+          "400": {
+            "description": "Invalid Operation UUID or path received by Query.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "The Operation is missing or belongs to another tenant.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/Throttled"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "description": "The persistence service could not complete the lookup.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/GatewayError"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "PasetoBearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "PASETO v4.public"
+      }
+    },
+    "responses": {
+      "Operation": {
+        "description": "Current persisted Operation.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Operation"
+            }
+          }
+        }
+      },
+      "Unauthorized": {
+        "description": "Bearer credentials are missing, malformed, expired, or unverifiable.",
+        "headers": {
+          "WWW-Authenticate": {
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "Bearer"
+            }
+          }
+        },
+        "content": {
+          "text/plain": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "Throttled": {
+        "description": "API Gateway throttled the request. Increase the delay and add jitter before retrying."
+      },
+      "InternalError": {
+        "description": "Unexpected handler failure. API Gateway may also return its own error format.",
+        "content": {
+          "text/plain": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "GatewayError": {
+        "description": "API Gateway rejection or integration failure. The gateway determines the response format."
+      }
+    },
+    "schemas": {
+      "OperationSubmission": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/SeatReservationSubmission"
+          }
+        ],
+        "discriminator": {
+          "propertyName": "name",
+          "mapping": {
+            "SeatReservation": "#/components/schemas/SeatReservationSubmission"
+          }
+        }
+      },
+      "Operation": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/SeatReservationOperation"
+          }
+        ],
+        "discriminator": {
+          "propertyName": "name",
+          "mapping": {
+            "SeatReservation": "#/components/schemas/SeatReservationOperation"
+          }
+        }
+      },
+      "SeatReservationSubmission": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "body"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/OperationId"
+          },
+          "name": {
+            "type": "string",
+            "const": "SeatReservation"
+          },
+          "body": {
+            "$ref": "./seat-reservation.schema.json#/$defs/Body"
+          },
+          "state": {
+            "type": "string",
+            "const": "SUBMITTED"
+          }
+        }
+      },
+      "SeatReservationOperation": {
+        "type": "object",
+        "required": [
+          "id",
+          "tenant",
+          "name",
+          "state",
+          "last_updated",
+          "expires_at",
+          "hash"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 36,
+            "maxLength": 36,
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "tenant": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "description": "Verified PASETO subject, up to 64 UTF-8 bytes."
+          },
+          "name": {
+            "type": "string",
+            "const": "SeatReservation"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUBMITTED",
+              "COMPLETED"
+            ]
+          },
+          "last_updated": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Last update as Unix seconds."
+          },
+          "expires_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Expiration as Unix seconds, 24 hours after the last update. Storage cleanup can lag."
+          },
+          "hash": {
+            "type": "string",
+            "minLength": 64,
+            "maxLength": 64,
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Lowercase hexadecimal BLAKE3-256 hash of the tenant, name, and normalized Body."
+          },
+          "result": {
+            "$ref": "./seat-reservation.schema.json#/$defs/Result"
+          }
+        },
+        "if": {
+          "properties": {
+            "state": {
+              "const": "COMPLETED"
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "result"
+          ]
+        },
+        "else": {
+          "properties": {
+            "result": false
+          }
+        }
+      },
+      "OperationId": {
+        "type": "string",
+        "minLength": 36,
+        "maxLength": 36,
+        "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
+      }
+    }
+  }
+}

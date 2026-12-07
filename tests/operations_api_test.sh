@@ -54,9 +54,25 @@ if (assert_route_integrations "$wrong_method") >/dev/null 2>&1; then
     fail_test 'incorrect route method passed route checks'
 fi
 [ "$(printf '%s\n' "$api" | grep -c 'payloadFormatVersion: "2.0"')" -eq 9 ] || fail_test 'expected nine payload 2.0 integrations'
-[ "$(printf '%s\n' "$api" | grep -c '^          /')" -eq 9 ] || fail_test 'expected nine paths'
+[ "$(printf '%s\n' "$api" | grep -c '^          /')" -eq 11 ] || fail_test 'expected eleven paths'
 [ "$(printf '%s\n' "$api" | grep -c 'type: aws_proxy')" -eq 9 ] || fail_test 'expected nine proxy integrations'
-[ "$(printf '%s\n' "$api" | grep -Ec '^            [a-z-]+:')" -eq 9 ] || fail_test 'expected exactly nine route methods'
+[ "$(printf '%s\n' "$api" | grep -Ec '^            (get|head|post|put|patch|delete|options|trace):')" -eq 13 ] ||
+    fail_test 'expected exactly thirteen route methods'
+for schema_path in /openapi.yaml '/schemas/{version}/openapi.yaml'; do
+    schema_route="$(route_definition "$api" "$schema_path")"
+    for method in get head; do
+        schema_method="$(awk -v method="            $method:" '
+            $0 == method { found = 1; next }
+            found && /^            [a-z]/ { exit }
+            found { print }
+        ' <<<"$schema_route")"
+        contains_line "$schema_method" '                type: http_proxy'
+        contains_line "$schema_method" "                httpMethod: $(tr '[:lower:]' '[:upper:]' <<<"$method")"
+        contains_line "$schema_method" '                payloadFormatVersion: "1.0"'
+        contains_line "$schema_method" "                  - https://\${SchemaDomain}$schema_path"
+        contains_line "$schema_method" '                  - SchemaDomain: !ImportValue openapi-schemas-DistributionDomainName'
+    done
+done
 absent "$api" '$default:'
 absent "$api" 'x-amazon-apigateway-any-method'
 absent "$api" 'Auth:'
