@@ -44,10 +44,20 @@
       <div class="page-heading">
         <h1>Operations console</h1>
       </div>
-      <nav class="view-nav" aria-label="Operations console">
-        <a class="button" id="open-events" href="#events" aria-current="page">Events</a>
-        <a class="button" id="open-lookup" href="#lookup">Account lookup</a>
-      </nav>
+      <div class="console-nav">
+        <nav class="actions view-nav" aria-label="Operations console">
+          <a class="button" id="open-events" href="#events" aria-current="page">Events</a>
+          <a class="button" id="open-lookup" href="#lookup">Account lookup</a>
+        </nav>
+        <nav class="actions" aria-label="API documentation">
+          <a class="button" href="https://api.electrit.com/llms.txt" target="_blank" rel="noopener noreferrer">
+            Agents, start here <span aria-hidden="true">↗</span><span class="sr-only"> (opens in a new tab)</span>
+          </a>
+          <a class="button" href="https://api.electrit.com/openapi.yaml" target="_blank" rel="noopener noreferrer">
+            OpenAPI spec <span aria-hidden="true">↗</span><span class="sr-only"> (opens in a new tab)</span>
+          </a>
+        </nav>
+      </div>
 
       <div class="workspace" id="events">
         <section class="panel recent-events" aria-labelledby="recent-events-title">

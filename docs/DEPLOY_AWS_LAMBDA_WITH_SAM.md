@@ -2492,16 +2492,15 @@ Deploy [template-openapi-schemas.yaml](../template-openapi-schemas.yaml) first
 with stack name `openapi-schemas` in the same AWS account and Region as
 Operations. The stack exports `openapi-schemas-DistributionDomainName` for
 `template.yaml`. It creates a private, encrypted S3 bucket and a CloudFront
-distribution that uses signed origin requests to read the schema objects.
-The bucket policy also allows the distribution to read the catalog object at
-`.well-known/api-catalog`.
+distribution that uses signed origin requests to read the schema objects,
+`/.well-known/api-catalog`, `/llms.txt`, and `/docs/seat-reservations.md`.
 Hosting can incur S3 and CloudFront usage charges. CloudFormation protects the
 export while Operations imports it. If the hosting stack is deleted after
 the import is removed, CloudFormation retains the bucket and its snapshots.
 
-The commands below target the development deployment. For the discovery
-rollout, update the schema hosting stack and publish the catalog before
-adding the API routes. Renew the `dev` SSO session if needed.
+The commands below target the development deployment. Update the schema hosting
+stack and publish its files before adding the corresponding API routes. Renew
+the `dev` SSO session if needed.
 
 ```sh
 aws sso login --profile dev
@@ -2514,18 +2513,20 @@ The [publisher](../publish-openapi-schemas.sh) uses Bash, `jq`, and AWS CLI v2.
 Its `--render` option validates references and emits only the bundled schema
 without AWS. The document uses JSON syntax compatible with YAML 1.2 and is
 served as `application/yaml`. Publishing requires stack-output discovery, S3
-`PutObject` for the schema and catalog objects, S3 `GetObject` for the
-versioned schema, and CloudFront `CreateInvalidation` and `GetInvalidation`.
+`PutObject` for the schema, catalog, and documentation objects, S3 `GetObject`
+for the versioned schema, and CloudFront `CreateInvalidation` and `GetInvalidation`.
 Lambda execution permissions are independent of schema publishing.
 
 The publisher reads the stable `MAJOR.MINOR.PATCH` version from `info.version`
 and conditionally creates `schemas/<version>/openapi.yaml`. An identical retry
 can continue. By default, a different document at the same version fails before
 the publisher updates `/openapi.yaml`. After the current schema upload, the
-publisher uploads `/.well-known/api-catalog` and invalidates both URLs in one
-CloudFront request. Browsers revalidate both objects on reuse. CloudFront can
-cache them for up to five minutes between invalidations. If the catalog upload
-or invalidation fails, rerun the publisher with the same schema version.
+publisher uploads the catalog, the [Seat Reservation API guide](seat-reservations.md),
+and then the [agent index](llms.txt). It invalidates all four current URLs in
+one CloudFront request. Browsers revalidate those objects on reuse. CloudFront
+can cache them for up to five minutes between invalidations. Documentation-only
+publishes can reuse the same schema version. If an upload or invalidation fails,
+rerun the publisher with the same schema version.
 
 Replacing a snapshot at the same version requires the current `openapi-schemas`
 template, whose bucket policy accepts ETag-guarded writes. An older deployment
@@ -2539,21 +2540,22 @@ aws cloudformation deploy --profile dev --region ca-central-1 \
 ```
 
 The override uses the ETag of the existing snapshot to protect against concurrent
-changes to that object. It updates the current document and the catalog, and
-includes the versioned path in the same CloudFront invalidation. If an override
-fails after writing the snapshot, rerun with `--force-version` to refresh all
-three paths. Browsers and downstream caches may hold a previously downloaded
-snapshot for up to a year.
+changes to that object. It includes the versioned path alongside the four
+current paths in the same CloudFront invalidation. If an override fails after
+writing the snapshot, rerun with `--force-version` to refresh all five paths.
+Browsers and downstream caches may hold a previously downloaded snapshot for up
+to a year.
 [CloudFront invalidation](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/Invalidation.html)
 
-The publisher prints the schema and catalog paths after the invalidation completes.
+The publisher prints the schema, catalog, and documentation paths after the
+invalidation completes.
 
-After publishing, add the discovery routes to the existing Operations stack.
-Start with the deployed CloudFormation template from
-`get-template --template-stage Original`. Copy `GET` and `HEAD` for
-`/.well-known/api-catalog` from `Resources.OperationsApi.Properties.DefinitionBody.paths`
-in `template.yaml` and keep the deployed artifact references. Include the two
-schema paths from the same definition if the stack is missing them. With
+After publishing, add any missing discovery and documentation routes to the
+existing Operations stack. Start with the deployed CloudFormation template from
+`get-template --template-stage Original`. Copy `GET` and `HEAD` for `/llms.txt`
+and `/docs/seat-reservations.md` from `Resources.OperationsApi.Properties.DefinitionBody.paths`
+in `template.yaml` and keep the deployed artifact references. Include the catalog
+and schema paths from the same definition if the stack is missing them. With
 `create-change-set`, reuse each existing stack parameter with
 `UsePreviousValue`. Wait for the change set
 to finish creating and inspect it. Execute it only if the sole resource change
@@ -2564,7 +2566,7 @@ public URLs.
 Probe the AWS-generated origin and each root-mapped custom hostname. Set
 `OPERATIONS_API_HOST` to a custom hostname and repeat the block for each
 additional hostname. The probe follows the catalog's `service-desc` link for
-`/operations` and checks `GET` and `HEAD` on the catalog.
+`/operations` and checks `GET` and `HEAD` on the catalog and documentation.
 
 ```bash
 (
@@ -2601,6 +2603,17 @@ additional hostname. The probe follows the catalog's `service-desc` link for
     cmp "$schema_probe_dir/current" "$schema_probe_dir/snapshot"
     for schema_path in /openapi.yaml "/schemas/$version/openapi.yaml"; do
       curl -fsSI "$origin$schema_path" | grep -Ei '^content-type: application/yaml'
+    done
+    for doc_path in /llms.txt /docs/seat-reservations.md; do
+      case "$doc_path" in
+        /llms.txt) doc_type='text/plain; charset=utf-8' ;;
+        *) doc_type='text/markdown; charset=utf-8' ;;
+      esac
+      doc_get="$(curl -fsS -o "$schema_probe_dir/doc" -w '%{http_code} %{content_type}' "$origin$doc_path")"
+      [ "$doc_get" = "200 $doc_type" ]
+      cmp "docs/${doc_path##*/}" "$schema_probe_dir/doc"
+      doc_head="$(curl -fsSI -o /dev/null -w '%{http_code} %{content_type} %{size_download}' "$origin$doc_path")"
+      [ "$doc_head" = "200 $doc_type 0" ]
     done
     http_status="$(curl -sS -o /dev/null -w '%{http_code}' "$origin/schemas/0.0.0/openapi.yaml")"
     case "$http_status" in 403|404) ;; *) exit 1 ;; esac

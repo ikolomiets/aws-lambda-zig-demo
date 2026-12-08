@@ -515,6 +515,44 @@ Resources:
                 uri: !Sub
                   - https://${SchemaDomain}/.well-known/api-catalog
                   - SchemaDomain: !ImportValue openapi-schemas-DistributionDomainName
+          /llms.txt:
+            get:
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: http_proxy
+                httpMethod: GET
+                payloadFormatVersion: "1.0"
+                uri: !Sub
+                  - https://${SchemaDomain}/llms.txt
+                  - SchemaDomain: !ImportValue openapi-schemas-DistributionDomainName
+            head:
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: http_proxy
+                httpMethod: HEAD
+                payloadFormatVersion: "1.0"
+                uri: !Sub
+                  - https://${SchemaDomain}/llms.txt
+                  - SchemaDomain: !ImportValue openapi-schemas-DistributionDomainName
+          /docs/seat-reservations.md:
+            get:
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: http_proxy
+                httpMethod: GET
+                payloadFormatVersion: "1.0"
+                uri: !Sub
+                  - https://${SchemaDomain}/docs/seat-reservations.md
+                  - SchemaDomain: !ImportValue openapi-schemas-DistributionDomainName
+            head:
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: http_proxy
+                httpMethod: HEAD
+                payloadFormatVersion: "1.0"
+                uri: !Sub
+                  - https://${SchemaDomain}/docs/seat-reservations.md
+                  - SchemaDomain: !ImportValue openapi-schemas-DistributionDomainName
           /openapi.yaml:
             get:
               responses: {}

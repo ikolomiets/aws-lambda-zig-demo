@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Host public Operations API schemas and discovery catalog in CloudFront with a private S3 origin.
+Description: Host public Operations API schemas, discovery catalog, and agent documentation in CloudFront with a private S3 origin.
 
 Resources:
   SchemaBucket:
@@ -83,6 +83,8 @@ Resources:
             Action: s3:GetObject
             Resource:
               - !Sub '${SchemaBucket.Arn}/.well-known/api-catalog'
+              - !Sub '${SchemaBucket.Arn}/docs/seat-reservations.md'
+              - !Sub '${SchemaBucket.Arn}/llms.txt'
               - !Sub '${SchemaBucket.Arn}/openapi.yaml'
               - !Sub '${SchemaBucket.Arn}/schemas/*/openapi.yaml'
             Condition:

@@ -221,7 +221,8 @@ and [Cloudflare DNS proxy status](https://developers.cloudflare.com/dns/proxy-st
 
 1. Confirm `http://demo.electrit.com/` redirects to HTTPS and
    `https://demo.electrit.com/` serves the expected page, CSS, and JavaScript
-   without TLS errors.
+   without TLS errors. While signed out, verify that **Agents, start here** and
+   **OpenAPI spec** open their API documentation in a separate tab.
 2. In a fresh browser tab, choose **Sign in with GitHub** and approve access.
    Verify the browser returns to `https://demo.electrit.com/`, clears the
    callback parameters, and signs in after a successful

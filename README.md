@@ -21,6 +21,9 @@ returns the current stored output view without the body.
 The maintained [Operations API Gateway specification](docs/API_GATEWAY.md) defines
 the public routes, authentication, retry behavior, AWS adapter, throttles, and
 access logs, with usage and validation guidance.
+Agents can start with [Electrit’s `llms.txt`](https://api.electrit.com/llms.txt).
+The [Seat Reservation API guide](docs/seat-reservations.md) covers authentication,
+availability checks, holds, and confirmation.
 
 The [static browser demo](demo-web/README.md) signs in with GitHub, lists and
 creates Seat Events, displays their details, and looks up TigerBeetle accounts

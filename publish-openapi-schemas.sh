@@ -8,7 +8,7 @@ fail() {
 
 usage() {
     printf '%s\n' 'Usage: ./publish-openapi-schemas.sh [--render | --force-version]' \
-        'Publish the Operations API schema and discovery catalog using the openapi-schemas stack.' \
+        'Publish the Operations API schema, discovery catalog, and agent documentation using the openapi-schemas stack.' \
         'Use --render to validate references and write the bundled schema to stdout without AWS.' \
         'Use --force-version to replace the published snapshot for info.version.' \
         'Select the AWS CLI profile as usual. The Region defaults to ca-central-1.'
@@ -22,7 +22,8 @@ case "${1:-}" in
 esac
 
 command -v jq >/dev/null || fail 'jq is required.'
-schema_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/schemas" && pwd)"
+repository_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+schema_dir="$repository_dir/schemas"
 work_dir="$(mktemp -d "${TMPDIR:-/tmp}/openapi-schemas.XXXXXX")"
 trap 'rm -rf -- "$work_dir"' EXIT
 document="$work_dir/openapi.yaml"
@@ -81,6 +82,8 @@ distribution="$(jq -er '.[] | select(.OutputKey == "DistributionId") | .OutputVa
 current_key=openapi.yaml
 version_key="schemas/$version/openapi.yaml"
 catalog_key=.well-known/api-catalog
+guide_key=docs/seat-reservations.md
+index_key=llms.txt
 current_cache_control='public, max-age=0, s-maxage=300, must-revalidate'
 put_snapshot() {
     aws s3api put-object --region "$region" --bucket "$bucket" --key "$version_key" \
@@ -110,16 +113,20 @@ if ! put_snapshot --if-none-match '*' 2>"$work_dir/put-error"; then
     fi
 fi
 
-aws s3api put-object --region "$region" --bucket "$bucket" --key "$current_key" \
-    --body "$document" --content-type application/yaml \
-    --cache-control "$current_cache_control" >/dev/null ||
-    fail 'Could not update /openapi.yaml.'
-aws s3api put-object --region "$region" --bucket "$bucket" --key "$catalog_key" \
-    --body "$schema_dir/api-catalog.json" \
-    --content-type 'application/linkset+json; profile="https://www.rfc-editor.org/info/rfc9727"' \
-    --cache-control "$current_cache_control" >/dev/null ||
-    fail "Could not update /$catalog_key. Rerun the publisher with the same schema version."
-invalidation_paths=("/$current_key" "/$catalog_key")
+put_current() {
+    local key=$1 body=$2 content_type=$3
+    aws s3api put-object --region "$region" --bucket "$bucket" --key "$key" \
+        --body "$body" --content-type "$content_type" \
+        --cache-control "$current_cache_control" >/dev/null ||
+        fail "Could not update /$key. Rerun the publisher with the same schema version."
+}
+
+put_current "$current_key" "$document" application/yaml
+put_current "$catalog_key" "$schema_dir/api-catalog.json" \
+    'application/linkset+json; profile="https://www.rfc-editor.org/info/rfc9727"'
+put_current "$guide_key" "$repository_dir/$guide_key" 'text/markdown; charset=utf-8'
+put_current "$index_key" "$repository_dir/docs/$index_key" 'text/plain; charset=utf-8'
+invalidation_paths=("/$current_key" "/$catalog_key" "/$guide_key" "/$index_key")
 if [[ ${1:-} == --force-version ]]; then
     invalidation_paths+=("/$version_key")
 fi
@@ -129,4 +136,5 @@ invalidation="$(aws cloudfront create-invalidation --region "$region" --distribu
 [[ -n "$invalidation" && "$invalidation" != None ]] || fail 'CloudFront returned no invalidation ID.'
 aws cloudfront wait invalidation-completed --region "$region" --distribution-id "$distribution" \
     --id "$invalidation" || fail 'CloudFront did not finish invalidating the published paths.'
-printf 'Published Operations API schema %s\n/%s\n/%s\n/%s\n' "$version" "$current_key" "$version_key" "$catalog_key"
+printf 'Published Operations API schema %s\n' "$version"
+printf '/%s\n' "$current_key" "$version_key" "$catalog_key" "$guide_key" "$index_key"

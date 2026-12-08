@@ -4,9 +4,10 @@ set -euo pipefail
 repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 work_dir="$(mktemp -d "${TMPDIR:-/tmp}/publish-openapi-test.XXXXXX")"
 trap 'rm -rf -- "$work_dir"' EXIT
-mkdir "$work_dir/bin" "$work_dir/schemas"
+mkdir "$work_dir/bin" "$work_dir/schemas" "$work_dir/docs"
 cp "$repo/publish-openapi-schemas.sh" "$work_dir/"
 cp "$repo"/schemas/*.json "$work_dir/schemas/"
+cp "$repo/docs/llms.txt" "$repo/docs/seat-reservations.md" "$work_dir/docs/"
 export MOCK_DIR="$work_dir" AWS_REGION=ca-central-1
 export PATH="$work_dir/bin:$PATH"
 cd "$work_dir"
@@ -81,6 +82,16 @@ case "$service $action" in
                 [[ "${SCENARIO:-}" != catalog_failure ]] || exit 254
                 cp "$body" "$MOCK_DIR/catalog"
                 ;;
+            docs/seat-reservations.md)
+                [[ $* == '--content-type text/markdown; charset=utf-8 --cache-control public, max-age=0, s-maxage=300, must-revalidate' ]]
+                [[ "${SCENARIO:-}" != guide_failure ]] || exit 254
+                cp "$body" "$MOCK_DIR/guide"
+                ;;
+            llms.txt)
+                [[ $* == '--content-type text/plain; charset=utf-8 --cache-control public, max-age=0, s-maxage=300, must-revalidate' ]]
+                [[ "${SCENARIO:-}" != index_failure ]] || exit 254
+                cp "$body" "$MOCK_DIR/index"
+                ;;
             *) exit 2 ;;
         esac
         ;;
@@ -92,7 +103,7 @@ case "$service $action" in
         printf '%s\n' '"fixture-etag"'
         ;;
     'cloudfront create-invalidation')
-        paths='/openapi.yaml /.well-known/api-catalog'
+        paths='/openapi.yaml /.well-known/api-catalog /docs/seat-reservations.md /llms.txt'
         case "${SCENARIO:-}" in
             force|force_retry) paths="$paths /$MOCK_VERSION_KEY" ;;
         esac
@@ -185,14 +196,22 @@ assert_publication_steps() {
 "$publisher" >output
 cmp -s preview snapshot && cmp -s snapshot current || fail 'published document differs from preview'
 cmp -s schemas/api-catalog.json catalog || fail 'published catalog differs from source'
+cmp -s docs/seat-reservations.md guide || fail 'published guide differs from source'
+cmp -s docs/llms.txt index || fail 'published index differs from source'
+for path in openapi.yaml docs/seat-reservations.md; do
+    grep -Fq "](https://api.electrit.com/$path)" index || fail "index is missing a link to /$path"
+done
 jq -es '. == [{"linkset": [
     {"anchor": "/.well-known/api-catalog", "item": [{"href": "/operations"}]},
     {"anchor": "/operations", "service-desc": [{"href": "/openapi.yaml", "type": "application/yaml"}]}
 ]}]' catalog >/dev/null || fail 'published Linkset contract'
-assert_publication_steps "put $MOCK_VERSION_KEY" 'put openapi.yaml' 'put .well-known/api-catalog' create-invalidation wait
-grep -Fxq '/openapi.yaml' output || fail 'missing current schema path'
-grep -Fxq "/$MOCK_VERSION_KEY" output || fail 'missing versioned schema path'
-grep -Fxq '/.well-known/api-catalog' output || fail 'missing catalog path'
+current_objects=(openapi.yaml .well-known/api-catalog docs/seat-reservations.md llms.txt)
+current_uploads=()
+for key in "${current_objects[@]}"; do current_uploads+=("put $key"); done
+assert_publication_steps "put $MOCK_VERSION_KEY" "${current_uploads[@]}" create-invalidation wait
+for key in "$MOCK_VERSION_KEY" "${current_objects[@]}"; do
+    grep -Fxq "/$key" output || fail "missing published path /$key"
+done
 "$publisher" >output
 SCENARIO=concurrent "$publisher" >output
 cmp -s preview current || fail 'identical retry changed content'
@@ -224,23 +243,31 @@ SCENARIO=force "$publisher" --force-version >output
 cmp -s preview snapshot && cmp -s snapshot current || fail 'override content differs from preview'
 grep -q 'put-object .*--if-match ' calls || fail 'override skipped the conditional write'
 assert_publication_steps "put $MOCK_VERSION_KEY" "get $MOCK_VERSION_KEY" "put $MOCK_VERSION_KEY" \
-    'put openapi.yaml' 'put .well-known/api-catalog' create-invalidation wait
+    "${current_uploads[@]}" create-invalidation wait
 : >calls
 SCENARIO=force_retry "$publisher" --force-version >output
 if grep -q 'put-object .*--if-match ' calls; then fail 'identical override retry replaced the snapshot'; fi
 expect_failure current_failure 'Could not update'
 cmp -s preview snapshot || fail 'current failure did not preserve the version'
 assert_publication_steps "put $MOCK_VERSION_KEY" "get $MOCK_VERSION_KEY" 'put openapi.yaml'
-rm -f snapshot current catalog
+rm -f snapshot current catalog guide index
 expect_failure catalog_failure 'Could not update /.well-known/api-catalog'
 assert_publication_steps "put $MOCK_VERSION_KEY" 'put openapi.yaml' 'put .well-known/api-catalog'
 cmp -s preview snapshot && cmp -s snapshot current || fail 'catalog failure did not preserve the schema uploads'
 [[ ! -e catalog ]] || fail 'catalog failure left a catalog object'
+expect_failure guide_failure 'Could not update /docs/seat-reservations.md'
+assert_publication_steps "put $MOCK_VERSION_KEY" "get $MOCK_VERSION_KEY" "${current_uploads[@]:0:3}"
+[[ ! -e guide && ! -e index ]] || fail 'guide failure published agent documentation'
+expect_failure index_failure 'Could not update /llms.txt'
+assert_publication_steps "put $MOCK_VERSION_KEY" "get $MOCK_VERSION_KEY" "${current_uploads[@]}"
+cmp -s docs/seat-reservations.md guide || fail 'index failure did not preserve the guide upload'
+[[ ! -e index ]] || fail 'index failure left an index object'
 : >calls
 "$publisher" >output
 assert_publication_steps "put $MOCK_VERSION_KEY" "get $MOCK_VERSION_KEY" \
-    'put openapi.yaml' 'put .well-known/api-catalog' create-invalidation wait
+    "${current_uploads[@]}" create-invalidation wait
 cmp -s schemas/api-catalog.json catalog || fail 'retry did not publish the catalog'
+cmp -s docs/llms.txt index || fail 'retry did not publish the index'
 expect_failure invalidation_failure 'Could not invalidate'
 cmp -s preview current || fail 'invalidation failure did not preserve the upload'
 

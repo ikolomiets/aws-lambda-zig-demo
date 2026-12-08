@@ -1,0 +1,10 @@
+# Electrit Operations API
+
+> Manage tenant-owned Seat Events through the SeatReservation API. List or create Events, check availability, place timed holds, and confirm reservations.
+
+Use a PASETO Bearer token on `https://api.electrit.com`. Submit a `SeatReservation` Operation and poll it by Operation UUID until it completes. Check its Result before reporting success.
+
+## API documentation
+
+- [Seat Reservation guide](https://api.electrit.com/docs/seat-reservations.md): Authentication, example requests, polling, and recovery after an uncertain submission.
+- [OpenAPI schema](https://api.electrit.com/openapi.yaml): Machine-readable request, response, and authentication definitions.
