@@ -142,6 +142,22 @@ See the deployment guide for
 [rollout and manual acceptance](DEPLOY_AWS_LAMBDA_WITH_SAM.md#outcome-log-rollout-and-manual-acceptance)
 and [investigation queries](DEPLOY_AWS_LAMBDA_WITH_SAM.md#investigate-structured-outcomes).
 
+## Processing metrics
+
+The Seat Reservation dashboard compares seat queue publishes, observed durable
+Results, and processing issues. Intake counts each successful seat publish,
+including a matching retry that sends another message. Seat Completion counts a
+Result when it observes a successful new write. A replay or readback of an
+authoritative winner is logged as `winner_observed`.
+
+Seat Submission reads SQS `SentTimestamp` and carries it in the optional
+`seat_origin_sent_ms` message attribute on local completions and native work.
+TigerBeetle Execution relays the attribute on native completions. When Seat
+Completion observes a successful new write, it measures milliseconds from that
+delivery's first enqueue. Missing, malformed, and future timestamps increment
+the missing-timing count. Telemetry emission does not affect processing or
+acknowledgment. See the [dashboard and triage guide](DEPLOY_AWS_LAMBDA_WITH_SAM.md#monitor-seat-reservation-processing).
+
 ## Rejection workflow
 
 When configured with `SeatReservationQueue`, intake routes the exact name

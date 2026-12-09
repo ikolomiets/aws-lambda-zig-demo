@@ -56,6 +56,7 @@ fn handler(context: lambda.Context, input: []const u8) ![]const u8 {
     const adapter = runtime orelse return error.NotInitialized;
     var options = adapter.options;
     options.logger.request_id = context.request.id;
+    options.logger.metrics = logging.seat_metrics.Sink.runtime(context.io, @field(context, "_").kv);
     options.query_allocator = context.gpa;
     options.deadline_ms = context.request.deadline_ms;
     return adapter.invoke(adapter.backend, context.arena, input, &options);
@@ -270,9 +271,17 @@ pub fn handle_invocation(
         return err;
     };
     defer event.deinit(arena);
-    defer trace.emit();
+    defer {
+        trace.emit();
+        trace.seat_issue(.submission);
+    }
     const record = &event.records[0];
     trace.record.sqs_message_id = record.message_id;
+    for (record.attributes) |attribute| {
+        if (!std.mem.eql(u8, attribute.key, "SentTimestamp")) continue;
+        trace.seat_origin_ms = logging.seat_metrics.parse_timestamp(attribute.value);
+        break;
+    }
     const retry = if (comptime @TypeOf(backend) == *Runtime) scoped: {
         var effects: RuntimeEffects = .{
             .resources = backend,

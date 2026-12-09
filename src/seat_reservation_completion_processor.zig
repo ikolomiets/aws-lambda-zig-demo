@@ -51,6 +51,7 @@ fn handler(context: lambda.Context, input: []const u8) ![]const u8 {
     const adapter = runtime orelse return error.NotInitialized;
     var options = adapter.options;
     options.logger.request_id = context.request.id;
+    options.logger.metrics = logging.seat_metrics.Sink.runtime(context.io, @field(context, "_").kv);
     options.now = std.Io.Clock.real.now(context.io).toSeconds();
     return adapter.invoke(adapter.backend, context.arena, input, &options);
 }
@@ -213,9 +214,13 @@ pub fn handle_invocation(
         return err;
     };
     defer event.deinit(arena);
-    defer trace.emit();
+    defer {
+        trace.emit();
+        trace.seat_issue(.completion);
+    }
     const record = &event.records[0];
     trace.record.sqs_message_id = record.message_id;
+    trace.seat_origin_ms = logging.seat_metrics.read_origin(record.message_attributes);
     const retry = if (comptime @TypeOf(backend) == *Runtime) scoped: {
         var effects: RuntimeEffects = .{ .resources = backend, .trace = &trace };
         break :scoped process_record(arena, record.message_id, record.body, options, &trace, &effects);
@@ -299,6 +304,14 @@ fn process_record(
         }
     }
     trace.finish(.INFO, "finalization", if (summary.winner) "winner_observed" else "finalized", null);
+    if (!summary.winner) {
+        trace.logger.metrics.finalized(
+            trace.record.command,
+            trace.record.result_type.?,
+            trace.record.failure_code,
+            trace.seat_origin_ms,
+        );
+    }
     return false;
 }
 
@@ -1541,6 +1554,9 @@ test "seat finalization summaries describe authoritative winners and retain retr
         const arena = storage.allocator();
         var observer = logging.TestObserver.init(arena);
         observer.fail = true;
+        var metrics: logging.seat_metrics.TestObserver = .{ .arena = arena, .fail = true };
+        var logger = observer.logger();
+        logger.metrics = metrics.sink();
         var backend: test_support.Backend = .{
             .allocator = arena,
             .event = try test_support.ready_event(arena),
@@ -1558,7 +1574,7 @@ test "seat finalization summaries describe authoritative winners and retain retr
         const response = try handle_invocation(arena, event, &.{
             .operations_table = "Operations",
             .now = 2,
-            .logger = observer.logger(),
+            .logger = logger,
         }, &backend);
         const parsed = try std.json.parseFromSlice(std.json.Value, arena, response, .{});
         try std.testing.expectEqual(@as(usize, @intFromBool(std.mem.eql(u8, case.outcome, "retry"))), parsed.value.object.get("batchItemFailures").?.array.items.len);
@@ -1567,6 +1583,20 @@ test "seat finalization summaries describe authoritative winners and retain retr
         try std.testing.expectEqualStrings(case.outcome, record.outcome);
         try std.testing.expectEqualDeep(case.result_type, record.result_type);
         try std.testing.expectEqualDeep(case.code, record.failure_code);
+        if (std.mem.eql(u8, case.outcome, "winner_observed")) {
+            try std.testing.expectEqual(0, metrics.records.items.len);
+        } else {
+            try std.testing.expectEqual(1, metrics.records.items.len);
+            const observation = metrics.records.items[0];
+            if (std.mem.eql(u8, case.outcome, "finalized")) {
+                try std.testing.expectEqual(1, observation.get("Finalized").?.integer);
+                try std.testing.expectEqual(1, observation.get("LatencyUnavailable").?.integer);
+                try std.testing.expect(!observation.contains("QueueToResultMs"));
+            } else {
+                try std.testing.expectEqualStrings(case.outcome, observation.get("Issue").?.string);
+                try std.testing.expect(!observation.contains("Finalized"));
+            }
+        }
         if (std.mem.eql(u8, case.outcome, "retry")) {
             try std.testing.expectEqualStrings(if (case.read_error != null) "winner_read" else "winner_validate", record.stage);
         }
@@ -1577,6 +1607,39 @@ test "seat finalization summaries describe authoritative winners and retain retr
             .report_attempts = @intFromBool(std.mem.eql(u8, case.outcome, "acknowledged_invalid")),
             .reports = @intFromBool(std.mem.eql(u8, case.outcome, "acknowledged_invalid")),
         });
+    }
+}
+
+test "durable native completion measures valid queue timing and counts missing coverage" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const body = try test_support.completion_message(arena, 1);
+    for ([_][]const u8{ "1700000000000", "malformed", "9223372036854775807" }, 0..) |origin, index| {
+        var backend: test_support.Backend = .{ .allocator = arena, .event = try test_support.ready_event(arena) };
+        var metrics: logging.seat_metrics.TestObserver = .{ .arena = arena };
+        const input = try @import("runtime_test_support").sqs_event_with_metadata(arena, "confirmation", body, .{
+            .attributes = std.json.Value{ .object = .empty },
+            .message_attributes = .{ .seat_origin_sent_ms = .{ .dataType = "String", .stringValue = origin } },
+        });
+        const response = try handle_invocation(arena, input, &.{
+            .operations_table = "Operations",
+            .now = 2,
+            .logger = .{ .metrics = metrics.sink() },
+        }, &backend);
+        try std.testing.expectEqualStrings(seat_ack, response);
+        try std.testing.expectEqual(1, metrics.records.items.len);
+        const observation = metrics.records.items[0];
+        try std.testing.expectEqual(1, observation.get("Finalized").?.integer);
+        try std.testing.expectEqualStrings("confirm_seats", observation.get("Command").?.string);
+        if (index == 0) {
+            const timestamp = observation.get("_aws").?.object.get("Timestamp").?.integer;
+            try std.testing.expectEqual(timestamp - 1700000000000, observation.get("QueueToResultMs").?.integer);
+            try std.testing.expect(!observation.contains("LatencyUnavailable"));
+        } else {
+            try std.testing.expectEqual(1, observation.get("LatencyUnavailable").?.integer);
+            try std.testing.expect(!observation.contains("QueueToResultMs"));
+        }
     }
 }
 

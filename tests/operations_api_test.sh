@@ -253,6 +253,8 @@ do
     contains "$grant" "FunctionName: !Ref $function"
     contains_line "$grant" "      SourceArn: !Sub $source_arn/$route"
 done
+dashboard_name='${AWS::StackName}-seat-reservations-${AWS::Region}'
+contains_line "$(template_section SeatReservationDashboard)" "      DashboardName: !Sub '$dashboard_name'"
 output="$(sed -n '/^Outputs:/,$p' "$REPOSITORY_ROOT/template.yaml")"
 contains "$output" 'OperationsApiUrl:'
 contains "$output" 'https://${OperationsApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}'

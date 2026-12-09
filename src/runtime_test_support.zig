@@ -43,13 +43,25 @@ pub fn sqs_event(
     message_id: []const u8,
     body: []const u8,
 ) ![]const u8 {
+    return sqs_event_with_metadata(allocator, message_id, body, .{
+        .attributes = std.json.Value{ .object = .empty },
+        .message_attributes = std.json.Value{ .object = .empty },
+    });
+}
+
+pub fn sqs_event_with_metadata(
+    allocator: std.mem.Allocator,
+    message_id: []const u8,
+    body: []const u8,
+    metadata: anytype,
+) ![]const u8 {
     return std.json.Stringify.valueAlloc(allocator, .{
         .Records = &.{.{
             .messageId = message_id,
             .receiptHandle = "receipt",
             .body = body,
-            .attributes = std.json.Value{ .object = .empty },
-            .messageAttributes = std.json.Value{ .object = .empty },
+            .attributes = metadata.attributes,
+            .messageAttributes = metadata.message_attributes,
             .md5OfBody = "md5",
             .eventSource = "aws:sqs",
             .eventSourceARN = "arn",

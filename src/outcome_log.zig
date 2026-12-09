@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+pub const seat_metrics = @import("seat_metrics.zig");
 
 pub const size_max = 8 * 1024;
 pub const Level = enum { INFO, WARN, ERROR };
@@ -10,13 +11,11 @@ pub const Component = enum {
     tigerbeetle_executor,
     tigerbeetle_completion,
 };
-pub const Observer = struct {
-    context: *anyopaque,
-    write: *const fn (*anyopaque, []const u8) anyerror!void,
-};
+pub const Observer = seat_metrics.Observer;
 pub const Logger = struct {
     request_id: ?[]const u8 = null,
     observer: ?Observer = null,
+    metrics: seat_metrics.Sink = .{},
 };
 pub const NativeCount = struct { family: []const u8, code: u32, count: u32 };
 pub const Record = struct {
@@ -51,6 +50,8 @@ pub const Context = struct {
     logger: Logger,
     record: Record,
     uuid_buffer: [36]u8 = undefined,
+    seat_origin_ms: ?i64 = null,
+    seat_native_record: bool = false,
 
     pub fn init(logger: Logger, component: Component) Context {
         return .{ .logger = logger, .record = .{
@@ -81,6 +82,12 @@ pub const Context = struct {
 
     pub fn emit(self: *const Context) void {
         emit_record(&self.logger, &self.record);
+    }
+
+    pub fn seat_issue(self: *const Context, hop: seat_metrics.Hop) void {
+        if (self.record.sqs_message_id == null) return;
+        const issue = std.meta.stringToEnum(seat_metrics.Issue, self.record.outcome) orelse return;
+        self.logger.metrics.record_issue(hop, issue, std.mem.eql(u8, self.record.stage, "native"));
     }
 
     /// SDK diagnostics are borrowed only during this synchronous call, before deinit.

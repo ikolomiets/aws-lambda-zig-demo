@@ -76,7 +76,10 @@ fn handler(ctx: lambda.Context, event: []const u8) ![]const u8 {
         @field(ctx, "_").kv,
         intake,
         now,
-        .{ .request_id = ctx.request.id },
+        .{
+            .request_id = ctx.request.id,
+            .metrics = logging.seat_metrics.Sink.runtime(ctx.io, @field(ctx, "_").kv),
+        },
     );
 }
 
@@ -381,6 +384,7 @@ fn post_invocation_outcome(
     };
     trace.identify(parsed.id);
     if (parsed.body) |body| trace.record.command = logging.recognized_command(&body);
+    const is_seat = std.mem.eql(u8, parsed.name, "SeatReservation");
     trace.record.stage = "route";
     var queue_key_buffer: [operation_queue_key_size_max]u8 = undefined;
     const queue_key = operation_queue_key(parsed.name, &queue_key_buffer) catch |err| {
@@ -394,6 +398,9 @@ fn post_invocation_outcome(
     trace.record.stage = "persist_create";
     const created = intake.create(arena, &parsed, trace) catch |err| {
         trace.record.reason = @errorName(err);
+        if (is_seat and err != error.OperationConflict) {
+            trace.logger.metrics.intake_fault(.persist_create);
+        }
         return switch (err) {
             error.OperationConflict => .conflict,
             else => .internal_server_error,
@@ -416,10 +423,12 @@ fn post_invocation_outcome(
     trace.record.stage = "publish";
     intake.send(arena, queue_url, message, trace) catch |err| {
         trace.record.reason = @errorName(err);
+        if (is_seat) trace.logger.metrics.intake_fault(.publish);
         return .service_unavailable;
     };
 
     trace.finish(.INFO, "publish", "accepted", null);
+    if (is_seat) trace.logger.metrics.queue_publish(trace.record.command);
     return operation_success_outcome(allocator, &created, trace);
 }
 
@@ -2217,6 +2226,44 @@ test "intake matching completed retries log the saved outcome without publicatio
         try std.testing.expectEqualStrings("winner_observed", record.outcome);
         try std.testing.expectEqualStrings(logging.result_type(&completion), record.result_type.?);
         try std.testing.expectEqual(@as(?u16, 200), record.http_status);
+    }
+}
+
+test "seat intake metrics distinguish queue traffic from write and publish failures" {
+    const cases = [_]struct {
+        name: []const u8 = "SeatReservation",
+        create_error: ?anyerror = null,
+        send_error: ?anyerror = null,
+        metric: ?[]const u8,
+        status: i64,
+    }{
+        .{ .metric = "QueuePublishes", .status = 200 },
+        .{ .metric = "IntakeFaults", .status = 500, .create_error = error.AWSFailure },
+        .{ .metric = "IntakeFaults", .status = 503, .send_error = error.AWSFailure },
+        .{ .metric = null, .status = 409, .create_error = error.OperationConflict },
+        .{ .metric = null, .status = 200, .name = "TigerBeetle" },
+    };
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    for (cases) |case| {
+        var metrics: logging.seat_metrics.TestObserver = .{ .arena = arena, .fail = true };
+        var backend: FakeIntake = .{ .create_error = case.create_error, .send_error = case.send_error };
+        const input = try std.fmt.allocPrint(arena,
+            \\{{"id":"00112233-4455-6677-8899-aabbccddeeff","name":"{s}","body":{{"command":"reserve_seats"}}}}
+        , .{case.name});
+        const response = try test_support.submit(arena, &.{
+            .input = input,
+            .subject = "tenant-a",
+            .operation_name = case.name,
+            .logger = .{ .metrics = metrics.sink() },
+        }, &backend);
+        const http_response = try std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{});
+        try std.testing.expectEqual(case.status, http_response.object.get("statusCode").?.integer);
+        try std.testing.expectEqual(@as(usize, @intFromBool(case.metric != null)), metrics.records.items.len);
+        if (case.metric) |metric| {
+            try std.testing.expectEqual(1, metrics.records.items[0].get(metric).?.integer);
+        }
     }
 }
 
