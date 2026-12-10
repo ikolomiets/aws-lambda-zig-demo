@@ -42,7 +42,7 @@ The gateway is disabled by default; enabling it adds EC2 and Elastic IP charges.
 - [PASETO expiration cutover](#paseto-expiration-cutover)
 - [Gateway operation](#7-configure-and-operate-the-wireguard-gateway) · [Gateway diagnostics](#diagnose-failures) · [Key rotation](#rotate-wireguard-keys)
 - [API checks](#8-test-query-get-and-intake-post) · [API access logs](#inspect-api-access-logs) · [Lambda logs](#9-download-lambda-logs)
-- [Seat Reservation dashboard](#monitor-seat-reservation-processing)
+- [Operations dashboard](#monitor-operations)
 - [Custom API domain and Cloudflare DNS](#custom-api-domain-and-cloudflare-dns)
 - [Publish the Operations API schema](#publish-the-operations-api-schema)
 - [Operation persistence utility](#10-create-read-update-and-delete-persisted-operations) · [Seat Event utility](#seat-event-metadata-utility) · [Ledger counter utility](#global-ledger-counter-utility) · [Queue utility](#11-send-receive-and-check-queued-operations)
@@ -464,8 +464,8 @@ the stack.
 The Completion processor function uses `provided.al2023`, ARM64, 128 MB, and a 15-second
 timeout. It has no Function URL, authentication configuration, or VPC
 attachment. Its explicit role can poll only `CompletionQueue` and can call
-only `dynamodb:UpdateItem` on `OperationsTable`. Its only application
-environment value is `OPERATIONS_TABLE_NAME`.
+only `dynamodb:UpdateItem` on `OperationsTable`. It reads
+`OPERATIONS_TABLE_NAME` and `METRICS_STACK_NAME` from the environment.
 
 Both seat processors use `provided.al2023`, ARM64, 128 MiB and a 15-second
 timeout, with basic CloudWatch logging, no Function URL and no VPC attachment.
@@ -474,9 +474,9 @@ Their mappings use batch size 1, zero batching delay and
 Each standard seat queue has 90-second visibility, default retention and no
 redrive policy. Existing native mappings retain batch sizes 10 and 1.
 
-The stack owns the Seat Reservation CloudWatch dashboard and four metric filters
-on the Operations API access log group. The Seat Submission, TigerBeetle
-Execution, and Seat Completion mappings enable `EventCount` metrics.
+The stack owns the Operations CloudWatch dashboard and four metric filters
+on the Operations API access log group. All four SQS event source mappings
+enable `EventCount` metrics.
 
 | Function | Table permissions | Queue permissions |
 | --- | --- | --- |
@@ -3136,55 +3136,70 @@ For Seat Event listing, filter `stage = "events_query"` to compare transport
 attempts with the final SQS retry summary using the Lambda request and SQS
 message IDs. The attempt counter starts at one for each DynamoDB Query page.
 
-### Monitor Seat Reservation processing
+### Monitor Operations
 
-Use a full SAM update with the current Lambda packages to add the dashboard,
-access-log metric filters, event source mapping metrics, and metrics environment
-bindings. Development code sync handles later code-only updates. The deployer
-needs permissions to manage the stack's CloudWatch dashboard, Logs metric
-filters, and Lambda event source mappings. Custom metrics, log ingestion, and
-dashboard usage are subject to [CloudWatch pricing](https://aws.amazon.com/cloudwatch/pricing/).
+Use a full SAM update with the current Lambda packages to replace the Seat
+Reservation dashboard with the Operations dashboard. The update adds
+`METRICS_STACK_NAME` to all seven Lambdas, enables `EventCount` on all four
+SQS mappings, and sets `ORIGIN_TIMESTAMP_ATTRIBUTE` on TigerBeetle Execution
+to the existing `seat_origin_sent_ms` attribute. Refresh saved dashboard links
+using the new `OperationsDashboardName` output. Development code sync handles
+later code-only updates.
 
-For the Electrit deployment, the [dashboard shortcut](https://dashboard.electrit.com/)
-opens the CloudWatch console. Sign in to the AWS account that owns the stack with
-permission to view the dashboard and its metrics.
+The deployer needs permissions to manage the stack's CloudWatch dashboard,
+Logs metric filters, and Lambda event source mappings. Custom metrics, log
+ingestion, and dashboard usage are subject to
+[CloudWatch pricing](https://aws.amazon.com/cloudwatch/pricing/).
 
-Use the stack output `SeatReservationDashboardName` to find the dashboard under
-**CloudWatch → Dashboards**. For the default stack and Region, the name is
-`aws-lambda-zig-demo-seat-reservations-ca-central-1`. The name includes the
-Region because dashboard names are account-wide. The command below uses the same
-profile and Region as deployment.
+Use the stack output to find the dashboard under **CloudWatch → Dashboards**.
+The default name is `aws-lambda-zig-demo-operations-ca-central-1`. The name
+includes the Region because dashboard names are account-wide.
 
 ```sh
 aws cloudformation describe-stacks \
   --stack-name "${STACK_NAME:-aws-lambda-zig-demo}" \
-  --query 'Stacks[0].Outputs[?OutputKey==`SeatReservationDashboardName`].OutputValue | [0]' \
+  --query 'Stacks[0].Outputs[?OutputKey==`OperationsDashboardName`].OutputValue | [0]' \
   --output text --profile "${AWS_PROFILE:-dev}" --region "${AWS_REGION:-ca-central-1}"
 ```
 
-Start with the first two rows. Each point covers one minute. An empty series
-means CloudWatch has no sample for that period. The first-queue-to-durable-Result
-latency excludes API handling and client polling. Check the sample count before
-interpreting p95 or p99, and compare queue publishes with observed new Results
-as trends. A republish adds a publish attempt, and readback after an uncertain
-write can observe a Result without adding a new Result sample.
+Start with Lambda invocations, errors, throttles, and p95 duration. Compare
+queue age and depth with event source mapping failures and final SQS record
+outcomes. A Lambda can report partial-batch retries while its invocation error
+count stays at zero. The API access-log charts count route-level responses,
+including throttles and errors returned by API Gateway before invoking a function.
+
+Application metrics use the `AwsLambdaZigDemo/Operations` namespace with
+`StackName` and `Component` dimensions. HTTP response classes, cache outcomes,
+Intake fault stages, and SQS record outcomes use bounded dimensions. Query counts
+cache hits and misses before tenant filtering. Authentication counts invocations
+that exhaust the handler's time budget. TigerBeetle Execution measures native
+duration once per batch that reaches native execution, including failed native
+work, and counts native-phase record retries.
+
+The Seat Reservation section retains the business series under
+`AwsLambdaZigDemo/SeatReservation`. Compare publishes and newly observed
+durable Results as trends. Republished messages add publish samples, and
+readback after an uncertain write can observe a Result without adding a sample.
+First-queue-to-durable-Result latency starts at SQS enqueue and ends at the
+observed new write. Check its sample count and missing-timing count before
+interpreting percentiles. See the [Seat Reservation processing metrics](SEAT_RESERVATION.md#processing-metrics).
 
 | What you see | Where to look next |
 | --- | --- |
-| Seat queue age and visible depth rise | Use the matching hop's queue flow, Lambda throttles, concurrency, invocation errors, and event source mapping failures to check whether it is draining. |
-| Results fall while retries or invalid acknowledgments rise | Open the affected hop's log group. Filter `schema_version = 1` by `stage`, `reason`, or `operation_id`. A partial-batch retry can coexist with zero Lambda invocation errors, and repeatedly received messages can disappear from the oldest-message metric. |
-| `insufficient_seats` rises, with steady latency and drain | Check demand and available capacity. For rising `reservation_expired` or `outside_sale_window`, compare queue and completion delays with the hold duration and Seat Sale Window. |
-| Native execution p95 or native-phase retries rise | Check the shared TigerBeetle queue and execution logs. When WireGuard is enabled, the EC2 status widget shows gateway host and system health. Use [gateway diagnostics](#diagnose-failures) to check the tunnel and native reachability. |
-| DynamoDB read/write throttles rise | Identify Operations, Seat Events, or the selected Ledger Counter table. Shared table and API charts include traffic from other Operations. Use seat logs to attribute impact. |
-| Submit or poll 429s or 5xx responses rise | Check access logs for the affected route and the matching Intake or Query Lambda. Use the seat intake persistence and publish metrics to check the path to the first queue, including write/send gaps. |
+| Queue age and visible depth rise | Check the affected Lambda's errors and throttles, event source mapping failures, and SQS record retries. |
+| Results fall while retries or invalid acknowledgments rise | Open the affected Lambda logs. For structured processing records, filter `schema_version = 1` by `stage`, `reason`, or `operation_id`. |
+| `insufficient_seats` rises with steady latency and queue drain | Check demand and available capacity. For `reservation_expired` or `outside_sale_window`, compare queue and completion delays with the hold duration and Seat Sale Window. |
+| Native p95 or native-phase retries rise | Check the shared TigerBeetle queue and execution logs. With WireGuard enabled, check the EC2 status widget and [gateway diagnostics](#diagnose-failures). |
+| DynamoDB throttles rise | Identify the Operations, Pending Sign-ins, Seat Events, or selected Ledger Counter table. Use handler logs to attribute effects on shared tables. |
+| Submit or poll 429s or 5xx responses rise | Compare API access logs with Intake and Query HTTP metrics. For submissions, check the persistence and publish fault series. |
 
-For acceptance in an authorized test stack, use the [seat workflow scenarios](#seat-workflow-evidence-and-deployed-scenarios)
-and exercise steady demand, a burst, and a controlled slowdown at each hop.
-Verify that the first two rows distinguish a stalled workflow from capacity
-rejection and missing samples, and that an operator can locate the affected hop
-within 30 seconds at desktop width. Use observed reserve and confirm latency,
-the configured hold duration, and the sale deadline to establish separate
-targets before configuring paging.
+For acceptance in an authorized test stack, exercise the
+[Seat Reservation scenarios](#seat-workflow-evidence-and-deployed-scenarios)
+and representative Query, Authentication, and TigerBeetle workloads. Verify
+that the dashboard shows activity in the correct component and that the
+business section distinguishes stalled processing from capacity rejection.
+Use observed reserve and confirm latency, the configured hold duration, and
+the sale deadline to establish separate latency targets.
 
 ## 10. Create, read, update, and delete persisted Operations
 

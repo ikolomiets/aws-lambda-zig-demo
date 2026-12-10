@@ -8,6 +8,9 @@ const bearer_auth = @import("bearer_auth");
 const operation = @import("operation");
 const operation_persistence = @import("operation_persistence");
 
+const metrics = @import("outcome_log").metrics;
+const component = "query";
+
 pub const std_options: std.Options = .{
     .log_scope_levels = &.{.{
         .scope = .aws_sdk,
@@ -61,13 +64,15 @@ fn handler(ctx: lambda.Context, event: []const u8) ![]const u8 {
     };
     const authentication_now = std.Io.Clock.real.now(ctx.io);
     const monotonic_now_ns = std.Io.Clock.awake.now(ctx.io).toNanoseconds();
-    return handleInvocation(
+    const sink = metrics.Sink.runtime(ctx.io, @field(ctx, "_").kv);
+    return handle_invocation_observed(
         ctx.arena,
         event,
         @field(ctx, "_").kv,
         query,
         authentication_now,
         monotonic_now_ns,
+        &sink,
     );
 }
 
@@ -283,22 +288,48 @@ fn handleInvocation(
     authentication_now: std.Io.Timestamp,
     monotonic_now_ns: i96,
 ) []const u8 {
+    return handle_invocation_observed(
+        allocator,
+        event,
+        environment,
+        query,
+        authentication_now,
+        monotonic_now_ns,
+        &.{},
+    );
+}
+
+fn handle_invocation_observed(
+    allocator: Allocator,
+    event: []const u8,
+    environment: *const std.process.Environ.Map,
+    query: QueryAdapter,
+    authentication_now: std.Io.Timestamp,
+    monotonic_now_ns: i96,
+    sink: *const metrics.Sink,
+) []const u8 {
+    var status: u16 = 500;
+    defer sink.http_response(component, status);
     var transport = aws_http.Request.parse(allocator, event) catch {
         const response = response_from_outcome(allocator, .internal_server_error);
         return aws_http.encode_response(allocator, &response) catch internal_server_error_response;
     };
     defer transport.deinit();
     const request = transport.application_request();
-    var response = handle_http(
+    var response = response_from_outcome(allocator, invocationOutcome(
         allocator,
         &request,
         environment,
         query,
         authentication_now,
         monotonic_now_ns,
-    );
+        sink,
+    ));
     defer response.deinit();
-    return aws_http.encode_response(allocator, &response) catch internal_server_error_response;
+    const encoded = aws_http.encode_response(allocator, &response) catch
+        return internal_server_error_response;
+    status = @backingInt(response.status);
+    return encoded;
 }
 
 pub fn handle_http(
@@ -316,6 +347,7 @@ pub fn handle_http(
         query,
         authentication_now,
         monotonic_now_ns,
+        &.{},
     ));
 }
 
@@ -336,6 +368,7 @@ fn invocationOutcome(
     query: QueryAdapter,
     authentication_now: std.Io.Timestamp,
     monotonic_now_ns: i96,
+    sink: *const metrics.Sink,
 ) InvocationOutcome {
     var identity = bearer_auth.authenticate(
         allocator,
@@ -360,6 +393,7 @@ fn invocationOutcome(
         request,
         query,
         monotonic_now_ns,
+        sink,
     );
 }
 
@@ -369,6 +403,7 @@ fn queryInvocationOutcome(
     request: *const http.HttpRequest,
     query: QueryAdapter,
     monotonic_now_ns: i96,
+    sink: *const metrics.Sink,
 ) InvocationOutcome {
     std.debug.assert(tenant.len > 0);
     std.debug.assert(tenant.len <= operation.tenant_size_max);
@@ -376,7 +411,9 @@ fn queryInvocationOutcome(
     const id = operationIDFromRawPath(request.path) catch {
         return .bad_request;
     };
-    if (query.cache.getFresh(id, monotonic_now_ns)) |cached| {
+    const fresh = query.cache.getFresh(id, monotonic_now_ns);
+    sink.cache_lookup(component, fresh != null);
+    if (fresh) |cached| {
         if (!std.mem.eql(u8, cached.tenant, tenant)) return .not_found;
         const body = allocator.dupe(u8, cached.body) catch {
             return .internal_server_error;
@@ -1393,6 +1430,50 @@ test "authenticated query preserves full 96 KiB Result inside HTTP metadata fram
     const decoded = try operation.parseOutputJSON(arena.allocator(), body);
     try std.testing.expectEqualStrings(payload, decoded.state.completed.success.string);
     try std.testing.expectEqualStrings("lambda-test-user", decoded.tenant);
+}
+
+test "query reports one response and cache outcome per authenticated poll" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const token = try testToken(0x72);
+    defer std.testing.allocator.free(token);
+    var environment = try testEnvironment(0x72);
+    defer environment.deinit();
+    const event = try testRequestEvent(.{
+        .method = .GET,
+        .token = token,
+        .raw_path = "/operations/00112233-4455-6677-8899-aabbccddeeff",
+    });
+    defer std.testing.allocator.free(event);
+
+    var cache: OperationCache = undefined;
+    OperationCache.init(&cache, arena);
+    defer cache.deinit();
+    var fake: FakeQuery = .{ .response = testOperation("lambda-test-user", .completed) };
+    var observer: metrics.TestObserver = .{ .arena = arena, .fail = true };
+    const sink = observer.sink();
+    for ([_][]const u8{ "miss", "hit" }, 0..) |expected, index| {
+        const response = handle_invocation_observed(
+            arena,
+            event,
+            &environment,
+            QueryAdapter.init(&fake, &cache),
+            bearer_auth.testing.timestamp(1000),
+            0,
+            &sink,
+        );
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{});
+        try std.testing.expectEqual(200, parsed.object.get("statusCode").?.integer);
+        const cache_metric = observer.records.items[index * 2];
+        try std.testing.expectEqualStrings(expected, cache_metric.get("Outcome").?.string);
+        try std.testing.expectEqual(1, cache_metric.get("CacheLookups").?.integer);
+        const response_metric = observer.records.items[index * 2 + 1];
+        try std.testing.expectEqualStrings("2xx", response_metric.get("StatusClass").?.string);
+        try std.testing.expectEqual(1, response_metric.get("HttpResponses").?.integer);
+    }
+    try std.testing.expectEqual(4, observer.records.items.len);
+    try std.testing.expectEqual(1, fake.read_count);
 }
 
 /// Runs the authenticated query handler with a local persistence response and an empty cache.

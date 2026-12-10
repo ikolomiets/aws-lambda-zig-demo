@@ -12,8 +12,6 @@ const receipt_handle_size_max = 64 * 1024;
 const attribute_count_max = 64;
 const attribute_name_size_max = 256;
 const attribute_value_size_max = 256 * 1024;
-const seat_origin_attribute_size_max = logging.seat_metrics.origin_attribute.len +
-    logging.seat_metrics.timestamp_digits_max + "String".len;
 const receive_message_count_max: i32 = 1;
 const receive_wait_time_seconds: i32 = 20;
 const attribute_names_all = [_]sqs.types.QueueAttributeName{.all};
@@ -71,17 +69,21 @@ pub const Sender = struct {
         body: []const u8,
         trace: ?*const logging.Context,
     ) !void {
+        return self.send_observed_with_attribute(arena, queue_url, body, null, trace);
+    }
+
+    /// Optional transport metadata is omitted when it cannot fit alongside a valid body.
+    pub fn send_observed_with_attribute(
+        self: *Self,
+        arena: Allocator,
+        queue_url: []const u8,
+        body: []const u8,
+        attribute: ?Attribute,
+        trace: ?*const logging.Context,
+    ) !void {
         var request = try send_request(queue_url, body);
-        var origin_buffer: [logging.seat_metrics.timestamp_digits_max]u8 = undefined;
-        var origin_attribute: [1]aws.map.MapEntry(sqs.types.MessageAttributeValue) = undefined;
-        if (trace) |observer| {
-            request.message_attributes = seat_origin_attributes(
-                body.len,
-                observer.seat_origin_ms,
-                &origin_buffer,
-                &origin_attribute,
-            );
-        }
+        var storage: [1]aws.map.MapEntry(sqs.types.MessageAttributeValue) = undefined;
+        request.message_attributes = message_attributes(body.len, attribute, &storage);
         var diagnostic: sqs.ServiceError = undefined;
         _ = self.client.sendMessage(arena, request, .{ .diagnostic = &diagnostic }) catch |err| {
             if (trace) |observer| observer.aws_error(err, &diagnostic);
@@ -91,24 +93,23 @@ pub const Sender = struct {
     }
 };
 
-fn seat_origin_attributes(
+fn message_attributes(
     body_size: usize,
-    origin_ms: ?i64,
-    buffer: *[logging.seat_metrics.timestamp_digits_max]u8,
-    attribute: *[1]aws.map.MapEntry(sqs.types.MessageAttributeValue),
+    attribute: ?Attribute,
+    storage: *[1]aws.map.MapEntry(sqs.types.MessageAttributeValue),
 ) ?[]const aws.map.MapEntry(sqs.types.MessageAttributeValue) {
-    const origin = origin_ms orelse return null;
-    std.debug.assert(origin > 0);
+    const value = attribute orelse return null;
+    const data_type = "String";
     std.debug.assert(body_size <= message_size_max);
-    if (body_size > message_size_max - seat_origin_attribute_size_max) return null;
-    attribute[0] = .{
-        .key = logging.seat_metrics.origin_attribute,
-        .value = .{
-            .data_type = "String",
-            .string_value = std.fmt.bufPrint(buffer, "{d}", .{origin}) catch unreachable,
-        },
+    if (value.key.len == 0 or value.key.len > attribute_name_size_max) return null;
+    if (value.value.len == 0 or value.value.len > message_size_max) return null;
+    const attribute_size = value.key.len + value.value.len + data_type.len;
+    if (attribute_size > message_size_max - body_size) return null;
+    storage[0] = .{
+        .key = value.key,
+        .value = .{ .data_type = data_type, .string_value = value.value },
     };
-    return attribute;
+    return storage;
 }
 
 /// Owns SQS configuration and operations for one fixed queue.
@@ -414,16 +415,16 @@ test "requests use the configured URL and fixed queue contracts" {
     try std.testing.expectEqual(sqs.types.QueueAttributeName.all, attributes.attribute_names.?[0]);
 }
 
-test "seat timing fits alongside the Processor Message in the SQS request" {
-    var buffer: [logging.seat_metrics.timestamp_digits_max]u8 = undefined;
-    var attributes: [1]aws.map.MapEntry(sqs.types.MessageAttributeValue) = undefined;
-    const length = message_size_max - seat_origin_attribute_size_max;
-    try std.testing.expectEqual(null, seat_origin_attributes(length, null, &buffer, &attributes));
-    try std.testing.expectEqual(null, seat_origin_attributes(length + 1, 1, &buffer, &attributes));
-    const attribute = seat_origin_attributes(length, std.math.maxInt(i64), &buffer, &attributes).?[0];
-    try std.testing.expectEqualStrings("seat_origin_sent_ms", attribute.key);
+test "optional string metadata is included only when it fits the SQS request" {
+    const sample: Attribute = .{ .key = "timestamp", .value = "9223372036854775807" };
+    var storage: [1]aws.map.MapEntry(sqs.types.MessageAttributeValue) = undefined;
+    const length = message_size_max - sample.key.len - sample.value.len - "String".len;
+    try std.testing.expectEqual(null, message_attributes(length, null, &storage));
+    try std.testing.expectEqual(null, message_attributes(length + 1, sample, &storage));
+    const attribute = message_attributes(length, sample, &storage).?[0];
+    try std.testing.expectEqualStrings(sample.key, attribute.key);
     try std.testing.expectEqualStrings("String", attribute.value.data_type);
-    try std.testing.expectEqualStrings("9223372036854775807", attribute.value.string_value.?);
+    try std.testing.expectEqualStrings(sample.value, attribute.value.string_value.?);
 }
 
 test "send and delete requests reject empty and oversized values" {

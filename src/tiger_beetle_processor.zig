@@ -4,6 +4,8 @@ const lambda = @import("aws-lambda");
 const processor_message = @import("processor_message");
 const operation = @import("operation");
 const logging = @import("outcome_log");
+const observability = @import("operation_observability");
+const component = "tigerbeetle_executor";
 const sqs_queue = @import("sqs_queue");
 const tigerbeetle = @import("tigerbeetle");
 
@@ -46,7 +48,7 @@ var runtime_completion_publisher: ?CompletionPublisher = null;
 pub fn main(init: std.process.Init) void {
     var resources: RuntimeResources = undefined;
     resources.init(init) catch |err| {
-        var trace = logging.Context.init(.{}, .tigerbeetle_executor);
+        var trace = logging.Context.init(.{}, component);
         trace.finish(.ERROR, "initialization", "retry", @errorName(err));
         trace.emit();
         return;
@@ -69,10 +71,10 @@ fn handler(ctx: lambda.Context, event: []const u8) ![]const u8 {
         return error.CompletionPublisherNotInitialized;
     };
     const env = @field(ctx, "_").kv;
-    publisher.seat_completion_queue = env.get("SEAT_COMPLETION_QUEUE_URL");
+    publisher.origin_timestamp_attribute = env.get("ORIGIN_TIMESTAMP_ATTRIBUTE");
     return handle_invocation_observed(ctx.arena, event, execution, publisher, .{
         .request_id = ctx.request.id,
-        .metrics = logging.seat_metrics.Sink.runtime(ctx.io, env),
+        .metrics = logging.metrics.Sink.runtime(ctx.io, env),
     });
 }
 
@@ -147,9 +149,17 @@ const RuntimeResources = struct {
         arena: Allocator,
         result_queue: ?[]const u8,
         body: []const u8,
+        attribute: ?sqs_queue.Attribute,
         trace: ?*const logging.Context,
     ) !void {
-        return resources.completion_queue.sender.send_observed(arena, result_queue orelse resources.completion_queue.queue_url, body, trace);
+        const queue_url = result_queue orelse resources.completion_queue.queue_url;
+        return resources.completion_queue.sender.send_observed_with_attribute(
+            arena,
+            queue_url,
+            body,
+            attribute,
+            trace,
+        );
     }
 };
 
@@ -270,9 +280,15 @@ const ExecutionAdapter = struct {
 
 const CompletionPublisher = struct {
     context: *anyopaque,
-    trace: ?*const logging.Context = null,
-    seat_completion_queue: ?[]const u8 = null,
-    send_fn: *const fn (*anyopaque, Allocator, ?[]const u8, []const u8, ?*const logging.Context) anyerror!void,
+    origin_timestamp_attribute: ?[]const u8 = null,
+    send_fn: *const fn (
+        *anyopaque,
+        Allocator,
+        ?[]const u8,
+        []const u8,
+        ?sqs_queue.Attribute,
+        ?*const logging.Context,
+    ) anyerror!void,
 
     fn init(pointer: anytype) CompletionPublisher {
         const Pointer = @TypeOf(pointer);
@@ -286,11 +302,12 @@ const CompletionPublisher = struct {
                 arena: Allocator,
                 result_queue: ?[]const u8,
                 body: []const u8,
+                attribute: ?sqs_queue.Attribute,
                 trace: ?*const logging.Context,
             ) anyerror!void {
                 const self: Pointer = @ptrCast(@alignCast(context));
                 if (comptime @hasDecl(pointer_info.pointer.child, "send_completion_observed")) {
-                    return self.send_completion_observed(arena, result_queue, body, trace);
+                    return self.send_completion_observed(arena, result_queue, body, attribute, trace);
                 }
                 return self.sendCompletion(arena, result_queue, body);
             }
@@ -301,9 +318,27 @@ const CompletionPublisher = struct {
         };
     }
 
-    fn send(publisher: CompletionPublisher, arena: Allocator, result_queue: ?[]const u8, body: []const u8) !void {
-        return publisher.send_fn(publisher.context, arena, result_queue, body, publisher.trace);
+    fn send(
+        publisher: CompletionPublisher,
+        arena: Allocator,
+        result_queue: ?[]const u8,
+        body: []const u8,
+        observation: ?*const RecordObservation,
+    ) !void {
+        return publisher.send_fn(
+            publisher.context,
+            arena,
+            result_queue,
+            body,
+            if (observation) |record| record.attribute else null,
+            if (observation) |record| &record.trace else null,
+        );
     }
+};
+
+const RecordObservation = struct {
+    trace: logging.Context,
+    attribute: ?sqs_queue.Attribute = null,
 };
 
 fn installRuntimeAdapters(
@@ -360,7 +395,7 @@ fn handle_invocation_observed(
     publisher: CompletionPublisher,
     logger: logging.Logger,
 ) ![]const u8 {
-    var invocation = logging.Context.init(logger, .tigerbeetle_executor);
+    var invocation = logging.Context.init(logger, component);
     const sqs_event = lambda.sqs.parseEvent(allocator, event) catch |err| {
         invocation.finish(.ERROR, "event_parse", "retry", @errorName(err));
         invocation.emit();
@@ -372,17 +407,21 @@ fn handle_invocation_observed(
         invocation.emit();
         return error.TooManyRecords;
     }
-    var traces: [record_count_max]logging.Context = undefined;
-    for (sqs_event.records, traces[0..sqs_event.records.len]) |record, *trace| {
-        trace.* = logging.Context.init(logger, .tigerbeetle_executor);
-        trace.record.sqs_message_id = record.message_id;
-        trace.seat_origin_ms = logging.seat_metrics.read_origin(record.message_attributes);
-        trace.seat_native_record = trace.seat_origin_ms != null;
-        trace.finish(.ERROR, "scratch_allocate", "retry", "OutOfMemory");
+    var observations: [record_count_max]RecordObservation = undefined;
+    const records = observations[0..sqs_event.records.len];
+    for (sqs_event.records, records) |record, *observation| {
+        observation.* = .{ .trace = logging.Context.init(logger, component) };
+        observation.trace.record.sqs_message_id = record.message_id;
+        if (publisher.origin_timestamp_attribute) |key| {
+            if (logging.metrics.timestamp_attribute(record.message_attributes, key)) |value| {
+                observation.attribute = .{ .key = key, .value = value };
+            }
+        }
+        observation.trace.finish(.ERROR, "scratch_allocate", "retry", "OutOfMemory");
     }
-    defer for (traces[0..sqs_event.records.len]) |*trace| {
-        trace.emit();
-        if (trace.seat_native_record) trace.seat_issue(.native);
+    defer for (records) |*observation| {
+        observation.trace.emit();
+        observation.trace.emit_record_outcome();
     };
     var queued_operations: [record_count_max]processor_message.Message = undefined;
     var queued_record_indexes: [record_count_max]usize = undefined;
@@ -393,16 +432,11 @@ fn handle_invocation_observed(
     var retry_records = @as([record_count_max]bool, @splat(false));
     var queued_count: usize = 0;
     for (sqs_event.records, 0..) |record, record_index| {
-        const trace = &traces[record_index];
+        const trace = &observations[record_index].trace;
         switch (parse_record_observed(allocator, record.body, trace)) {
             .acknowledged => {},
             .retry => retry_records[record_index] = true,
             .valid => |queued| {
-                if (publisher.seat_completion_queue) |seat_queue| {
-                    if (queued.result_queue) |queue| {
-                        if (std.mem.eql(u8, queue, seat_queue)) trace.seat_native_record = true;
-                    }
-                }
                 std.debug.assert(queued_count < record_count_max);
                 queued_operations[queued_count] = queued;
                 queued_record_indexes[queued_count] = record_index;
@@ -410,9 +444,9 @@ fn handle_invocation_observed(
             },
         }
     }
-    execute_and_publish(allocator, queued_operations[0..queued_count], queued_record_indexes[0..queued_count], &retry_records, result_buffer, completion_buffer, execution, publisher, &traces);
+    execute_and_publish(allocator, queued_operations[0..queued_count], queued_record_indexes[0..queued_count], &retry_records, result_buffer, completion_buffer, execution, publisher, &observations, &logger.metrics);
     return encodeFailureResponse(allocator, sqs_event.records, &retry_records) catch |err| {
-        for (traces[0..sqs_event.records.len]) |*trace| trace.finish(.ERROR, "response_encode", "retry", @errorName(err));
+        for (records) |*observation| observation.trace.finish(.ERROR, "response_encode", "retry", @errorName(err));
         return err;
     };
 }
@@ -426,7 +460,8 @@ fn execute_and_publish(
     completion_buffer: []u8,
     execution: ExecutionAdapter,
     publisher: CompletionPublisher,
-    traces: *[record_count_max]logging.Context,
+    observations: *[record_count_max]RecordObservation,
+    metrics: *const logging.metrics.Sink,
 ) void {
     var plans = @as([record_count_max]?Planning, @splat(null));
     defer for (plans[0..queued.len]) |planning| {
@@ -437,7 +472,7 @@ fn execute_and_publish(
     };
     var has_native_work = false;
     for (queued, 0..) |*entry, index| {
-        const trace = &traces[record_indexes[index]];
+        const trace = &observations[record_indexes[index]].trace;
         trace.finish(.ERROR, "admission", "retry", "OutOfMemory");
         plans[index] = plan_body(allocator, &entry.body) catch null;
         if (plans[index]) |*plan| {
@@ -451,24 +486,23 @@ fn execute_and_publish(
             }
         }
     }
-    const metrics = &traces[0].logger.metrics;
     const started = if (has_native_work and metrics.clock != null)
         std.Io.Clock.awake.now(metrics.clock.?)
     else
         null;
     execute_phases(allocator, plans[0..queued.len], execution) catch |err| {
         for (record_indexes) |record_index| {
-            const trace = &traces[record_index];
+            const trace = &observations[record_index].trace;
             if (std.mem.eql(u8, trace.record.stage, "native")) trace.record.reason = @errorName(err);
         }
     };
-    if (started) |timestamp| metrics.native_execution(timestamp);
+    if (started) |timestamp| metrics.native_execution(component, timestamp);
     for (plans[0..queued.len], record_indexes) |planning, index| {
         if (planning) |*plan| {
-            if (plan.* == .admitted) emit_native_counts(&traces[index], &plan.admitted);
+            if (plan.* == .admitted) emit_native_counts(&observations[index].trace, &plan.admitted);
         }
     }
-    publish_results_observed(allocator, queued, plans[0..queued.len], record_indexes, retry_records, result_buffer, completion_buffer, publisher, traces);
+    publish_results_observed(allocator, queued, plans[0..queued.len], record_indexes, retry_records, result_buffer, completion_buffer, publisher, observations);
 }
 
 fn emit_native_counts(trace: *const logging.Context, plan: *const Plan) void {
@@ -523,7 +557,7 @@ fn publish_results_observed(
     result_buffer: *[operation.result_size_max]u8,
     completion_buffer: []u8,
     publisher: CompletionPublisher,
-    traces: ?*[record_count_max]logging.Context,
+    observations: ?*[record_count_max]RecordObservation,
 ) void {
     std.debug.assert(queued.len == plans.len);
     std.debug.assert(queued.len == record_indexes.len);
@@ -531,7 +565,8 @@ fn publish_results_observed(
     for (record_indexes) |index| retry_records[index] = true;
     var blocked = false;
     for (queued, plans, record_indexes) |*entry, planning, record_index| {
-        const trace: ?*logging.Context = if (traces) |all| &all[record_index] else null;
+        const observation = if (observations) |all| &all[record_index] else null;
+        const trace = if (observation) |entry_observation| &entry_observation.trace else null;
         if (blocked) {
             if (trace) |context| context.finish(.ERROR, "publish", "retry", "BlockedByEarlierPublication");
             continue;
@@ -559,9 +594,7 @@ fn publish_results_observed(
             continue;
         };
         if (trace) |context| context.record.stage = "publish";
-        var observed_publisher = publisher;
-        observed_publisher.trace = trace;
-        observed_publisher.send(allocator, entry.result_queue, message) catch |err| {
+        publisher.send(allocator, entry.result_queue, message, observation) catch |err| {
             if (trace) |context| context.finish(.ERROR, "publish", "retry", @errorName(err));
             blocked = true;
             continue;
@@ -596,7 +629,7 @@ fn parseRecord(
     message_id: []const u8,
     body: []const u8,
 ) RecordParseOutcome {
-    var trace = logging.Context.init(.{}, .tigerbeetle_executor);
+    var trace = logging.Context.init(.{}, component);
     trace.record.sqs_message_id = message_id;
     return parse_record_observed(arena, body, &trace);
 }
@@ -607,7 +640,7 @@ fn parse_record_observed(arena: Allocator, body: []const u8, trace: *logging.Con
         return if (err == error.OutOfMemory) .retry else .acknowledged;
     };
     trace.identify(queued.operation_id);
-    trace.record.command = logging.recognized_command(&queued.context);
+    trace.record.command = observability.recognized_command(&queued.context);
     return .{ .valid = queued };
 }
 
@@ -2719,28 +2752,33 @@ test "unknown native account flags publish terminal failure and retry failed pub
     }
 }
 
-test "native execution relays seat timing and accounts for seat retries in successful invocations" {
+test "native execution relays configured timing and counts final record outcomes" {
     const Publisher = struct {
         sent: bool = false,
-        origin_ms: ?i64 = null,
+        attribute: ?sqs_queue.Attribute = null,
 
         pub fn send_completion_observed(
             self: *@This(),
-            _: Allocator,
+            allocator: Allocator,
             _: ?[]const u8,
             _: []const u8,
-            trace: ?*const logging.Context,
+            attribute: ?sqs_queue.Attribute,
+            _: ?*const logging.Context,
         ) !void {
             self.sent = true;
-            self.origin_ms = trace.?.seat_origin_ms;
+            if (attribute) |value| {
+                self.attribute = .{
+                    .key = try allocator.dupe(u8, value.key),
+                    .value = try allocator.dupe(u8, value.value),
+                };
+            }
         }
     };
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
     const arena = storage.allocator();
-    const seat_queue = "https://sqs.example.invalid/seat-completion";
     const body = "{\"create_accounts\":[{\"id\":\"1\",\"flags\":[],\"ledger\":1,\"code\":1}]}";
-    for ([_]enum { timed, routed_retry, shared_retry }{ .timed, .routed_retry, .shared_retry }) |scenario| {
+    for ([_]enum { timed, invalid_timing, native_retry }{ .timed, .invalid_timing, .native_retry }) |scenario| {
         const message = try processor_message.frame(
             try arena.alloc(u8, completion_buffer_size),
             body,
@@ -2748,12 +2786,13 @@ test "native execution relays seat timing and accounts for seat retries in succe
                 .operation_id = 1,
                 .tenant = "tenant-a",
                 .context = .null,
-                .result_queue = if (scenario == .routed_retry) seat_queue else null,
             },
         );
-        const attribute = if (scenario == .timed)
-            try std.json.parseFromSliceLeaky(std.json.Value, arena,
-                \\{"seat_origin_sent_ms":{"dataType":"String","stringValue":"1700000000000"}}
+        const attribute = if (scenario != .native_retry)
+            try std.json.parseFromSliceLeaky(std.json.Value, arena, if (scenario == .timed)
+                \\{"origin_ms":{"dataType":"String","stringValue":"0001700000000000"}}
+            else
+                \\{"origin_ms":{"dataType":"String","stringValue":"invalid"}}
             , .{})
         else
             std.json.Value{ .object = .empty };
@@ -2761,12 +2800,12 @@ test "native execution relays seat timing and accounts for seat retries in succe
             .attributes = std.json.Value{ .object = .empty },
             .message_attributes = attribute,
         });
-        var metrics: logging.seat_metrics.TestObserver = .{ .arena = arena };
+        var metrics: logging.metrics.TestObserver = .{ .arena = arena };
         var execution: FakeExecution = .{};
-        if (scenario != .timed) execution.account_errors[0] = error.NativeUnavailable;
+        if (scenario == .native_retry) execution.account_errors[0] = error.NativeUnavailable;
         var output: Publisher = .{};
         var publisher = CompletionPublisher.init(&output);
-        publisher.seat_completion_queue = seat_queue;
+        publisher.origin_timestamp_attribute = "origin_ms";
         const response = try handle_invocation_observed(
             arena,
             event,
@@ -2774,19 +2813,26 @@ test "native execution relays seat timing and accounts for seat retries in succe
             publisher,
             .{ .metrics = metrics.sink() },
         );
-        try std.testing.expectEqual(scenario == .timed, output.sent);
-        try std.testing.expectEqual(@as(?i64, if (scenario == .timed) 1700000000000 else null), output.origin_ms);
+        try std.testing.expectEqual(scenario != .native_retry, output.sent);
         if (scenario == .timed) {
+            try std.testing.expectEqualStrings("origin_ms", output.attribute.?.key);
+            try std.testing.expectEqualStrings("1700000000000", output.attribute.?.value);
+        } else try std.testing.expectEqual(null, output.attribute);
+        if (scenario != .native_retry) {
             try std.testing.expectEqualStrings("{\"batchItemFailures\":[]}", response);
         } else {
             try std.testing.expectEqualStrings("{\"batchItemFailures\":[{\"itemIdentifier\":\"native\"}]}", response);
         }
-        try std.testing.expectEqual(@as(usize, if (scenario == .routed_retry) 2 else 1), metrics.records.items.len);
+        try std.testing.expectEqual(2, metrics.records.items.len);
         try std.testing.expect(metrics.records.items[0].contains("NativeExecutionMs"));
-        if (scenario == .routed_retry) {
-            const retry = metrics.records.items[1];
-            try std.testing.expectEqual(1, retry.get("RecordIssues").?.integer);
-            try std.testing.expectEqual(1, retry.get("NativeStageRetries").?.integer);
+        const outcome = metrics.records.items[1];
+        try std.testing.expectEqual(1, outcome.get("Records").?.integer);
+        if (scenario == .native_retry) {
+            try std.testing.expectEqualStrings("retry", outcome.get("Outcome").?.string);
+            try std.testing.expectEqual(1, outcome.get("NativeStageRetries").?.integer);
+        } else {
+            try std.testing.expectEqualStrings("published", outcome.get("Outcome").?.string);
+            try std.testing.expect(!outcome.contains("NativeStageRetries"));
         }
     }
 }
@@ -4132,10 +4178,24 @@ test "executor summaries distinguish publication, native rejection, admission an
         messages[3] = bodies[3];
         var execution: FakeExecution = .{};
         execution.account_outcomes[0] = .{ .rejected = rejection_status };
+        var metrics_observer: logging.metrics.TestObserver = .{ .arena = arena };
+        var logger = observer.logger();
+        logger.metrics = metrics_observer.sink();
         var publisher: SerialPublisher = .{ .fail_at = if (fail_send) 1 else null };
-        const response = try handle_invocation_observed(arena, try testEvent(arena, &messages), ExecutionAdapter.init(&execution), CompletionPublisher.init(&publisher), observer.logger());
+        const response = try handle_invocation_observed(arena, try testEvent(arena, &messages), ExecutionAdapter.init(&execution), CompletionPublisher.init(&publisher), logger);
         const parsed = try std.json.parseFromSlice(std.json.Value, arena, response, .{});
         try std.testing.expectEqual(@as(usize, if (fail_send) 2 else 0), parsed.value.object.get("batchItemFailures").?.array.items.len);
+        try std.testing.expectEqual(5, metrics_observer.records.items.len);
+        try std.testing.expect(metrics_observer.records.items[0].contains("NativeExecutionMs"));
+        const expected_outcomes = if (fail_send)
+            [_][]const u8{ "published", "retry", "retry", "acknowledged_invalid" }
+        else
+            [_][]const u8{ "published", "published", "published", "acknowledged_invalid" };
+        for (metrics_observer.records.items[1..], expected_outcomes) |metric, outcome| {
+            try std.testing.expectEqualStrings(outcome, metric.get("Outcome").?.string);
+            try std.testing.expectEqual(1, metric.get("Records").?.integer);
+            try std.testing.expect(!metric.contains("NativeStageRetries"));
+        }
         var summaries: usize = 0;
         var starts: usize = 0;
         var native_counts: usize = 0;

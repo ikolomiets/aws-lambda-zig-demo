@@ -1,27 +1,20 @@
 const std = @import("std");
 const builtin = @import("builtin");
-pub const seat_metrics = @import("seat_metrics.zig");
+pub const metrics = @import("operations_metrics.zig");
 
 pub const size_max = 8 * 1024;
 pub const Level = enum { INFO, WARN, ERROR };
-pub const Component = enum {
-    intake,
-    seat_submission,
-    seat_completion,
-    tigerbeetle_executor,
-    tigerbeetle_completion,
-};
-pub const Observer = seat_metrics.Observer;
+pub const Observer = metrics.Observer;
 pub const Logger = struct {
     request_id: ?[]const u8 = null,
     observer: ?Observer = null,
-    metrics: seat_metrics.Sink = .{},
+    metrics: metrics.Sink = .{},
 };
 pub const NativeCount = struct { family: []const u8, code: u32, count: u32 };
 pub const Record = struct {
     schema_version: u8 = 1,
     level: Level = .ERROR,
-    component: Component,
+    component: []const u8,
     stage: []const u8 = "invocation",
     outcome: []const u8 = "retry",
     lambda_request_id: ?[]const u8 = null,
@@ -50,10 +43,8 @@ pub const Context = struct {
     logger: Logger,
     record: Record,
     uuid_buffer: [36]u8 = undefined,
-    seat_origin_ms: ?i64 = null,
-    seat_native_record: bool = false,
 
-    pub fn init(logger: Logger, component: Component) Context {
+    pub fn init(logger: Logger, component: []const u8) Context {
         return .{ .logger = logger, .record = .{
             .component = component,
             .lambda_request_id = logger.request_id,
@@ -84,10 +75,13 @@ pub const Context = struct {
         emit_record(&self.logger, &self.record);
     }
 
-    pub fn seat_issue(self: *const Context, hop: seat_metrics.Hop) void {
+    pub fn emit_record_outcome(self: *const Context) void {
         if (self.record.sqs_message_id == null) return;
-        const issue = std.meta.stringToEnum(seat_metrics.Issue, self.record.outcome) orelse return;
-        self.logger.metrics.record_issue(hop, issue, std.mem.eql(u8, self.record.stage, "native"));
+        self.logger.metrics.processor_record(
+            self.record.component,
+            self.record.outcome,
+            self.record.stage,
+        );
     }
 
     /// SDK diagnostics are borrowed only during this synchronous call, before deinit.
@@ -129,19 +123,6 @@ pub const Context = struct {
         return detail;
     }
 };
-
-pub fn recognized_command(value: *const std.json.Value) ?[]const u8 {
-    if (value.* != .object) return null;
-    const command = value.object.get("command") orelse return null;
-    if (command != .string) return null;
-    const commands = [_][]const u8{
-        "create_event", "reserve_seats", "confirm_seats", "check_seats", "get_event", "get_events",
-    };
-    for (commands) |name| {
-        if (std.mem.eql(u8, name, command.string)) return name;
-    }
-    return null;
-}
 
 pub fn result_type(result: anytype) []const u8 {
     return if (result.* == .success) "SUCCESS" else "FAILURE";
@@ -202,7 +183,7 @@ test "JSON escaping, bounded metadata and observer failures do not escape emissi
     defer arena.deinit();
     var observer = TestObserver.init(arena.allocator());
     observer.fail = true;
-    var context = Context.init(observer.logger(), .intake);
+    var context = Context.init(observer.logger(), "intake");
     context.identify(1);
     context.record.sqs_message_id = "quote\"\n\\";
     context.finish(.INFO, "publish", "accepted", null);
@@ -219,7 +200,7 @@ test "oversized detail is dropped as a whole and service messages never enter re
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var observer = TestObserver.init(arena.allocator());
-    var context = Context.init(observer.logger(), .intake);
+    var context = Context.init(observer.logger(), "intake");
     context.record.reason = &@as([size_max + 1]u8, @splat('x'));
     context.emit();
     try std.testing.expectEqual(@as(usize, 0), observer.records.items.len);
@@ -260,7 +241,7 @@ test "maximum native status detail fits the fixed buffer with correlation metada
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var observer = TestObserver.init(arena.allocator());
-    var context = Context.init(observer.logger(), .tigerbeetle_executor);
+    var context = Context.init(observer.logger(), "tigerbeetle_executor");
     context.identify(std.math.maxInt(u128));
     context.record.sqs_message_id = "sqs-message";
     var counts: [64]NativeCount = undefined;

@@ -208,6 +208,7 @@ auth_permissions="$(sed -n '/^      Policies:/,/^      Environment:/p' <<<"$auth
 [ "$(grep -c 'secretsmanager:' "$template")" -eq 3 ] ||
     fail_test 'expected only the two ARN parameter patterns and the authentication role action'
 expected_auth_environment="$(cat <<'YAML'
+          METRICS_STACK_NAME: !Ref AWS::StackName
           GITHUB_CLIENT_ID: !Ref GitHubClientId
           GITHUB_CLIENT_SECRET_ARN: !Ref GitHubClientSecretArn
           GITHUB_OAUTH_CALLBACK_URL: !Ref GitHubOAuthCallbackUrl
@@ -218,7 +219,7 @@ expected_auth_environment="$(cat <<'YAML'
 YAML
 )"
 [ "$(sed -n '/^        Variables:/,$p' <<<"$auth_function" | sed '1d;/^$/d')" = "$expected_auth_environment" ] ||
-    fail_test 'authentication environment must contain only the public configuration and secret references'
+    fail_test 'authentication environment must contain only the configured values and secret references'
 auth_name_parameter="$(template_section AuthenticationFunctionName Parameters)"
 contains_line "$auth_name_parameter" '    Type: String'
 contains_line "$auth_name_parameter" '    Default: authentication-lambda'
@@ -253,8 +254,8 @@ do
     contains "$grant" "FunctionName: !Ref $function"
     contains_line "$grant" "      SourceArn: !Sub $source_arn/$route"
 done
-dashboard_name='${AWS::StackName}-seat-reservations-${AWS::Region}'
-contains_line "$(template_section SeatReservationDashboard)" "      DashboardName: !Sub '$dashboard_name'"
+dashboard_name='${AWS::StackName}-operations-${AWS::Region}'
+contains_line "$(template_section OperationsDashboard)" "      DashboardName: !Sub '$dashboard_name'"
 output="$(sed -n '/^Outputs:/,$p' "$REPOSITORY_ROOT/template.yaml")"
 contains "$output" 'OperationsApiUrl:'
 contains "$output" 'https://${OperationsApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}'

@@ -114,6 +114,7 @@ deployment checks below have additional prerequisites and distinct evidence scop
 | `zig build build-ledger-counter test-ledger-counter test-ledger-counter-cli` | Host counter build and deterministic global allocation/tooling tests |
 | `zig build build-seat-processors` | Compile host seat invocation adapters without live services or Lambda packaging |
 | `zig build test-seat-processors` | Composed seat submission and completion tests with mocked external effects |
+| `zig build test-seat-metrics` | Seat Reservation business metric series and command label tests |
 | `zig build test-tigerbeetle-processor` | Processor parsing and invocation tests |
 | `zig build test-tigerbeetle-wrapper` | Offline wrapper tests |
 | `zig build test-tigerbeetle-c-abi` | Native C ABI lifecycle smoke test on ARM64 macOS or glibc Linux. Also runs in the aggregate offline suite. |
@@ -186,7 +187,7 @@ The independent privacy scanner still runs in CI and the optional commit hook.
 | `deploy.sh`: package invocation, caches, compiler validation, artifact checks, and deployed function selection for code sync | `bash tests/deploy_packaging_test.sh` |
 | `deploy.sh`, `wireguard-gateway-setup.sh`, `lambda_logs.sh`: processor names, options, and selectors | `bash tests/processor_interface_test.sh` |
 | `deploy.sh`, `template.yaml`: Operations API routes, discovery, probes, throttling, access logs, GitHub sign-in wiring, storage, permissions, and CORS | `bash tests/operations_api_test.sh` |
-| Seat Reservation dashboard resources in `template.yaml`, including gateway and counter bindings, API metric filters, and event source mapping metrics | `bash tests/seat_dashboard_test.sh` |
+| Operations dashboard resources in `template.yaml`, including gateway and counter bindings, API metric filters, and event source mapping metrics | `bash tests/operations_dashboard_test.sh` |
 | `deploy-demo-web.sh`, `template-demo-web.json`: public asset selection, S3 publishing, cache refresh, and callback request privacy | `bash tests/deploy_demo_web_test.sh` |
 | `publish-openapi-schemas.sh`, `schemas/`, `template-openapi-schemas.yaml`: public bundling, local references, conditional snapshots, catalog publishing, S3 errors, and CloudFront refresh | `bash tests/publish_openapi_schemas_test.sh`, `./publish-openapi-schemas.sh --render`, and fixture-profile `sam validate --lint --template-file template-openapi-schemas.yaml --region ca-central-1` |
 | `api-domain.sh`: custom-domain parsing, certificate/domain reuse, DNS instructions, mappings, and HTTPS probes | `bash tests/api_domain_test.sh` |

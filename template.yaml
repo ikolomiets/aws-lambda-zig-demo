@@ -365,7 +365,7 @@ Resources:
           SeatReservationQueue: !Ref SeatReservationQueue
           OPERATIONS_TABLE_NAME: !Ref OperationsTable
           PASETO_PUBLIC_KEY: !Ref PasetoPublicKey
-          SEAT_METRICS_STACK_NAME: !Ref AWS::StackName
+          METRICS_STACK_NAME: !Ref AWS::StackName
 
   OperationsApiAccessLogGroup:
     Type: AWS::Logs::LogGroup
@@ -630,6 +630,7 @@ Resources:
               Resource: !GetAtt OperationsTable.Arn
       Environment:
         Variables:
+          METRICS_STACK_NAME: !Ref AWS::StackName
           LAMBDA_PRINCIPAL: !Ref LambdaPrincipal
           OPERATIONS_TABLE_NAME: !Ref OperationsTable
           PASETO_PUBLIC_KEY: !Ref PasetoPublicKey
@@ -688,6 +689,7 @@ Resources:
               Resource: !GetAtt PendingSignInTable.Arn
       Environment:
         Variables:
+          METRICS_STACK_NAME: !Ref AWS::StackName
           GITHUB_CLIENT_ID: !Ref GitHubClientId
           GITHUB_CLIENT_SECRET_ARN: !Ref GitHubClientSecretArn
           GITHUB_OAUTH_CALLBACK_URL: !Ref GitHubOAuthCallbackUrl
@@ -836,8 +838,8 @@ Resources:
             - "true"
             - "false"
           COMPLETION_QUEUE_URL: !Ref CompletionQueue
-          SEAT_COMPLETION_QUEUE_URL: !Ref SeatReservationCompletionQueue
-          SEAT_METRICS_STACK_NAME: !Ref AWS::StackName
+          ORIGIN_TIMESTAMP_ATTRIBUTE: seat_origin_sent_ms
+          METRICS_STACK_NAME: !Ref AWS::StackName
           TIGERBEETLE_ADDRESSES: !Ref TigerBeetleAddresses
           TIGERBEETLE_CLUSTER_ID: !Ref TigerBeetleClusterId
       VpcConfig: !If
@@ -913,6 +915,7 @@ Resources:
       Role: !GetAtt TigerBeetleCompletionProcessorRole.Arn
       Environment:
         Variables:
+          METRICS_STACK_NAME: !Ref AWS::StackName
           OPERATIONS_TABLE_NAME: !Ref OperationsTable
 
   TigerBeetleCompletionProcessorQueueMapping:
@@ -923,6 +926,8 @@ Resources:
       Enabled: true
       BatchSize: 1
       MaximumBatchingWindowInSeconds: 0
+      MetricsConfig:
+        Metrics: [EventCount]
       FunctionResponseTypes:
         - ReportBatchItemFailures
 
@@ -968,7 +973,7 @@ Resources:
           LEDGER_COUNTER_ID: !Ref LedgerCounterId
           TigerBeetleQueue: !Ref TigerBeetleQueue
           SeatReservationCompletionQueue: !Ref SeatReservationCompletionQueue
-          SEAT_METRICS_STACK_NAME: !Ref AWS::StackName
+          METRICS_STACK_NAME: !Ref AWS::StackName
 
   SeatReservationProcessorQueueMapping:
     Type: AWS::Lambda::EventSourceMapping
@@ -1009,7 +1014,7 @@ Resources:
         Variables:
           EVENTS_TABLE_NAME: !Ref SeatEventsTable
           OPERATIONS_TABLE_NAME: !Ref OperationsTable
-          SEAT_METRICS_STACK_NAME: !Ref AWS::StackName
+          METRICS_STACK_NAME: !Ref AWS::StackName
 
   SeatReservationCompletionProcessorQueueMapping:
     Type: AWS::Lambda::EventSourceMapping
@@ -1023,54 +1028,54 @@ Resources:
         Metrics: [EventCount]
       FunctionResponseTypes: [ReportBatchItemFailures]
 
-  SeatDashboardApiSubmit429:
+  OperationsDashboardApiSubmit429:
     Type: AWS::Logs::MetricFilter
     Properties:
       LogGroupName: !Ref OperationsApiAccessLogGroup
       FilterPattern: '{ $.route_key = "POST /operations" && $.status = "429" }'
       MetricTransformations:
-        - MetricNamespace: !Sub AwsLambdaZigDemo/SeatReservationApi/${AWS::StackName}
+        - MetricNamespace: !Sub AwsLambdaZigDemo/OperationsApi/${AWS::StackName}
           MetricName: Submit429
           MetricValue: '1'
           Unit: Count
 
-  SeatDashboardApiPoll429:
+  OperationsDashboardApiPoll429:
     Type: AWS::Logs::MetricFilter
     Properties:
       LogGroupName: !Ref OperationsApiAccessLogGroup
       FilterPattern: '{ $.route_key = "GET /operations/{id}" && $.status = "429" }'
       MetricTransformations:
-        - MetricNamespace: !Sub AwsLambdaZigDemo/SeatReservationApi/${AWS::StackName}
+        - MetricNamespace: !Sub AwsLambdaZigDemo/OperationsApi/${AWS::StackName}
           MetricName: Poll429
           MetricValue: '1'
           Unit: Count
 
-  SeatDashboardApiSubmit5xx:
+  OperationsDashboardApiSubmit5xx:
     Type: AWS::Logs::MetricFilter
     Properties:
       LogGroupName: !Ref OperationsApiAccessLogGroup
       FilterPattern: '{ $.route_key = "POST /operations" && $.status = %^5[0-9][0-9]$% }'
       MetricTransformations:
-        - MetricNamespace: !Sub AwsLambdaZigDemo/SeatReservationApi/${AWS::StackName}
+        - MetricNamespace: !Sub AwsLambdaZigDemo/OperationsApi/${AWS::StackName}
           MetricName: Submit5xx
           MetricValue: '1'
           Unit: Count
 
-  SeatDashboardApiPoll5xx:
+  OperationsDashboardApiPoll5xx:
     Type: AWS::Logs::MetricFilter
     Properties:
       LogGroupName: !Ref OperationsApiAccessLogGroup
       FilterPattern: '{ $.route_key = "GET /operations/{id}" && $.status = %^5[0-9][0-9]$% }'
       MetricTransformations:
-        - MetricNamespace: !Sub AwsLambdaZigDemo/SeatReservationApi/${AWS::StackName}
+        - MetricNamespace: !Sub AwsLambdaZigDemo/OperationsApi/${AWS::StackName}
           MetricName: Poll5xx
           MetricValue: '1'
           Unit: Count
 
-  SeatReservationDashboard:
+  OperationsDashboard:
     Type: AWS::CloudWatch::Dashboard
     Properties:
-      DashboardName: !Sub '${AWS::StackName}-seat-reservations-${AWS::Region}'
+      DashboardName: !Sub '${AWS::StackName}-operations-${AWS::Region}'
       DashboardBody: !Sub
         - |
           {
@@ -1078,18 +1083,275 @@ Resources:
             "periodOverride": "inherit",
             "widgets": [
               {"type": "text", "x": 0, "y": 0, "width": 24, "height": 2,
-                "properties": {"markdown": "# Seat Reservation processing · ${AWS::StackName} · ${AWS::Region}\nStart with latency and queue age, then compare Results, retries and API errors. Missing samples appear as gaps. “Shared” includes other Operations."}},
+                "properties": {"markdown":"# Operations · ${AWS::StackName} · ${AWS::Region}"}},
               {"type": "metric", "x": 0, "y": 2, "width": 8, "height": 6,
                 "properties": {
-                  "title": "First queue to durable Result · successes", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "p95",
-                  "yAxis": {"left":{"min":0,"label":"Milliseconds","showUnits":false}}, "legend": {"position":"bottom"},
+                  "title": "Lambda invocations", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Sum",
+                  "yAxis": {"left":{"min":0,"label":"Count per minute","showUnits":false}}, "legend": {"position":"bottom"},
                   "metrics": [
-                    ["AwsLambdaZigDemo/SeatReservation","QueueToResultMs","StackName","${AWS::StackName}","Command","reserve_seats","ResultType","SUCCESS",{"label":"Reserve p95","color":"#1f77b4"}],
-                    ["AwsLambdaZigDemo/SeatReservation","QueueToResultMs","StackName","${AWS::StackName}","Command","confirm_seats","ResultType","SUCCESS",{"label":"Confirm p95","color":"#087f8c"}]
+                    ["AWS/Lambda","Invocations","FunctionName","${IntakeFunction}",{"label":"Intake","color":"#1f77b4"}],
+                    ["AWS/Lambda","Invocations","FunctionName","${QueryFunction}",{"label":"Query","color":"#bd6500"}],
+                    ["AWS/Lambda","Invocations","FunctionName","${AuthenticationFunction}",{"label":"Authentication","color":"#835223"}],
+                    ["AWS/Lambda","Invocations","FunctionName","${TigerBeetleProcessor}",{"label":"TigerBeetle Execution","color":"#7b52ab"}],
+                    ["AWS/Lambda","Invocations","FunctionName","${TigerBeetleCompletionProcessor}",{"label":"TigerBeetle Completion","color":"#c04d82"}],
+                    ["AWS/Lambda","Invocations","FunctionName","${SeatReservationProcessor}",{"label":"Seat Submission","color":"#087f8c"}],
+                    ["AWS/Lambda","Invocations","FunctionName","${SeatReservationCompletionProcessor}",{"label":"Seat Completion","color":"#469a5a"}]
                   ]
                 }
               },
               {"type": "metric", "x": 8, "y": 2, "width": 8, "height": 6,
+                "properties": {
+                  "title": "Lambda errors", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Sum",
+                  "yAxis": {"left":{"min":0,"label":"Count per minute","showUnits":false}}, "legend": {"position":"bottom"},
+                  "metrics": [
+                    ["AWS/Lambda","Errors","FunctionName","${IntakeFunction}",{"label":"Intake","color":"#1f77b4"}],
+                    ["AWS/Lambda","Errors","FunctionName","${QueryFunction}",{"label":"Query","color":"#bd6500"}],
+                    ["AWS/Lambda","Errors","FunctionName","${AuthenticationFunction}",{"label":"Authentication","color":"#835223"}],
+                    ["AWS/Lambda","Errors","FunctionName","${TigerBeetleProcessor}",{"label":"TigerBeetle Execution","color":"#7b52ab"}],
+                    ["AWS/Lambda","Errors","FunctionName","${TigerBeetleCompletionProcessor}",{"label":"TigerBeetle Completion","color":"#c04d82"}],
+                    ["AWS/Lambda","Errors","FunctionName","${SeatReservationProcessor}",{"label":"Seat Submission","color":"#087f8c"}],
+                    ["AWS/Lambda","Errors","FunctionName","${SeatReservationCompletionProcessor}",{"label":"Seat Completion","color":"#469a5a"}]
+                  ]
+                }
+              },
+              {"type": "metric", "x": 16, "y": 2, "width": 8, "height": 6,
+                "properties": {
+                  "title": "Lambda throttles", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Sum",
+                  "yAxis": {"left":{"min":0,"label":"Count per minute","showUnits":false}}, "legend": {"position":"bottom"},
+                  "metrics": [
+                    ["AWS/Lambda","Throttles","FunctionName","${IntakeFunction}",{"label":"Intake","color":"#1f77b4"}],
+                    ["AWS/Lambda","Throttles","FunctionName","${QueryFunction}",{"label":"Query","color":"#bd6500"}],
+                    ["AWS/Lambda","Throttles","FunctionName","${AuthenticationFunction}",{"label":"Authentication","color":"#835223"}],
+                    ["AWS/Lambda","Throttles","FunctionName","${TigerBeetleProcessor}",{"label":"TigerBeetle Execution","color":"#7b52ab"}],
+                    ["AWS/Lambda","Throttles","FunctionName","${TigerBeetleCompletionProcessor}",{"label":"TigerBeetle Completion","color":"#c04d82"}],
+                    ["AWS/Lambda","Throttles","FunctionName","${SeatReservationProcessor}",{"label":"Seat Submission","color":"#087f8c"}],
+                    ["AWS/Lambda","Throttles","FunctionName","${SeatReservationCompletionProcessor}",{"label":"Seat Completion","color":"#469a5a"}]
+                  ]
+                }
+              },
+              {"type": "metric", "x": 0, "y": 8, "width": 8, "height": 6,
+                "properties": {
+                  "title": "Lambda duration p95", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "p95",
+                  "yAxis": {"left":{"min":0,"label":"Milliseconds","showUnits":false}}, "legend": {"position":"bottom"},
+                  "metrics": [
+                    ["AWS/Lambda","Duration","FunctionName","${IntakeFunction}",{"label":"Intake","color":"#1f77b4"}],
+                    ["AWS/Lambda","Duration","FunctionName","${QueryFunction}",{"label":"Query","color":"#bd6500"}],
+                    ["AWS/Lambda","Duration","FunctionName","${AuthenticationFunction}",{"label":"Authentication","color":"#835223"}],
+                    ["AWS/Lambda","Duration","FunctionName","${TigerBeetleProcessor}",{"label":"TigerBeetle Execution","color":"#7b52ab"}],
+                    ["AWS/Lambda","Duration","FunctionName","${TigerBeetleCompletionProcessor}",{"label":"TigerBeetle Completion","color":"#c04d82"}],
+                    ["AWS/Lambda","Duration","FunctionName","${SeatReservationProcessor}",{"label":"Seat Submission","color":"#087f8c"}],
+                    ["AWS/Lambda","Duration","FunctionName","${SeatReservationCompletionProcessor}",{"label":"Seat Completion","color":"#469a5a"}]
+                  ]
+                }
+              },
+              {"type": "metric", "x": 8, "y": 8, "width": 8, "height": 6,
+                "properties": {
+                  "title": "Oldest message by queue", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Maximum",
+                  "yAxis": {"left":{"min":0,"label":"Seconds","showUnits":false}}, "legend": {"position":"bottom"},
+                  "metrics": [
+                    ["AWS/SQS","ApproximateAgeOfOldestMessage","QueueName","${TigerBeetleQueue.QueueName}",{"label":"TigerBeetle Execution","color":"#7b52ab"}],
+                    ["AWS/SQS","ApproximateAgeOfOldestMessage","QueueName","${CompletionQueue.QueueName}",{"label":"TigerBeetle Completion","color":"#c04d82"}],
+                    ["AWS/SQS","ApproximateAgeOfOldestMessage","QueueName","${SeatReservationQueue.QueueName}",{"label":"Seat Submission","color":"#087f8c"}],
+                    ["AWS/SQS","ApproximateAgeOfOldestMessage","QueueName","${SeatReservationCompletionQueue.QueueName}",{"label":"Seat Completion","color":"#469a5a"}]
+                  ]
+                }
+              },
+              {"type": "metric", "x": 16, "y": 8, "width": 8, "height": 6,
+                "properties": {
+                  "title": "Visible messages by queue", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Maximum",
+                  "yAxis": {"left":{"min":0,"label":"Messages","showUnits":false}}, "legend": {"position":"bottom"},
+                  "metrics": [
+                    ["AWS/SQS","ApproximateNumberOfMessagesVisible","QueueName","${TigerBeetleQueue.QueueName}",{"label":"TigerBeetle Execution","color":"#7b52ab"}],
+                    ["AWS/SQS","ApproximateNumberOfMessagesVisible","QueueName","${CompletionQueue.QueueName}",{"label":"TigerBeetle Completion","color":"#c04d82"}],
+                    ["AWS/SQS","ApproximateNumberOfMessagesVisible","QueueName","${SeatReservationQueue.QueueName}",{"label":"Seat Submission","color":"#087f8c"}],
+                    ["AWS/SQS","ApproximateNumberOfMessagesVisible","QueueName","${SeatReservationCompletionQueue.QueueName}",{"label":"Seat Completion","color":"#469a5a"}]
+                  ]
+                }
+              },
+              {"type": "metric", "x": 0, "y": 14, "width": 8, "height": 6,
+                "properties": {
+                  "title": "Intake HTTP responses", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Sum",
+                  "yAxis": {"left":{"min":0,"label":"Responses per minute","showUnits":false}}, "legend": {"position":"bottom"},
+                  "metrics": [
+                    ["AwsLambdaZigDemo/Operations","HttpResponses","StackName","${AWS::StackName}","Component","intake","StatusClass","2xx",{"label":"2xx","color":"#087f8c"}],
+                    ["AwsLambdaZigDemo/Operations","HttpResponses","StackName","${AWS::StackName}","Component","intake","StatusClass","3xx",{"label":"3xx","color":"#7b52ab"}],
+                    ["AwsLambdaZigDemo/Operations","HttpResponses","StackName","${AWS::StackName}","Component","intake","StatusClass","4xx",{"label":"4xx","color":"#bd6500"}],
+                    ["AwsLambdaZigDemo/Operations","HttpResponses","StackName","${AWS::StackName}","Component","intake","StatusClass","5xx",{"label":"5xx","color":"#b42338"}]
+                  ]
+                }
+              },
+              {"type": "metric", "x": 8, "y": 14, "width": 8, "height": 6,
+                "properties": {
+                  "title": "Query HTTP responses", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Sum",
+                  "yAxis": {"left":{"min":0,"label":"Responses per minute","showUnits":false}}, "legend": {"position":"bottom"},
+                  "metrics": [
+                    ["AwsLambdaZigDemo/Operations","HttpResponses","StackName","${AWS::StackName}","Component","query","StatusClass","2xx",{"label":"2xx","color":"#087f8c"}],
+                    ["AwsLambdaZigDemo/Operations","HttpResponses","StackName","${AWS::StackName}","Component","query","StatusClass","3xx",{"label":"3xx","color":"#7b52ab"}],
+                    ["AwsLambdaZigDemo/Operations","HttpResponses","StackName","${AWS::StackName}","Component","query","StatusClass","4xx",{"label":"4xx","color":"#bd6500"}],
+                    ["AwsLambdaZigDemo/Operations","HttpResponses","StackName","${AWS::StackName}","Component","query","StatusClass","5xx",{"label":"5xx","color":"#b42338"}]
+                  ]
+                }
+              },
+              {"type": "metric", "x": 16, "y": 14, "width": 8, "height": 6,
+                "properties": {
+                  "title": "Authentication HTTP responses", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Sum",
+                  "yAxis": {"left":{"min":0,"label":"Responses per minute","showUnits":false}}, "legend": {"position":"bottom"},
+                  "metrics": [
+                    ["AwsLambdaZigDemo/Operations","HttpResponses","StackName","${AWS::StackName}","Component","authentication","StatusClass","2xx",{"label":"2xx","color":"#087f8c"}],
+                    ["AwsLambdaZigDemo/Operations","HttpResponses","StackName","${AWS::StackName}","Component","authentication","StatusClass","3xx",{"label":"3xx","color":"#7b52ab"}],
+                    ["AwsLambdaZigDemo/Operations","HttpResponses","StackName","${AWS::StackName}","Component","authentication","StatusClass","4xx",{"label":"4xx","color":"#bd6500"}],
+                    ["AwsLambdaZigDemo/Operations","HttpResponses","StackName","${AWS::StackName}","Component","authentication","StatusClass","5xx",{"label":"5xx","color":"#b42338"}]
+                  ]
+                }
+              },
+              {"type": "metric", "x": 0, "y": 20, "width": 8, "height": 6,
+                "properties": {
+                  "title": "Intake queue publishes and infrastructure faults", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Sum",
+                  "yAxis": {"left":{"min":0,"label":"Count per minute","showUnits":false}}, "legend": {"position":"bottom"},
+                  "metrics": [
+                    ["AwsLambdaZigDemo/Operations","QueuePublishes","StackName","${AWS::StackName}","Component","intake",{"label":"Successful publishes","color":"#1f77b4"}],
+                    ["AwsLambdaZigDemo/Operations","IntakeFaults","StackName","${AWS::StackName}","Component","intake","Stage","persist_create",{"label":"Persistence faults","color":"#1f77b4"}],
+                    ["AwsLambdaZigDemo/Operations","IntakeFaults","StackName","${AWS::StackName}","Component","intake","Stage","publish",{"label":"Publication faults","color":"#1f77b4"}]
+                  ]
+                }
+              },
+              {"type": "metric", "x": 8, "y": 20, "width": 8, "height": 6,
+                "properties": {
+                  "title": "Query cache lookups", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Sum",
+                  "yAxis": {"left":{"min":0,"label":"Lookups per minute","showUnits":false}}, "legend": {"position":"bottom"},
+                  "metrics": [
+                    ["AwsLambdaZigDemo/Operations","CacheLookups","StackName","${AWS::StackName}","Component","query","Outcome","hit",{"label":"Hit","color":"#bd6500"}],
+                    ["AwsLambdaZigDemo/Operations","CacheLookups","StackName","${AWS::StackName}","Component","query","Outcome","miss",{"label":"Miss","color":"#bd6500"}]
+                  ]
+                }
+              },
+              {"type": "metric", "x": 16, "y": 20, "width": 8, "height": 6,
+                "properties": {
+                  "title": "Authentication deadline failures", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Sum",
+                  "yAxis": {"left":{"min":0,"label":"Count per minute","showUnits":false}}, "legend": {"position":"bottom"},
+                  "metrics": [
+                    ["AwsLambdaZigDemo/Operations","DeadlineExceeded","StackName","${AWS::StackName}","Component","authentication",{"label":"Deadline exceeded","color":"#835223"}]
+                  ]
+                }
+              },
+              {"type": "metric", "x": 0, "y": 26, "width": 8, "height": 6,
+                "properties": {
+                  "title": "Event source mapping failures", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Sum",
+                  "yAxis": {"left":{"min":0,"label":"Records per minute","showUnits":false}}, "legend": {"position":"bottom"},
+                  "metrics": [
+                    ["AWS/Lambda","FailedInvokeEventCount","EventSourceMappingUUID","${TigerBeetleProcessorQueueMapping}",{"label":"TigerBeetle Execution","color":"#7b52ab"}],
+                    ["AWS/Lambda","FailedInvokeEventCount","EventSourceMappingUUID","${TigerBeetleCompletionProcessorQueueMapping}",{"label":"TigerBeetle Completion","color":"#c04d82"}],
+                    ["AWS/Lambda","FailedInvokeEventCount","EventSourceMappingUUID","${SeatReservationProcessorQueueMapping}",{"label":"Seat Submission","color":"#087f8c"}],
+                    ["AWS/Lambda","FailedInvokeEventCount","EventSourceMappingUUID","${SeatReservationCompletionProcessorQueueMapping}",{"label":"Seat Completion","color":"#469a5a"}]
+                  ]
+                }
+              },
+              {"type": "metric", "x": 8, "y": 26, "width": 8, "height": 6,
+                "properties": {
+                  "title": "SQS record retries and invalid acknowledgments", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Sum",
+                  "yAxis": {"left":{"min":0,"label":"Records per minute","showUnits":false}}, "legend": {"position":"bottom"},
+                  "metrics": [
+                    ["AwsLambdaZigDemo/Operations","Records","StackName","${AWS::StackName}","Component","tigerbeetle_executor","Outcome","retry",{"label":"TigerBeetle Execution retry","color":"#7b52ab"}],
+                    ["AwsLambdaZigDemo/Operations","Records","StackName","${AWS::StackName}","Component","tigerbeetle_executor","Outcome","acknowledged_invalid",{"label":"TigerBeetle Execution invalid","color":"#7b52ab"}],
+                    ["AwsLambdaZigDemo/Operations","Records","StackName","${AWS::StackName}","Component","tigerbeetle_completion","Outcome","retry",{"label":"TigerBeetle Completion retry","color":"#c04d82"}],
+                    ["AwsLambdaZigDemo/Operations","Records","StackName","${AWS::StackName}","Component","tigerbeetle_completion","Outcome","acknowledged_invalid",{"label":"TigerBeetle Completion invalid","color":"#c04d82"}],
+                    ["AwsLambdaZigDemo/Operations","Records","StackName","${AWS::StackName}","Component","seat_submission","Outcome","retry",{"label":"Seat Submission retry","color":"#087f8c"}],
+                    ["AwsLambdaZigDemo/Operations","Records","StackName","${AWS::StackName}","Component","seat_submission","Outcome","acknowledged_invalid",{"label":"Seat Submission invalid","color":"#087f8c"}],
+                    ["AwsLambdaZigDemo/Operations","Records","StackName","${AWS::StackName}","Component","seat_completion","Outcome","retry",{"label":"Seat Completion retry","color":"#469a5a"}],
+                    ["AwsLambdaZigDemo/Operations","Records","StackName","${AWS::StackName}","Component","seat_completion","Outcome","acknowledged_invalid",{"label":"Seat Completion invalid","color":"#469a5a"}]
+                  ]
+                }
+              },
+              {"type": "metric", "x": 16, "y": 26, "width": 8, "height": 6,
+                "properties": {
+                  "title": "SQS record outcomes", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Sum",
+                  "yAxis": {"left":{"min":0,"label":"Records per minute","showUnits":false}}, "legend": {"position":"bottom"},
+                  "metrics": [
+                    ["AwsLambdaZigDemo/Operations","Records","StackName","${AWS::StackName}","Component","tigerbeetle_executor","Outcome","published",{"label":"TigerBeetle Execution published","color":"#7b52ab"}],
+                    ["AwsLambdaZigDemo/Operations","Records","StackName","${AWS::StackName}","Component","tigerbeetle_completion","Outcome","finalized",{"label":"TigerBeetle Completion finalized","color":"#c04d82"}],
+                    ["AwsLambdaZigDemo/Operations","Records","StackName","${AWS::StackName}","Component","tigerbeetle_completion","Outcome","acknowledged_conflict",{"label":"TigerBeetle Completion acknowledged conflict","color":"#c04d82"}],
+                    ["AwsLambdaZigDemo/Operations","Records","StackName","${AWS::StackName}","Component","seat_submission","Outcome","dispatched",{"label":"Seat Submission dispatched","color":"#087f8c"}],
+                    ["AwsLambdaZigDemo/Operations","Records","StackName","${AWS::StackName}","Component","seat_submission","Outcome","rejected",{"label":"Seat Submission rejected","color":"#087f8c"}],
+                    ["AwsLambdaZigDemo/Operations","Records","StackName","${AWS::StackName}","Component","seat_completion","Outcome","finalized",{"label":"Seat Completion finalized","color":"#469a5a"}],
+                    ["AwsLambdaZigDemo/Operations","Records","StackName","${AWS::StackName}","Component","seat_completion","Outcome","winner_observed",{"label":"Seat Completion winner observed","color":"#469a5a"}]
+                  ]
+                }
+              },
+              {"type": "metric", "x": 0, "y": 32, "width": 8, "height": 6,
+                "properties": {
+                  "title": "Operations API submit and poll errors", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Sum",
+                  "yAxis": {"left":{"min":0,"label":"Responses per minute","showUnits":false}}, "legend": {"position":"bottom"},
+                  "metrics": [
+                    ["AwsLambdaZigDemo/OperationsApi/${AWS::StackName}","Submit429",{"label":"Submit 429","color":"#bd6500"}],
+                    ["AwsLambdaZigDemo/OperationsApi/${AWS::StackName}","Poll429",{"label":"Poll 429","color":"#e0a641"}],
+                    ["AwsLambdaZigDemo/OperationsApi/${AWS::StackName}","Submit5xx",{"label":"Submit 5xx","color":"#b42338"}],
+                    ["AwsLambdaZigDemo/OperationsApi/${AWS::StackName}","Poll5xx",{"label":"Poll 5xx","color":"#a34070"}]
+                  ]
+                }
+              },
+              {"type": "metric", "x": 8, "y": 32, "width": 8, "height": 6,
+                "properties": {
+                  "title": "Operations API latency", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "p95",
+                  "yAxis": {"left":{"min":0,"label":"Milliseconds","showUnits":false}}, "legend": {"position":"bottom"},
+                  "metrics": [
+                    ["AWS/ApiGateway","Latency","ApiId","${OperationsApi}","Stage","$default",{"label":"HTTP response p95","color":"#1f77b4"}],
+                    ["AWS/ApiGateway","IntegrationLatency","ApiId","${OperationsApi}","Stage","$default",{"label":"Integration p95","color":"#087f8c"}]
+                  ]
+                }
+              },
+              {"type": "metric", "x": 16, "y": 32, "width": 8, "height": 6,
+                "properties": {
+                  "title": "DynamoDB read and write throttles", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Sum",
+                  "yAxis": {"left":{"min":0,"label":"Throttle events per minute","showUnits":false}}, "legend": {"position":"bottom"},
+                  "metrics": [
+                    ["AWS/DynamoDB","ReadThrottleEvents","TableName","${OperationsTable}",{"label":"Operations (shared) read","color":"#1f77b4"}],
+                    ["AWS/DynamoDB","WriteThrottleEvents","TableName","${OperationsTable}",{"label":"Operations (shared) write"}],
+                    ["AWS/DynamoDB","ReadThrottleEvents","TableName","${SeatEventsTable}",{"label":"Seat Events read","color":"#087f8c"}],
+                    ["AWS/DynamoDB","WriteThrottleEvents","TableName","${SeatEventsTable}",{"label":"Seat Events write"}],
+                    ["AWS/DynamoDB","ReadThrottleEvents","TableName","${CounterTableName}",{"label":"Ledger Counter (may be shared) read","color":"#7b52ab"}],
+                    ["AWS/DynamoDB","WriteThrottleEvents","TableName","${CounterTableName}",{"label":"Ledger Counter (may be shared) write"}],
+                    ["AWS/DynamoDB","ReadThrottleEvents","TableName","${PendingSignInTable}",{"label":"Pending Sign-ins read"}],
+                    ["AWS/DynamoDB","WriteThrottleEvents","TableName","${PendingSignInTable}",{"label":"Pending Sign-ins write"}]
+                  ]
+                }
+              },
+              {"type": "metric", "x": 0, "y": 38, "width": 8, "height": 6,
+                "properties": {
+                  "title": "DynamoDB request latency", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "p95",
+                  "yAxis": {"left":{"min":0,"label":"Milliseconds","showUnits":false}}, "legend": {"position":"bottom"},
+                  "metrics": [
+                    ["AWS/DynamoDB","SuccessfulRequestLatency","TableName","${OperationsTable}","Operation","PutItem",{"label":"Operations (shared) PutItem","color":"#1f77b4"}],
+                    ["AWS/DynamoDB","SuccessfulRequestLatency","TableName","${OperationsTable}","Operation","GetItem",{"label":"Operations (shared) GetItem","color":"#4989bb"}],
+                    ["AWS/DynamoDB","SuccessfulRequestLatency","TableName","${OperationsTable}","Operation","UpdateItem",{"label":"Operations (shared) UpdateItem","color":"#235982"}],
+                    ["AWS/DynamoDB","SuccessfulRequestLatency","TableName","${SeatEventsTable}","Operation","GetItem",{"label":"Seat Events GetItem","color":"#087f8c"}],
+                    ["AWS/DynamoDB","SuccessfulRequestLatency","TableName","${SeatEventsTable}","Operation","Query",{"label":"Seat Events Query","color":"#469a5a"}],
+                    ["AWS/DynamoDB","SuccessfulRequestLatency","TableName","${CounterTableName}","Operation","UpdateItem",{"label":"Ledger Counter (may be shared) UpdateItem","color":"#7b52ab"}],
+                    ["AWS/DynamoDB","SuccessfulRequestLatency","TableName","${PendingSignInTable}","Operation","GetItem",{"label":"Pending Sign-ins GetItem"}],
+                    ["AWS/DynamoDB","SuccessfulRequestLatency","TableName","${PendingSignInTable}","Operation","UpdateItem",{"label":"Pending Sign-ins UpdateItem"}]
+                  ]
+                }
+              },
+              {"type": "metric", "x": 8, "y": 38, "width": 8, "height": 6,
+                "properties": {
+                  "title": "TigerBeetle native execution p95", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "p95",
+                  "yAxis": {"left":{"min":0,"label":"Milliseconds","showUnits":false}}, "legend": {"position":"bottom"},
+                  "metrics": [
+                    ["AwsLambdaZigDemo/Operations","NativeExecutionMs","StackName","${AWS::StackName}","Component","tigerbeetle_executor",{"label":"Native phases p95","color":"#7b52ab"}]
+                  ]
+                }
+              },
+              {"type": "metric", "x": 16, "y": 38, "width": 8, "height": 6,
+                "properties": {
+                  "title": "TigerBeetle native-phase retries", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Sum",
+                  "yAxis": {"left":{"min":0,"label":"Records per minute","showUnits":false}}, "legend": {"position":"bottom"},
+                  "metrics": [
+                    ["AwsLambdaZigDemo/Operations","NativeStageRetries","StackName","${AWS::StackName}","Component","tigerbeetle_executor",{"label":"Native-phase retries","color":"#7b52ab"}]
+                  ]
+                }
+              },
+              {"type": "text", "x": 0, "y": 50, "width": 24, "height": 2,
+                "properties": {"markdown":"## Seat Reservation business metrics\nCounts reflect observed publishes or newly persisted Results. Check timing coverage before interpreting latency percentiles."}},
+              {"type": "metric", "x": 0, "y": 52, "width": 8, "height": 6,
                 "properties": {
                   "title": "Seat queue publishes and durable Results", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Sum",
                   "yAxis": {"left":{"min":0,"label":"Count per minute","showUnits":false}}, "legend": {"position":"bottom"},
@@ -1099,18 +1361,7 @@ Resources:
                   ]
                 }
               },
-              {"type": "metric", "x": 16, "y": 2, "width": 8, "height": 6,
-                "properties": {
-                  "title": "Oldest message by queue", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Maximum",
-                  "yAxis": {"left":{"min":0,"label":"Seconds","showUnits":false}}, "legend": {"position":"bottom"},
-                  "metrics": [
-                    ["AWS/SQS","ApproximateAgeOfOldestMessage","QueueName","${SeatReservationQueue.QueueName}",{"label":"Seat Submission","color":"#1f77b4"}],
-                    ["AWS/SQS","ApproximateAgeOfOldestMessage","QueueName","${TigerBeetleQueue.QueueName}",{"label":"TigerBeetle Execution (shared)","color":"#7b52ab"}],
-                    ["AWS/SQS","ApproximateAgeOfOldestMessage","QueueName","${SeatReservationCompletionQueue.QueueName}",{"label":"Seat Completion","color":"#087f8c"}]
-                  ]
-                }
-              },
-              {"type": "metric", "x": 0, "y": 8, "width": 8, "height": 6,
+              {"type": "metric", "x": 8, "y": 52, "width": 8, "height": 6,
                 "properties": {
                   "title": "Reserve and confirm Result reasons", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Sum",
                   "yAxis": {"left":{"min":0,"label":"Results per minute","showUnits":false}}, "legend": {"position":"bottom"},
@@ -1136,220 +1387,26 @@ Resources:
                   ]
                 }
               },
-              {"type": "metric", "x": 8, "y": 8, "width": 8, "height": 6,
+              {"type": "metric", "x": 16, "y": 52, "width": 8, "height": 6,
                 "properties": {
-                  "title": "Seat record retries and invalid acknowledgments", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Sum",
-                  "yAxis": {"left":{"min":0,"label":"Records per minute","showUnits":false}}, "legend": {"position":"bottom"},
+                  "title": "Seats in newly finalized reservations", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Sum",
+                  "yAxis": {"left":{"min":0,"label":"Seats per minute","showUnits":false}}, "legend": {"position":"bottom"},
                   "metrics": [
-                    ["AwsLambdaZigDemo/SeatReservation","RecordIssues","StackName","${AWS::StackName}","Hop","submission","Issue","retry",{"label":"Seat Submission retry","color":"#1f77b4"}],
-                    ["AwsLambdaZigDemo/SeatReservation","RecordIssues","StackName","${AWS::StackName}","Hop","native","Issue","retry",{"label":"Native retry","color":"#7b52ab"}],
-                    ["AwsLambdaZigDemo/SeatReservation","RecordIssues","StackName","${AWS::StackName}","Hop","completion","Issue","retry",{"label":"Seat Completion retry","color":"#087f8c"}],
-                    ["AwsLambdaZigDemo/SeatReservation","RecordIssues","StackName","${AWS::StackName}","Hop","submission","Issue","acknowledged_invalid",{"label":"Seat Submission invalid","color":"#bd6500"}],
-                    ["AwsLambdaZigDemo/SeatReservation","RecordIssues","StackName","${AWS::StackName}","Hop","native","Issue","acknowledged_invalid",{"label":"Native invalid","color":"#b42338"}],
-                    ["AwsLambdaZigDemo/SeatReservation","RecordIssues","StackName","${AWS::StackName}","Hop","completion","Issue","acknowledged_invalid",{"label":"Seat Completion invalid","color":"#a34019"}]
+                    ["AwsLambdaZigDemo/SeatReservation","SeatsInFinalizedReservations","StackName","${AWS::StackName}",{"label":"Seats in successful reserve Results"}]
                   ]
                 }
               },
-              {"type": "metric", "x": 16, "y": 8, "width": 8, "height": 6,
+              {"type": "metric", "x": 0, "y": 58, "width": 8, "height": 6,
                 "properties": {
-                  "title": "Operations API submit and poll errors · shared", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Sum",
-                  "yAxis": {"left":{"min":0,"label":"Responses per minute","showUnits":false}}, "legend": {"position":"bottom"},
-                  "metrics": [
-                    ["AwsLambdaZigDemo/SeatReservationApi/${AWS::StackName}","Submit429",{"label":"Submit 429","color":"#bd6500"}],
-                    ["AwsLambdaZigDemo/SeatReservationApi/${AWS::StackName}","Poll429",{"label":"Poll 429","color":"#e0a641"}],
-                    ["AwsLambdaZigDemo/SeatReservationApi/${AWS::StackName}","Submit5xx",{"label":"Submit 5xx","color":"#b42338"}],
-                    ["AwsLambdaZigDemo/SeatReservationApi/${AWS::StackName}","Poll5xx",{"label":"Poll 5xx","color":"#a34070"}]
-                  ]
-                }
-              },
-              {"type": "metric", "x": 0, "y": 14, "width": 8, "height": 6,
-                "properties": {
-                  "title": "Seat Submission · queue depth", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Maximum",
-                  "yAxis": {"left":{"min":0,"label":"Messages","showUnits":false}}, "legend": {"position":"bottom"},
-                  "metrics": [
-                    ["AWS/SQS","ApproximateNumberOfMessagesVisible","QueueName","${SeatReservationQueue.QueueName}",{"label":"Visible","color":"#1f77b4"}],
-                    ["AWS/SQS","ApproximateNumberOfMessagesNotVisible","QueueName","${SeatReservationQueue.QueueName}",{"label":"In flight","color":"#586276"}]
-                  ]
-                }
-              },
-              {"type": "metric", "x": 0, "y": 20, "width": 8, "height": 6,
-                "properties": {
-                  "title": "Seat Submission · queue flow", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Sum",
-                  "yAxis": {"left":{"min":0,"label":"Messages per minute","showUnits":false}}, "legend": {"position":"bottom"},
-                  "metrics": [
-                    ["AWS/SQS","NumberOfMessagesSent","QueueName","${SeatReservationQueue.QueueName}",{"label":"Sent","color":"#1f77b4"}],
-                    ["AWS/SQS","NumberOfMessagesDeleted","QueueName","${SeatReservationQueue.QueueName}",{"label":"Deleted","color":"#087f8c"}]
-                  ]
-                }
-              },
-              {"type": "metric", "x": 8, "y": 14, "width": 8, "height": 6,
-                "properties": {
-                  "title": "TigerBeetle Execution (shared) · queue depth", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Maximum",
-                  "yAxis": {"left":{"min":0,"label":"Messages","showUnits":false}}, "legend": {"position":"bottom"},
-                  "metrics": [
-                    ["AWS/SQS","ApproximateNumberOfMessagesVisible","QueueName","${TigerBeetleQueue.QueueName}",{"label":"Visible","color":"#7b52ab"}],
-                    ["AWS/SQS","ApproximateNumberOfMessagesNotVisible","QueueName","${TigerBeetleQueue.QueueName}",{"label":"In flight","color":"#586276"}]
-                  ]
-                }
-              },
-              {"type": "metric", "x": 8, "y": 20, "width": 8, "height": 6,
-                "properties": {
-                  "title": "TigerBeetle Execution (shared) · queue flow", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Sum",
-                  "yAxis": {"left":{"min":0,"label":"Messages per minute","showUnits":false}}, "legend": {"position":"bottom"},
-                  "metrics": [
-                    ["AWS/SQS","NumberOfMessagesSent","QueueName","${TigerBeetleQueue.QueueName}",{"label":"Sent","color":"#1f77b4"}],
-                    ["AWS/SQS","NumberOfMessagesDeleted","QueueName","${TigerBeetleQueue.QueueName}",{"label":"Deleted","color":"#087f8c"}]
-                  ]
-                }
-              },
-              {"type": "metric", "x": 16, "y": 14, "width": 8, "height": 6,
-                "properties": {
-                  "title": "Seat Completion · queue depth", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Maximum",
-                  "yAxis": {"left":{"min":0,"label":"Messages","showUnits":false}}, "legend": {"position":"bottom"},
-                  "metrics": [
-                    ["AWS/SQS","ApproximateNumberOfMessagesVisible","QueueName","${SeatReservationCompletionQueue.QueueName}",{"label":"Visible","color":"#087f8c"}],
-                    ["AWS/SQS","ApproximateNumberOfMessagesNotVisible","QueueName","${SeatReservationCompletionQueue.QueueName}",{"label":"In flight","color":"#586276"}]
-                  ]
-                }
-              },
-              {"type": "metric", "x": 16, "y": 20, "width": 8, "height": 6,
-                "properties": {
-                  "title": "Seat Completion · queue flow", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Sum",
-                  "yAxis": {"left":{"min":0,"label":"Messages per minute","showUnits":false}}, "legend": {"position":"bottom"},
-                  "metrics": [
-                    ["AWS/SQS","NumberOfMessagesSent","QueueName","${SeatReservationCompletionQueue.QueueName}",{"label":"Sent","color":"#1f77b4"}],
-                    ["AWS/SQS","NumberOfMessagesDeleted","QueueName","${SeatReservationCompletionQueue.QueueName}",{"label":"Deleted","color":"#087f8c"}]
-                  ]
-                }
-              },
-              {"type": "metric", "x": 0, "y": 26, "width": 8, "height": 6,
-                "properties": {
-                  "title": "Processing Lambda duration · 15 s timeout", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "p95",
+                  "title": "First queue to durable Result · successes", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "p95",
                   "yAxis": {"left":{"min":0,"label":"Milliseconds","showUnits":false}}, "legend": {"position":"bottom"},
                   "metrics": [
-                    ["AWS/Lambda","Duration","FunctionName","${SeatReservationProcessor}",{"label":"Seat Submission","color":"#1f77b4"}],
-                    ["AWS/Lambda","Duration","FunctionName","${TigerBeetleProcessor}",{"label":"TigerBeetle Execution (shared)","color":"#7b52ab"}],
-                    ["AWS/Lambda","Duration","FunctionName","${SeatReservationCompletionProcessor}",{"label":"Seat Completion","color":"#087f8c"}]
+                    ["AwsLambdaZigDemo/SeatReservation","QueueToResultMs","StackName","${AWS::StackName}","Command","reserve_seats","ResultType","SUCCESS",{"label":"Reserve p95","color":"#1f77b4"}],
+                    ["AwsLambdaZigDemo/SeatReservation","QueueToResultMs","StackName","${AWS::StackName}","Command","confirm_seats","ResultType","SUCCESS",{"label":"Confirm p95","color":"#087f8c"}]
                   ]
                 }
               },
-              {"type": "metric", "x": 8, "y": 26, "width": 8, "height": 6,
-                "properties": {
-                  "title": "Lambda concurrent executions", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Maximum",
-                  "yAxis": {"left":{"min":0,"label":"Concurrent invocations","showUnits":false}}, "legend": {"position":"bottom"},
-                  "metrics": [
-                    ["AWS/Lambda","ConcurrentExecutions","FunctionName","${SeatReservationProcessor}",{"label":"Seat Submission","color":"#1f77b4"}],
-                    ["AWS/Lambda","ConcurrentExecutions","FunctionName","${TigerBeetleProcessor}",{"label":"TigerBeetle Execution (shared)","color":"#7b52ab"}],
-                    ["AWS/Lambda","ConcurrentExecutions","FunctionName","${SeatReservationCompletionProcessor}",{"label":"Seat Completion","color":"#087f8c"}],
-                    ["AWS/Lambda","ConcurrentExecutions","FunctionName","${IntakeFunction}",{"label":"Intake (shared)","color":"#586276"}],
-                    ["AWS/Lambda","ConcurrentExecutions","FunctionName","${QueryFunction}",{"label":"Query (shared)","color":"#bd6500"}]
-                  ]
-                }
-              },
-              {"type": "metric", "x": 16, "y": 26, "width": 8, "height": 6,
-                "properties": {
-                  "title": "Event source mapping failures", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Sum",
-                  "yAxis": {"left":{"min":0,"label":"Records per minute","showUnits":false}}, "legend": {"position":"bottom"},
-                  "metrics": [
-                    ["AWS/Lambda","FailedInvokeEventCount","EventSourceMappingUUID","${SeatReservationProcessorQueueMapping}",{"label":"Seat Submission","color":"#1f77b4"}],
-                    ["AWS/Lambda","FailedInvokeEventCount","EventSourceMappingUUID","${TigerBeetleProcessorQueueMapping}",{"label":"TigerBeetle Execution (shared)","color":"#7b52ab"}],
-                    ["AWS/Lambda","FailedInvokeEventCount","EventSourceMappingUUID","${SeatReservationCompletionProcessorQueueMapping}",{"label":"Seat Completion","color":"#087f8c"}]
-                  ]
-                }
-              },
-              {"type": "metric", "x": 0, "y": 32, "width": 8, "height": 6,
-                "properties": {
-                  "title": "Lambda invocation errors", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Sum",
-                  "yAxis": {"left":{"min":0,"label":"Invocations per minute","showUnits":false}}, "legend": {"position":"bottom"},
-                  "metrics": [
-                    ["AWS/Lambda","Errors","FunctionName","${SeatReservationProcessor}",{"label":"Seat Submission","color":"#1f77b4"}],
-                    ["AWS/Lambda","Errors","FunctionName","${TigerBeetleProcessor}",{"label":"TigerBeetle Execution (shared)","color":"#7b52ab"}],
-                    ["AWS/Lambda","Errors","FunctionName","${SeatReservationCompletionProcessor}",{"label":"Seat Completion","color":"#087f8c"}],
-                    ["AWS/Lambda","Errors","FunctionName","${IntakeFunction}",{"label":"Intake (shared)","color":"#586276"}],
-                    ["AWS/Lambda","Errors","FunctionName","${QueryFunction}",{"label":"Query (shared)","color":"#bd6500"}]
-                  ]
-                }
-              },
-              {"type": "metric", "x": 8, "y": 32, "width": 8, "height": 6,
-                "properties": {
-                  "title": "Lambda throttles", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Sum",
-                  "yAxis": {"left":{"min":0,"label":"Invocations per minute","showUnits":false}}, "legend": {"position":"bottom"},
-                  "metrics": [
-                    ["AWS/Lambda","Throttles","FunctionName","${SeatReservationProcessor}",{"label":"Seat Submission","color":"#1f77b4"}],
-                    ["AWS/Lambda","Throttles","FunctionName","${TigerBeetleProcessor}",{"label":"TigerBeetle Execution (shared)","color":"#7b52ab"}],
-                    ["AWS/Lambda","Throttles","FunctionName","${SeatReservationCompletionProcessor}",{"label":"Seat Completion","color":"#087f8c"}],
-                    ["AWS/Lambda","Throttles","FunctionName","${IntakeFunction}",{"label":"Intake (shared)","color":"#586276"}],
-                    ["AWS/Lambda","Throttles","FunctionName","${QueryFunction}",{"label":"Query (shared)","color":"#bd6500"}]
-                  ]
-                }
-              },
-              {"type": "metric", "x": 16, "y": 32, "width": 8, "height": 6,
-                "properties": {
-                  "title": "Seat intake persistence and publish failures", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Sum",
-                  "yAxis": {"left":{"min":0,"label":"Attempts per minute","showUnits":false}}, "legend": {"position":"bottom"},
-                  "metrics": [
-                    ["AwsLambdaZigDemo/SeatReservation","IntakeFaults","StackName","${AWS::StackName}","Stage","persist_create",{"label":"Operation persistence","color":"#bd6500"}],
-                    ["AwsLambdaZigDemo/SeatReservation","IntakeFaults","StackName","${AWS::StackName}","Stage","publish",{"label":"Seat queue publish","color":"#b42338"}]
-                  ]
-                }
-              },
-              {"type": "metric", "x": 0, "y": 38, "width": 8, "height": 6,
-                "properties": {
-                  "title": "DynamoDB read and write throttles", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Sum",
-                  "yAxis": {"left":{"min":0,"label":"Throttle events per minute","showUnits":false}}, "legend": {"position":"bottom"},
-                  "metrics": [
-                    ["AWS/DynamoDB","ReadThrottleEvents","TableName","${OperationsTable}",{"label":"Operations (shared) read","color":"#1f77b4"}],
-                    ["AWS/DynamoDB","WriteThrottleEvents","TableName","${OperationsTable}",{"label":"Operations (shared) write"}],
-                    ["AWS/DynamoDB","ReadThrottleEvents","TableName","${SeatEventsTable}",{"label":"Seat Events read","color":"#087f8c"}],
-                    ["AWS/DynamoDB","WriteThrottleEvents","TableName","${SeatEventsTable}",{"label":"Seat Events write"}],
-                    ["AWS/DynamoDB","ReadThrottleEvents","TableName","${CounterTableName}",{"label":"Ledger Counter (may be shared) read","color":"#7b52ab"}],
-                    ["AWS/DynamoDB","WriteThrottleEvents","TableName","${CounterTableName}",{"label":"Ledger Counter (may be shared) write"}]
-                  ]
-                }
-              },
-              {"type": "metric", "x": 8, "y": 38, "width": 8, "height": 6,
-                "properties": {
-                  "title": "DynamoDB request latency", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "p95",
-                  "yAxis": {"left":{"min":0,"label":"Milliseconds","showUnits":false}}, "legend": {"position":"bottom"},
-                  "metrics": [
-                    ["AWS/DynamoDB","SuccessfulRequestLatency","TableName","${OperationsTable}","Operation","PutItem",{"label":"Operations (shared) PutItem","color":"#1f77b4"}],
-                    ["AWS/DynamoDB","SuccessfulRequestLatency","TableName","${OperationsTable}","Operation","GetItem",{"label":"Operations (shared) GetItem","color":"#4989bb"}],
-                    ["AWS/DynamoDB","SuccessfulRequestLatency","TableName","${OperationsTable}","Operation","UpdateItem",{"label":"Operations (shared) UpdateItem","color":"#235982"}],
-                    ["AWS/DynamoDB","SuccessfulRequestLatency","TableName","${SeatEventsTable}","Operation","GetItem",{"label":"Seat Events GetItem","color":"#087f8c"}],
-                    ["AWS/DynamoDB","SuccessfulRequestLatency","TableName","${SeatEventsTable}","Operation","Query",{"label":"Seat Events Query","color":"#469a5a"}],
-                    ["AWS/DynamoDB","SuccessfulRequestLatency","TableName","${CounterTableName}","Operation","UpdateItem",{"label":"Ledger Counter (may be shared) UpdateItem","color":"#7b52ab"}]
-                  ]
-                }
-              },
-              {"type": "metric", "x": 16, "y": 38, "width": 8, "height": 6,
-                "properties": {
-                  "title": "Operations API latency · all routes (shared)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "p95",
-                  "yAxis": {"left":{"min":0,"label":"Milliseconds","showUnits":false}}, "legend": {"position":"bottom"},
-                  "metrics": [
-                    ["AWS/ApiGateway","Latency","ApiId","${OperationsApi}","Stage","$default",{"label":"HTTP response p95","color":"#1f77b4"}],
-                    ["AWS/ApiGateway","IntegrationLatency","ApiId","${OperationsApi}","Stage","$default",{"label":"Integration p95","color":"#087f8c"}]
-                  ]
-                }
-              },
-              {"type": "metric", "x": 0, "y": 44, "width": 8, "height": 6,
-                "properties": {
-                  "title": "TigerBeetle native execution · shared batches", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "p95",
-                  "yAxis": {"left":{"min":0,"label":"Milliseconds","showUnits":false}}, "legend": {"position":"bottom"},
-                  "metrics": [
-                    ["AwsLambdaZigDemo/SeatReservation","NativeExecutionMs","StackName","${AWS::StackName}",{"label":"Native phases p95","color":"#7b52ab"}]
-                  ]
-                }
-              },
-              {"type": "metric", "x": 8, "y": 44, "width": 8, "height": 6,
-                "properties": {
-                  "title": "Seat retries in TigerBeetle native phases", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Sum",
-                  "yAxis": {"left":{"min":0,"label":"Records per minute","showUnits":false}}, "legend": {"position":"bottom"},
-                  "metrics": [
-                    ["AwsLambdaZigDemo/SeatReservation","NativeStageRetries","StackName","${AWS::StackName}",{"label":"Native-phase retries","color":"#b42338"}]
-                  ]
-                }
-              },
-              {"type": "metric", "x": 0, "y": 50, "width": 8, "height": 6,
+              {"type": "metric", "x": 8, "y": 58, "width": 8, "height": 6,
                 "properties": {
                   "title": "Reserve and confirm latency detail", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "p95",
                   "yAxis": {"left":{"min":0,"label":"Milliseconds","showUnits":false}}, "legend": {"position":"bottom"},
@@ -1361,7 +1418,7 @@ Resources:
                   ]
                 }
               },
-              {"type": "metric", "x": 8, "y": 50, "width": 8, "height": 6,
+              {"type": "metric", "x": 16, "y": 58, "width": 8, "height": 6,
                 "properties": {
                   "title": "Reserve and confirm latency coverage", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "SampleCount",
                   "yAxis": {"left":{"min":0,"label":"Samples per minute","showUnits":false}}, "legend": {"position":"bottom"},
@@ -1374,8 +1431,8 @@ Resources:
                   ]
                 }
               },
-              {"type": "text", "x": 0, "y": 56, "width": 24, "height": 2,
-                "properties": {"markdown": "**Investigate in CloudWatch Logs** · [Intake](https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#logsV2:log-groups/log-group/$252Faws$252Flambda$252F${IntakeFunction}) · [Seat Submission](https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#logsV2:log-groups/log-group/$252Faws$252Flambda$252F${SeatReservationProcessor}) · [TigerBeetle Execution](https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#logsV2:log-groups/log-group/$252Faws$252Flambda$252F${TigerBeetleProcessor}) · [Seat Completion](https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#logsV2:log-groups/log-group/$252Faws$252Flambda$252F${SeatReservationCompletionProcessor}) · [API access](https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#logsV2:log-groups/log-group/${OperationsApiAccessLogGroup})\nIn Logs Insights, use the incident window and filter application records by `stage`, `reason` or `operation_id`."}}${GatewayWidget}
+              {"type": "text", "x": 0, "y": 64, "width": 24, "height": 2,
+                "properties": {"markdown":"**CloudWatch Logs** · [Intake](https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#logsV2:log-groups/log-group/$252Faws$252Flambda$252F${IntakeFunction}) · [Query](https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#logsV2:log-groups/log-group/$252Faws$252Flambda$252F${QueryFunction}) · [Authentication](https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#logsV2:log-groups/log-group/$252Faws$252Flambda$252F${AuthenticationFunction}) · [TigerBeetle Execution](https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#logsV2:log-groups/log-group/$252Faws$252Flambda$252F${TigerBeetleProcessor}) · [TigerBeetle Completion](https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#logsV2:log-groups/log-group/$252Faws$252Flambda$252F${TigerBeetleCompletionProcessor}) · [Seat Submission](https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#logsV2:log-groups/log-group/$252Faws$252Flambda$252F${SeatReservationProcessor}) · [Seat Completion](https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#logsV2:log-groups/log-group/$252Faws$252Flambda$252F${SeatReservationCompletionProcessor}) · [API access](https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#logsV2:log-groups/log-group/${OperationsApiAccessLogGroup})"}}${GatewayWidget}
             ]
           }
         - CounterTableName: !If [OwnLedgerCounterTable, !Ref LedgerCounterTable, !Ref ExistingLedgerCounterTableName]
@@ -1383,7 +1440,7 @@ Resources:
             - WireGuardGatewayEnabled
             - !Sub |
                 ,
-                {"type": "metric", "x": 16, "y": 44, "width": 8, "height": 6,
+                {"type": "metric", "x": 0, "y": 44, "width": 8, "height": 6,
                   "properties": {
                     "title": "WireGuard gateway status check failures", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Maximum",
                     "yAxis": {"left":{"min":0,"label":"Status check failures","showUnits":false}}, "legend": {"position":"bottom"},
@@ -1646,9 +1703,9 @@ Resources:
       InstanceId: !Ref WireGuardGatewayInstance
 
 Outputs:
-  SeatReservationDashboardName:
-    Description: CloudWatch dashboard for Seat Reservation processing.
-    Value: !Ref SeatReservationDashboard
+  OperationsDashboardName:
+    Description: CloudWatch dashboard for stack operations and Seat Reservation business metrics.
+    Value: !Ref OperationsDashboard
 
   SeatReservationProcessorName:
     Description: Deployed seat submission Lambda name.

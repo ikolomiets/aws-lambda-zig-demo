@@ -9,6 +9,8 @@ const events = @import("seat_reservation_persistence");
 const ledger_counter = @import("ledger_counter");
 const sqs_queue = @import("sqs_queue");
 const logging = @import("outcome_log");
+const seat_metrics = @import("seat_metrics");
+const component = "seat_submission";
 const Allocator = std.mem.Allocator;
 const test_support = @import("seat_test_support");
 const runtime_tests_enabled = if (@import("builtin").is_test)
@@ -34,7 +36,7 @@ var runtime: ?*const InvocationAdapter = null;
 pub fn main(init: std.process.Init) void {
     var resources: Runtime = undefined;
     resources.init(init) catch |err| {
-        var trace = logging.Context.init(.{}, .seat_submission);
+        var trace = logging.Context.init(.{}, component);
         trace.finish(.ERROR, "initialization", "retry", @errorName(err));
         trace.emit();
         return;
@@ -56,7 +58,7 @@ fn handler(context: lambda.Context, input: []const u8) ![]const u8 {
     const adapter = runtime orelse return error.NotInitialized;
     var options = adapter.options;
     options.logger.request_id = context.request.id;
-    options.logger.metrics = logging.seat_metrics.Sink.runtime(context.io, @field(context, "_").kv);
+    options.logger.metrics = logging.metrics.Sink.runtime(context.io, @field(context, "_").kv);
     options.query_allocator = context.gpa;
     options.deadline_ms = context.request.deadline_ms;
     return adapter.invoke(adapter.backend, context.arena, input, &options);
@@ -146,6 +148,7 @@ const Runtime = struct {
 const RuntimeEffects = struct {
     resources: *Runtime,
     trace: *logging.Context,
+    origin: ?sqs_queue.Attribute = null,
     deadline_ms: u64,
 
     const QueryObserver = struct {
@@ -218,7 +221,7 @@ const RuntimeEffects = struct {
     }
 
     pub fn send(self: *RuntimeEffects, arena: Allocator, queue: []const u8, body: []const u8) !void {
-        return self.resources.sender.send_observed(arena, queue, body, self.trace);
+        return self.resources.sender.send_observed_with_attribute(arena, queue, body, self.origin, self.trace);
     }
 
     pub fn now(self: *const RuntimeEffects) operation.UnixSeconds {
@@ -263,7 +266,7 @@ pub fn handle_invocation(
     options: *const Options,
     backend: anytype,
 ) ![]const u8 {
-    var trace = logging.Context.init(options.logger, .seat_submission);
+    var trace = logging.Context.init(options.logger, component);
     trace.record.stage = "event_parse";
     const event = parse_event(arena, input) catch |err| {
         trace.record.reason = @errorName(err);
@@ -273,19 +276,23 @@ pub fn handle_invocation(
     defer event.deinit(arena);
     defer {
         trace.emit();
-        trace.seat_issue(.submission);
+        trace.emit_record_outcome();
     }
     const record = &event.records[0];
     trace.record.sqs_message_id = record.message_id;
-    for (record.attributes) |attribute| {
-        if (!std.mem.eql(u8, attribute.key, "SentTimestamp")) continue;
-        trace.seat_origin_ms = logging.seat_metrics.parse_timestamp(attribute.value);
-        break;
-    }
+    const origin: ?sqs_queue.Attribute = origin: {
+        for (record.attributes) |attribute| {
+            if (!std.mem.eql(u8, attribute.key, "SentTimestamp")) continue;
+            const value = logging.metrics.timestamp_text(attribute.value) orelse break;
+            break :origin .{ .key = seat_metrics.origin_attribute, .value = value };
+        }
+        break :origin null;
+    };
     const retry = if (comptime @TypeOf(backend) == *Runtime) scoped: {
         var effects: RuntimeEffects = .{
             .resources = backend,
             .trace = &trace,
+            .origin = origin,
             .deadline_ms = options.deadline_ms,
         };
         break :scoped process_record(arena, record.message_id, record.body, options, &trace, &effects);
@@ -325,7 +332,7 @@ fn process_record(
         return false;
     };
     trace.identify(message.operation_id);
-    trace.record.command = logging.recognized_command(&message.body);
+    trace.record.command = seat_metrics.recognized_command(&message.body);
     if (message.result_queue != null or message.context != .null) {
         trace.finish(.ERROR, "envelope_validate", "acknowledged_invalid", "InvalidSubmissionEnvelope");
         diagnose(arena, .submission, "InvalidSubmissionEnvelope", sqs_id, input, &message, backend);
@@ -761,6 +768,29 @@ fn run_runtime_test(
     try fixture.run(script, handler);
 }
 
+test "submission reports the final SQS outcome after a rejected command is published" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var backend: test_support.Backend = .{ .allocator = arena };
+    var observer: logging.metrics.TestObserver = .{ .arena = arena };
+    const message = try test_support.submission_message(arena, 1, "{}");
+    const event = try test_support.sqs_event(arena, "submission", message);
+    const completion_queue = "https://sqs.example.invalid/completion";
+    const response = try handle_invocation(arena, event, &.{
+        .events_table = "Events",
+        .completion_queue = completion_queue,
+        .logger = .{ .metrics = observer.sink() },
+    }, &backend);
+    try std.testing.expectEqualStrings("{\"batchItemFailures\":[]}", response);
+    try std.testing.expectEqual(1, backend.effects.published);
+    try std.testing.expectEqual(1, observer.records.items.len);
+    const outcome = observer.records.items[0];
+    try std.testing.expectEqualStrings(component, outcome.get("Component").?.string);
+    try std.testing.expectEqualStrings("rejected", outcome.get("Outcome").?.string);
+    try std.testing.expectEqual(1, outcome.get("Records").?.integer);
+}
+
 test "runtime integration: seat submission reuses ready metadata across warm invocations" {
     if (comptime !runtime_tests_enabled) return error.SkipZigTest;
     var fixture: test_support.RuntimeFixture = undefined;
@@ -824,7 +854,7 @@ test "runtime integration: seat submission queries DynamoDB with the tenant and 
     try init_events_query_test_runtime(&resources, arena, &environment, listener.socket.address);
     defer resources.config.deinit();
     defer resources.events.deinit();
-    var trace = logging.Context.init(.{}, .seat_submission);
+    var trace = logging.Context.init(.{}, component);
     var effects: RuntimeEffects = .{ .resources = &resources, .trace = &trace, .deadline_ms = 0 };
     const listed = try events.list_events(arena, std.testing.allocator, "Events", first.tenant, &effects);
     try peer.await(io);
@@ -926,11 +956,11 @@ fn expect_events_query_retry(
 
     const records = observer.records.items[before..];
     try std.testing.expectEqual(2, records.len);
-    var correlation = logging.Context.init(logger, .seat_submission);
+    var correlation = logging.Context.init(logger, component);
     correlation.identify(operation_id);
     for (records) |record| {
         try std.testing.expectEqual(.ERROR, record.level);
-        try std.testing.expectEqual(.seat_submission, record.component);
+        try std.testing.expectEqualStrings(component, record.component);
         try std.testing.expectEqualStrings("events_query", record.stage);
         try std.testing.expectEqualStrings("get_events", record.command.?);
         try std.testing.expectEqualStrings(logger.request_id.?, record.lambda_request_id.?);

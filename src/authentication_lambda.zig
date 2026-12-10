@@ -31,6 +31,9 @@ const runtime_error_response =
 var runtime_test_dependencies: ?*const Dependencies = null;
 var test_diagnostics: ?*TestDiagnostics = null;
 
+const metrics = @import("outcome_log").metrics;
+const component = "authentication";
+
 pub const std_options: std.Options = .{
     .log_scope_levels = &.{.{ .scope = .aws_sdk, .level = .warn }},
     .logFn = if (builtin.is_test) capture_test_log else std.log.defaultLog,
@@ -49,6 +52,17 @@ pub fn main(init: std.process.Init) void {
 }
 
 fn handler(ctx: lambda.Context, event: []const u8) ![]const u8 {
+    const sink = metrics.Sink.runtime(ctx.io, @field(ctx, "_").kv);
+    return handle_invocation_observed(ctx, event, &sink);
+}
+
+fn handle_invocation_observed(
+    ctx: lambda.Context,
+    event: []const u8,
+    sink: *const metrics.Sink,
+) ![]const u8 {
+    var status: u16 = 500;
+    defer sink.http_response(component, status);
     const config: Config = .{
         .github_client_id = ctx.env("GITHUB_CLIENT_ID") orelse "",
         .paseto_public_key = ctx.env("PASETO_PUBLIC_KEY") orelse "",
@@ -71,7 +85,10 @@ fn handler(ctx: lambda.Context, event: []const u8) ![]const u8 {
             error.InternalFailure
         else
             error.BadRequest);
-        return aws_http.encode_response(ctx.arena, &response) catch runtime_error_response;
+        const encoded = aws_http.encode_response(ctx.arena, &response) catch
+            return runtime_error_response;
+        status = @backingInt(response.status);
+        return encoded;
     } else input.application_request();
     var services: RuntimeServices = .{
         .allocator = ctx.arena,
@@ -99,11 +116,15 @@ fn handler(ctx: lambda.Context, event: []const u8) ![]const u8 {
             .send_github_fn = RuntimeServices.send_github,
             .store = sign_in_store.interface(),
         };
-    var response = invoke_with_deadline(&ctx, &request, &config, &dependencies) catch
-        error_response(.service_unavailable, "service_unavailable");
+    var response = invoke_with_deadline(&ctx, &request, &config, &dependencies) catch |err| blk: {
+        if (err == error.AuthenticationDeadline) sink.deadline_exceeded(component);
+        break :blk error_response(.service_unavailable, "service_unavailable");
+    };
     defer response.deinit();
-    return aws_http.encode_response(ctx.arena, &response) catch
-        runtime_error_response;
+    const encoded = aws_http.encode_response(ctx.arena, &response) catch
+        return runtime_error_response;
+    status = @backingInt(response.status);
+    return encoded;
 }
 
 fn invoke_with_deadline(
@@ -742,6 +763,31 @@ const test_exchange_event =
     \\"requestContext":{"http":{"method":"POST"}},"isBase64Encoded":false,
     \\"headers":{"authorization":"Bearer
 ++ " " ++ test_provider_token ++ "\"}}";
+
+test "authentication measures its deadline and the returned HTTP failure" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var env: std.process.Environ.Map = .init(arena);
+    defer env.deinit();
+    const ctx: lambda.Context = .{
+        .io = std.testing.io,
+        .gpa = arena,
+        .arena = arena,
+        .request = .{ .deadline_ms = 0 },
+        ._ = .{ .kv = &env, .client = undefined, .force_destroy = undefined },
+    };
+    var observer: metrics.TestObserver = .{ .arena = arena, .fail = true };
+    const response = try handle_invocation_observed(ctx, test_exchange_event, &observer.sink());
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{});
+    try std.testing.expectEqual(503, parsed.object.get("statusCode").?.integer);
+    try std.testing.expectEqual(2, observer.records.items.len);
+    try std.testing.expectEqual(1, observer.records.items[0].get("DeadlineExceeded").?.integer);
+    const outcome = observer.records.items[1];
+    try std.testing.expectEqualStrings(component, outcome.get("Component").?.string);
+    try std.testing.expectEqualStrings("5xx", outcome.get("StatusClass").?.string);
+    try std.testing.expectEqual(1, outcome.get("HttpResponses").?.integer);
+}
 
 test "runtime integration: GitHub exchange rejects a token for another OAuth App" {
     if (comptime !runtime_tests_enabled) return error.SkipZigTest;

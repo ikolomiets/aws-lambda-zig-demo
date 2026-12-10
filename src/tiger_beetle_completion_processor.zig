@@ -4,6 +4,8 @@ const lambda = @import("aws-lambda");
 const processor_message = @import("processor_message");
 const operation = @import("operation");
 const logging = @import("outcome_log");
+const observability = @import("operation_observability");
+const component = "tigerbeetle_completion";
 const operation_persistence = @import("operation_persistence");
 
 pub const std_options: std.Options = .{
@@ -36,7 +38,7 @@ var runtime_completion_persistence: ?CompletionPersistence = null;
 pub fn main(init: std.process.Init) void {
     var resources: RuntimeResources = undefined;
     resources.init(init) catch |err| {
-        var trace = logging.Context.init(.{}, .tigerbeetle_completion);
+        var trace = logging.Context.init(.{}, component);
         trace.finish(.ERROR, "initialization", "retry", @errorName(err));
         trace.emit();
         return;
@@ -58,7 +60,10 @@ fn handler(ctx: lambda.Context, event: []const u8) ![]const u8 {
         event,
         persistence,
         Clock.init(&clock),
-        .{ .request_id = ctx.request.id },
+        .{
+            .request_id = ctx.request.id,
+            .metrics = logging.metrics.Sink.runtime(ctx.io, @field(ctx, "_").kv),
+        },
     );
 }
 
@@ -230,7 +235,7 @@ fn handle_invocation_observed(
     clock: Clock,
     logger: logging.Logger,
 ) ![]const u8 {
-    var trace = logging.Context.init(logger, .tigerbeetle_completion);
+    var trace = logging.Context.init(logger, component);
     trace.record.stage = "event_parse";
     const sqs_event = lambda.sqs.parseEvent(allocator, event) catch |err| {
         trace.finish(.ERROR, "event_parse", "retry", @errorName(err));
@@ -239,7 +244,10 @@ fn handle_invocation_observed(
         return error.MalformedSQSEvent;
     };
     defer sqs_event.deinit(allocator);
-    defer trace.emit();
+    defer {
+        trace.emit();
+        trace.emit_record_outcome();
+    }
     if (sqs_event.records.len == 0) {
         trace.record.reason = "EmptySQSEvent";
         return error.EmptySQSEvent;
@@ -266,7 +274,7 @@ fn processRecord(
     persistence: CompletionPersistence,
     clock: Clock,
 ) RecordOutcome {
-    var trace = logging.Context.init(.{}, .tigerbeetle_completion);
+    var trace = logging.Context.init(.{}, component);
     trace.record.sqs_message_id = message_id;
     defer trace.emit();
     return process_record_observed(arena, body, persistence, clock, &trace);
@@ -285,7 +293,7 @@ fn process_record_observed(
         return if (err == error.OutOfMemory) .retry else .acknowledged;
     };
     trace.identify(message.operation_id);
-    trace.record.command = logging.recognized_command(&message.context);
+    trace.record.command = observability.recognized_command(&message.context);
     const result = interpret_result(&message.body) catch |err| {
         if (err == error.OutOfMemory) {
             trace.finish(.ERROR, "result_interpret", "retry", @errorName(err));
@@ -588,12 +596,15 @@ test "completion summary reports durable Results, unknown conflicts and retries"
         const arena = storage.allocator();
         var observer = logging.TestObserver.init(arena);
         observer.fail = true;
+        var metrics_observer: logging.metrics.TestObserver = .{ .arena = arena };
+        var logger = observer.logger();
+        logger.metrics = metrics_observer.sink();
         var store: FakePersistence = .{};
         store.errors[0] = case.failure;
         var clock = FakeClock.init(&.{1});
         const payload = try std.json.parseFromSlice(std.json.Value, arena, case.body, .{});
         const input = try processor_message.encode(arena, &.{ .operation_id = 1, .tenant = "tenant-a", .body = payload.value, .context = .null });
-        const response = try handle_invocation_observed(arena, try testEvent(arena, &.{input}), CompletionPersistence.init(&store), Clock.init(&clock), observer.logger());
+        const response = try handle_invocation_observed(arena, try testEvent(arena, &.{input}), CompletionPersistence.init(&store), Clock.init(&clock), logger);
         const parsed = try std.json.parseFromSlice(std.json.Value, arena, response, .{});
         try std.testing.expectEqual(@as(usize, @intFromBool(if (case.failure) |err| err == error.AWSFailure else false)), parsed.value.object.get("batchItemFailures").?.array.items.len);
         try std.testing.expectEqual(@as(usize, 1), observer.records.items.len);
@@ -601,6 +612,11 @@ test "completion summary reports durable Results, unknown conflicts and retries"
         try std.testing.expectEqualStrings(case.outcome, record.outcome);
         try std.testing.expectEqualDeep(case.result_type, record.result_type);
         try std.testing.expectEqual(@as(u8, 1), store.call_count);
+        try std.testing.expectEqual(1, metrics_observer.records.items.len);
+        const metric = metrics_observer.records.items[0];
+        try std.testing.expectEqualStrings(component, metric.get("Component").?.string);
+        try std.testing.expectEqualStrings(case.outcome, metric.get("Outcome").?.string);
+        try std.testing.expectEqual(1, metric.get("Records").?.integer);
     }
 }
 

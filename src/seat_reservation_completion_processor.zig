@@ -9,6 +9,8 @@ const seat = @import("seat_reservation");
 const events = @import("seat_reservation_persistence");
 const submission = @import("seat_reservation_processor");
 const logging = @import("outcome_log");
+const seat_metrics = @import("seat_metrics");
+const component = "seat_completion";
 const Allocator = std.mem.Allocator;
 const test_support = @import("seat_test_support");
 const runtime_tests_enabled = if (@import("builtin").is_test)
@@ -29,7 +31,7 @@ var runtime: ?*const InvocationAdapter = null;
 pub fn main(init: std.process.Init) void {
     var resources: Runtime = undefined;
     resources.init(init) catch |err| {
-        var trace = logging.Context.init(.{}, .seat_completion);
+        var trace = logging.Context.init(.{}, component);
         trace.finish(.ERROR, "initialization", "retry", @errorName(err));
         trace.emit();
         return;
@@ -51,7 +53,7 @@ fn handler(context: lambda.Context, input: []const u8) ![]const u8 {
     const adapter = runtime orelse return error.NotInitialized;
     var options = adapter.options;
     options.logger.request_id = context.request.id;
-    options.logger.metrics = logging.seat_metrics.Sink.runtime(context.io, @field(context, "_").kv);
+    options.logger.metrics = logging.metrics.Sink.runtime(context.io, @field(context, "_").kv);
     options.now = std.Io.Clock.real.now(context.io).toSeconds();
     return adapter.invoke(adapter.backend, context.arena, input, &options);
 }
@@ -206,7 +208,7 @@ pub fn handle_invocation(
     options: *const Options,
     backend: anytype,
 ) ![]const u8 {
-    var trace = logging.Context.init(options.logger, .seat_completion);
+    var trace = logging.Context.init(options.logger, component);
     trace.record.stage = "event_parse";
     const event = submission.parse_event(arena, input) catch |err| {
         trace.record.reason = @errorName(err);
@@ -216,15 +218,15 @@ pub fn handle_invocation(
     defer event.deinit(arena);
     defer {
         trace.emit();
-        trace.seat_issue(.completion);
+        trace.emit_record_outcome();
     }
     const record = &event.records[0];
     trace.record.sqs_message_id = record.message_id;
-    trace.seat_origin_ms = logging.seat_metrics.read_origin(record.message_attributes);
+    const origin_ms = seat_metrics.read_origin(record.message_attributes);
     const retry = if (comptime @TypeOf(backend) == *Runtime) scoped: {
         var effects: RuntimeEffects = .{ .resources = backend, .trace = &trace };
-        break :scoped process_record(arena, record.message_id, record.body, options, &trace, &effects);
-    } else process_record(arena, record.message_id, record.body, options, &trace, backend);
+        break :scoped process_record(arena, record.message_id, record.body, origin_ms, options, &trace, &effects);
+    } else process_record(arena, record.message_id, record.body, origin_ms, options, &trace, backend);
     const should_retry = retry catch |err| failed: {
         trace.finish(.ERROR, trace.record.stage, "retry", @errorName(err));
         break :failed true;
@@ -239,6 +241,7 @@ fn process_record(
     arena: Allocator,
     sqs_id: []const u8,
     input: []const u8,
+    origin_ms: ?i64,
     options: *const Options,
     trace: *logging.Context,
     backend: anytype,
@@ -251,7 +254,7 @@ fn process_record(
         return false;
     };
     trace.identify(message.operation_id);
-    trace.record.command = logging.recognized_command(&message.context);
+    trace.record.command = seat_metrics.recognized_command(&message.context);
     if (message.result_queue != null) {
         trace.finish(.ERROR, "envelope_validate", "acknowledged_invalid", "ResultQueueOverride");
         submission.diagnose(
@@ -305,11 +308,12 @@ fn process_record(
     }
     trace.finish(.INFO, "finalization", if (summary.winner) "winner_observed" else "finalized", null);
     if (!summary.winner) {
-        trace.logger.metrics.finalized(
+        seat_metrics.finalized(
+            &trace.logger.metrics,
             trace.record.command,
-            trace.record.result_type.?,
+            &summary.result,
             trace.record.failure_code,
-            trace.seat_origin_ms,
+            origin_ms,
         );
     }
     return false;
@@ -570,7 +574,7 @@ test "the UUID in a reservation Result confirms the same native transfer" {
         .allocator = arena,
         .event = try test_support.ready_event(arena),
     };
-    const reserve = try submit_test_command(arena, 5,
+    const reserve = try submit_test_command(arena, 1,
         \\{"command":"reserve_seats","event_id":"00000000-0000-0000-0000-000000000001","class":"a","quantity":2}
     , &backend);
     const hold = reserve.body.object.get("create_transfers").?.array.items[0];
@@ -584,13 +588,35 @@ test "the UUID in a reservation Result confirms the same native transfer" {
             \\{"create_accounts":[],"create_transfers":[{"alias":"reserve-a","error_code":"created"}],"lookup_accounts":[]}
         , messages.body_size_max),
     });
-    try std.testing.expectEqualStrings(seat_ack, try handle_invocation(
-        arena,
-        try test_support.sqs_event(arena, "reserve-completion", reserve_completion),
-        &.{ .operations_table = "Operations", .events_table = "Events", .now = 2 },
-        &backend,
-    ));
+    var metric_observer: logging.metrics.TestObserver = .{ .arena = arena, .fail = true };
+    const options: Options = .{
+        .operations_table = "Operations",
+        .events_table = "Events",
+        .now = 2,
+        .logger = .{ .metrics = metric_observer.sink() },
+    };
+    const delivery = try test_support.sqs_event(arena, "reserve-completion", reserve_completion);
+    try std.testing.expectEqualStrings(seat_ack, try handle_invocation(arena, delivery, &options, &backend));
     try std.testing.expectEqual(@as(usize, 1), backend.effects.completed);
+    try std.testing.expectEqual(2, metric_observer.records.items.len);
+    const business = metric_observer.records.items[0];
+    try std.testing.expectEqual(2, business.get("SeatsInFinalizedReservations").?.integer);
+    try std.testing.expectEqual(1, business.get("Finalized").?.integer);
+    const metadata = business.get("_aws").?.object;
+    const directives = metadata.get("CloudWatchMetrics").?.array.items;
+    const quantity_metric = directives[2].object.get("Metrics").?.array.items[0].object;
+    try std.testing.expectEqualStrings("SeatsInFinalizedReservations", quantity_metric.get("Name").?.string);
+    try std.testing.expectEqualStrings("Count", quantity_metric.get("Unit").?.string);
+
+    backend.operation_item = try test_support.stored_operation(arena, backend.writes[0].result);
+    backend.fail_next_update = error.OperationConflict;
+    try std.testing.expectEqualStrings(seat_ack, try handle_invocation(arena, delivery, &options, &backend));
+    try std.testing.expectEqual(@as(usize, 1), backend.effects.completed);
+    try std.testing.expectEqual(3, metric_observer.records.items.len);
+    const replay = metric_observer.records.items[2];
+    try std.testing.expectEqualStrings("winner_observed", replay.get("Outcome").?.string);
+    try std.testing.expect(!replay.contains("Finalized"));
+    try std.testing.expect(!replay.contains("SeatsInFinalizedReservations"));
     const result = try operation.parseCompletionJSON(arena, backend.writes[0].result);
     const payload = result.success.object;
     const uuid = payload.get("reservation_id").?.string;
@@ -1554,7 +1580,7 @@ test "seat finalization summaries describe authoritative winners and retain retr
         const arena = storage.allocator();
         var observer = logging.TestObserver.init(arena);
         observer.fail = true;
-        var metrics: logging.seat_metrics.TestObserver = .{ .arena = arena, .fail = true };
+        var metrics: logging.metrics.TestObserver = .{ .arena = arena, .fail = true };
         var logger = observer.logger();
         logger.metrics = metrics.sink();
         var backend: test_support.Backend = .{
@@ -1583,20 +1609,18 @@ test "seat finalization summaries describe authoritative winners and retain retr
         try std.testing.expectEqualStrings(case.outcome, record.outcome);
         try std.testing.expectEqualDeep(case.result_type, record.result_type);
         try std.testing.expectEqualDeep(case.code, record.failure_code);
-        if (std.mem.eql(u8, case.outcome, "winner_observed")) {
-            try std.testing.expectEqual(0, metrics.records.items.len);
-        } else {
-            try std.testing.expectEqual(1, metrics.records.items.len);
-            const observation = metrics.records.items[0];
-            if (std.mem.eql(u8, case.outcome, "finalized")) {
-                try std.testing.expectEqual(1, observation.get("Finalized").?.integer);
-                try std.testing.expectEqual(1, observation.get("LatencyUnavailable").?.integer);
-                try std.testing.expect(!observation.contains("QueueToResultMs"));
-            } else {
-                try std.testing.expectEqualStrings(case.outcome, observation.get("Issue").?.string);
-                try std.testing.expect(!observation.contains("Finalized"));
-            }
+        const finalized = std.mem.eql(u8, case.outcome, "finalized");
+        try std.testing.expectEqual(if (finalized) @as(usize, 2) else 1, metrics.records.items.len);
+        if (finalized) {
+            const business = metrics.records.items[0];
+            try std.testing.expectEqual(1, business.get("Finalized").?.integer);
+            try std.testing.expectEqual(1, business.get("LatencyUnavailable").?.integer);
+            try std.testing.expect(!business.contains("QueueToResultMs"));
+            try std.testing.expect(!business.contains("SeatsInFinalizedReservations"));
         }
+        const metric = metrics.records.items[metrics.records.items.len - 1];
+        try std.testing.expectEqualStrings(case.outcome, metric.get("Outcome").?.string);
+        try std.testing.expectEqual(1, metric.get("Records").?.integer);
         if (std.mem.eql(u8, case.outcome, "retry")) {
             try std.testing.expectEqualStrings(if (case.read_error != null) "winner_read" else "winner_validate", record.stage);
         }
@@ -1610,17 +1634,34 @@ test "seat finalization summaries describe authoritative winners and retain retr
     }
 }
 
-test "durable native completion measures valid queue timing and counts missing coverage" {
+test "durable local and native completions measure queue timing and count missing coverage" {
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
     const arena = storage.allocator();
-    const body = try test_support.completion_message(arena, 1);
-    for ([_][]const u8{ "1700000000000", "malformed", "9223372036854775807" }, 0..) |origin, index| {
+    const native = try test_support.completion_message(arena, 1);
+    const local = try messages.encode(arena, &.{
+        .operation_id = 1,
+        .tenant = "tenant-a",
+        .body = try seat.parse_value(arena, "{\"code\":\"invalid_request\"}", messages.body_size_max),
+        .context = .null,
+    });
+    const cases = [_]struct {
+        origin: []const u8,
+        body: []const u8,
+        command: []const u8 = "confirm_seats",
+        measured: bool = false,
+    }{
+        .{ .origin = "1700000000000", .body = native, .measured = true },
+        .{ .origin = "1700000000000", .body = local, .command = "unknown", .measured = true },
+        .{ .origin = "malformed", .body = native },
+        .{ .origin = "9223372036854775807", .body = native },
+    };
+    for (cases) |case| {
         var backend: test_support.Backend = .{ .allocator = arena, .event = try test_support.ready_event(arena) };
-        var metrics: logging.seat_metrics.TestObserver = .{ .arena = arena };
-        const input = try @import("runtime_test_support").sqs_event_with_metadata(arena, "confirmation", body, .{
+        var metrics: logging.metrics.TestObserver = .{ .arena = arena };
+        const input = try @import("runtime_test_support").sqs_event_with_metadata(arena, "confirmation", case.body, .{
             .attributes = std.json.Value{ .object = .empty },
-            .message_attributes = .{ .seat_origin_sent_ms = .{ .dataType = "String", .stringValue = origin } },
+            .message_attributes = .{ .seat_origin_sent_ms = .{ .dataType = "String", .stringValue = case.origin } },
         });
         const response = try handle_invocation(arena, input, &.{
             .operations_table = "Operations",
@@ -1628,11 +1669,13 @@ test "durable native completion measures valid queue timing and counts missing c
             .logger = .{ .metrics = metrics.sink() },
         }, &backend);
         try std.testing.expectEqualStrings(seat_ack, response);
-        try std.testing.expectEqual(1, metrics.records.items.len);
+        try std.testing.expectEqual(2, metrics.records.items.len);
         const observation = metrics.records.items[0];
         try std.testing.expectEqual(1, observation.get("Finalized").?.integer);
-        try std.testing.expectEqualStrings("confirm_seats", observation.get("Command").?.string);
-        if (index == 0) {
+        try std.testing.expect(!observation.contains("SeatsInFinalizedReservations"));
+        try std.testing.expectEqualStrings("finalized", metrics.records.items[1].get("Outcome").?.string);
+        try std.testing.expectEqualStrings(case.command, observation.get("Command").?.string);
+        if (case.measured) {
             const timestamp = observation.get("_aws").?.object.get("Timestamp").?.integer;
             try std.testing.expectEqual(timestamp - 1700000000000, observation.get("QueueToResultMs").?.integer);
             try std.testing.expect(!observation.contains("LatencyUnavailable"));

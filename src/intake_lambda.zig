@@ -10,6 +10,8 @@ const processor_message = @import("processor_message");
 const operation_persistence = @import("operation_persistence");
 const sqs_queue = @import("sqs_queue");
 const logging = @import("outcome_log");
+const observability = @import("operation_observability");
+const component = "intake";
 
 pub const std_options: std.Options = .{
     .log_scope_levels = &.{.{
@@ -53,7 +55,7 @@ var runtime_intake_adapter: ?IntakeAdapter = null;
 pub fn main(init: std.process.Init) void {
     var resources: RuntimeResources = undefined;
     resources.init(init) catch |err| {
-        var trace = logging.Context.init(.{}, .intake);
+        var trace = logging.Context.init(.{}, component);
         trace.finish(.ERROR, "initialization", "failed", @errorName(err));
         trace.emit();
         return;
@@ -78,7 +80,7 @@ fn handler(ctx: lambda.Context, event: []const u8) ![]const u8 {
         now,
         .{
             .request_id = ctx.request.id,
-            .metrics = logging.seat_metrics.Sink.runtime(ctx.io, @field(ctx, "_").kv),
+            .metrics = logging.metrics.Sink.runtime(ctx.io, @field(ctx, "_").kv),
         },
     );
 }
@@ -243,8 +245,11 @@ fn handle_invocation_observed(
     now: std.Io.Timestamp,
     logger: logging.Logger,
 ) []const u8 {
-    var trace = logging.Context.init(logger, .intake);
-    defer trace.emit();
+    var trace = logging.Context.init(logger, component);
+    defer {
+        trace.emit();
+        logger.metrics.http_response(component, trace.record.http_status.?);
+    }
     var transport = aws_http.Request.parse(allocator, event) catch |err| {
         trace.finish(.ERROR, "event_parse", "failed", @errorName(err));
         trace.record.http_status = 500;
@@ -278,7 +283,7 @@ pub fn handle_http(
     now: std.Io.Timestamp,
     logger: logging.Logger,
 ) http.HttpResponse {
-    var trace = logging.Context.init(logger, .intake);
+    var trace = logging.Context.init(logger, component);
     defer trace.emit();
     return handle_http_observed(allocator, request, env, intake, now, &trace);
 }
@@ -383,8 +388,7 @@ fn post_invocation_outcome(
         };
     };
     trace.identify(parsed.id);
-    if (parsed.body) |body| trace.record.command = logging.recognized_command(&body);
-    const is_seat = std.mem.eql(u8, parsed.name, "SeatReservation");
+    if (parsed.body) |body| trace.record.command = observability.recognized_command(&body);
     trace.record.stage = "route";
     var queue_key_buffer: [operation_queue_key_size_max]u8 = undefined;
     const queue_key = operation_queue_key(parsed.name, &queue_key_buffer) catch |err| {
@@ -398,8 +402,8 @@ fn post_invocation_outcome(
     trace.record.stage = "persist_create";
     const created = intake.create(arena, &parsed, trace) catch |err| {
         trace.record.reason = @errorName(err);
-        if (is_seat and err != error.OperationConflict) {
-            trace.logger.metrics.intake_fault(.persist_create);
+        if (err != error.OperationConflict) {
+            trace.logger.metrics.intake_fault(component, .persist_create);
         }
         return switch (err) {
             error.OperationConflict => .conflict,
@@ -423,12 +427,13 @@ fn post_invocation_outcome(
     trace.record.stage = "publish";
     intake.send(arena, queue_url, message, trace) catch |err| {
         trace.record.reason = @errorName(err);
-        if (is_seat) trace.logger.metrics.intake_fault(.publish);
+        trace.logger.metrics.intake_fault(component, .publish);
         return .service_unavailable;
     };
 
     trace.finish(.INFO, "publish", "accepted", null);
-    if (is_seat) trace.logger.metrics.queue_publish(trace.record.command);
+    trace.logger.metrics.queue_publish(component);
+    observability.intake_publish(&trace.logger.metrics, parsed.name, trace.record.command);
     return operation_success_outcome(allocator, &created, trace);
 }
 
@@ -939,7 +944,7 @@ test "AWS encoding retains an owned HTTP response and sanitizes allocation failu
         .body = try std.testing.allocator.dupe(u8, "{\"result\":\"private-value\"}"),
     } });
     defer response.deinit();
-    var trace = logging.Context.init(.{}, .intake);
+    var trace = logging.Context.init(.{}, component);
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     const fallback = encode_response_observed(failing.allocator(), &response, &trace);
     try std.testing.expectEqualStrings(internal_server_error_response, fallback);
@@ -1303,9 +1308,9 @@ test "matching submitted POST retry publishes the current verified Processor Gra
     var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
     try bearer_auth.testing.put_public_key(&environment, 0x54);
-    try put_test_queue_url(&environment, "SeatReservation");
+    try put_test_queue_url(&environment, "CustomOperation");
 
-    const input = "{\"id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"name\":\"SeatReservation\",\"body\":{}}";
+    const input = "{\"id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"name\":\"CustomOperation\",\"body\":{}}";
     var fake: FakeIntake = .{ .send_error = error.AWSFailure };
     const cases = [_]struct { grants: []const u8, now: i64, status: std.http.Status }{
         .{ .grants = "[\"A\",1.000000000000000001]", .now = 1000, .status = .service_unavailable },
@@ -1354,7 +1359,7 @@ test "matching submitted POST retry publishes the current verified Processor Gra
             fake.response = .{
                 .id = fake.last_id,
                 .tenant = "lambda-test-user",
-                .name = "SeatReservation",
+                .name = "CustomOperation",
                 .state = .submitted,
                 .last_updated = fake.last_updated.?,
                 .expires_at = fake.last_expires_at.?,
@@ -2229,9 +2234,8 @@ test "intake matching completed retries log the saved outcome without publicatio
     }
 }
 
-test "seat intake metrics distinguish queue traffic from write and publish failures" {
+test "intake metrics distinguish publishes, write faults, publish faults, and conflicts" {
     const cases = [_]struct {
-        name: []const u8 = "SeatReservation",
         create_error: ?anyerror = null,
         send_error: ?anyerror = null,
         metric: ?[]const u8,
@@ -2241,26 +2245,32 @@ test "seat intake metrics distinguish queue traffic from write and publish failu
         .{ .metric = "IntakeFaults", .status = 500, .create_error = error.AWSFailure },
         .{ .metric = "IntakeFaults", .status = 503, .send_error = error.AWSFailure },
         .{ .metric = null, .status = 409, .create_error = error.OperationConflict },
-        .{ .metric = null, .status = 200, .name = "TigerBeetle" },
     };
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
     const arena = storage.allocator();
     for (cases) |case| {
-        var metrics: logging.seat_metrics.TestObserver = .{ .arena = arena, .fail = true };
+        var metrics: logging.metrics.TestObserver = .{ .arena = arena, .fail = true };
         var backend: FakeIntake = .{ .create_error = case.create_error, .send_error = case.send_error };
-        const input = try std.fmt.allocPrint(arena,
-            \\{{"id":"00112233-4455-6677-8899-aabbccddeeff","name":"{s}","body":{{"command":"reserve_seats"}}}}
-        , .{case.name});
+        const input =
+            \\{"id":"00112233-4455-6677-8899-aabbccddeeff","name":"CustomOperation","body":{}}
+        ;
         const response = try test_support.submit(arena, &.{
             .input = input,
             .subject = "tenant-a",
-            .operation_name = case.name,
+            .operation_name = "CustomOperation",
             .logger = .{ .metrics = metrics.sink() },
         }, &backend);
         const http_response = try std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{});
         try std.testing.expectEqual(case.status, http_response.object.get("statusCode").?.integer);
-        try std.testing.expectEqual(@as(usize, @intFromBool(case.metric != null)), metrics.records.items.len);
+        try std.testing.expectEqual(1 + @as(usize, @intFromBool(case.metric != null)), metrics.records.items.len);
+        const http_metric = metrics.records.items[metrics.records.items.len - 1];
+        try std.testing.expectEqual(1, http_metric.get("HttpResponses").?.integer);
+        try std.testing.expectEqualStrings(switch (case.status) {
+            200 => "2xx",
+            409 => "4xx",
+            else => "5xx",
+        }, http_metric.get("StatusClass").?.string);
         if (case.metric) |metric| {
             try std.testing.expectEqual(1, metrics.records.items[0].get(metric).?.integer);
         }

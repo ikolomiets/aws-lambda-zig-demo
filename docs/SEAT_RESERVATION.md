@@ -144,19 +144,23 @@ and [investigation queries](DEPLOY_AWS_LAMBDA_WITH_SAM.md#investigate-structured
 
 ## Processing metrics
 
-The Seat Reservation dashboard compares seat queue publishes, observed durable
-Results, and processing issues. Intake counts each successful seat publish,
-including a matching retry that sends another message. Seat Completion counts a
-Result when it observes a successful new write. A replay or readback of an
-authoritative winner is logged as `winner_observed`.
+The Seat Reservation section of the Operations dashboard compares first queue
+publishes, new durable Results, and reserve and confirm rejection reasons. Intake
+counts each successful seat publish, including a matching retry that sends
+another message. Seat Completion counts a Result when it observes a successful
+new write. It also sums the quantity in newly finalized successful
+`reserve_seats` Results as `SeatsInFinalizedReservations`. The sum measures
+seats in successful reserve Results during the selected period. Confirmations
+are counted as Results. Replays and authoritative winner readbacks are reported
+as `winner_observed` in the shared processing metrics.
 
 Seat Submission reads SQS `SentTimestamp` and carries it in the optional
 `seat_origin_sent_ms` message attribute on local completions and native work.
-TigerBeetle Execution relays the attribute on native completions. When Seat
-Completion observes a successful new write, it measures milliseconds from that
-delivery's first enqueue. Missing, malformed, and future timestamps increment
-the missing-timing count. Telemetry emission does not affect processing or
-acknowledgment. See the [dashboard and triage guide](DEPLOY_AWS_LAMBDA_WITH_SAM.md#monitor-seat-reservation-processing).
+TigerBeetle Execution relays the configured attribute on native completions.
+When Seat Completion observes a successful new write, it measures milliseconds
+from that delivery's first enqueue. Missing, malformed, and future timestamps
+increment the missing-timing count. Processing and acknowledgment proceed
+independently of metric delivery. See the [dashboard and triage guide](DEPLOY_AWS_LAMBDA_WITH_SAM.md#monitor-operations).
 
 ## Rejection workflow
 

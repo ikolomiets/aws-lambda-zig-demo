@@ -1110,12 +1110,19 @@ pub fn build(b: *std.Build) void {
         lambda_operation_persistence,
         lambda_sqs_queue,
         intake_lambda_mod,
+        query_lambda_mod,
+        authentication_lambda_mod,
         tiger_beetle_completion_processor_mod,
         lambda_seat_submission,
         lambda_seat_completion,
     }) |module| {
         module.addImport("outcome_log", lambda_outcome_log);
     }
+    const lambda_seat_metrics = seat_metrics_module(b, lambda_target, optimize, lambda_outcome_log);
+    intake_lambda_mod.addImport("operation_observability", lambda_seat_metrics);
+    tiger_beetle_completion_processor_mod.addImport("operation_observability", lambda_seat_metrics);
+    lambda_seat_submission.addImport("seat_metrics", lambda_seat_metrics);
+    lambda_seat_completion.addImport("seat_metrics", lambda_seat_metrics);
     const native_outcome_log = b.createModule(.{
         .target = tiger_beetle_processor_target,
         .optimize = optimize,
@@ -1127,6 +1134,13 @@ pub fn build(b: *std.Build) void {
     }) |module| {
         module.addImport("outcome_log", native_outcome_log);
     }
+    const native_seat_metrics = seat_metrics_module(
+        b,
+        tiger_beetle_processor_target,
+        optimize,
+        native_outcome_log,
+    );
+    tiger_beetle_processor_mod.addImport("operation_observability", native_seat_metrics);
     const host_outcome_log = b.createModule(.{
         .target = b.graph.host,
         .optimize = optimize,
@@ -1137,6 +1151,8 @@ pub fn build(b: *std.Build) void {
         host_operation_persistence,
         host_sqs_queue,
         lambda_test_mod,
+        query_test_mod,
+        authentication_test_mod,
         tiger_beetle_completion_processor_test_mod,
         tiger_beetle_processor_test_mod,
         seat_submission_mod,
@@ -1144,6 +1160,20 @@ pub fn build(b: *std.Build) void {
     }) |module| {
         module.addImport("outcome_log", host_outcome_log);
     }
+    const host_seat_metrics = seat_metrics_module(b, b.graph.host, optimize, host_outcome_log);
+    for ([_]*std.Build.Module{
+        lambda_test_mod,
+        tiger_beetle_processor_test_mod,
+        tiger_beetle_completion_processor_test_mod,
+    }) |module| {
+        module.addImport("operation_observability", host_seat_metrics);
+    }
+    seat_submission_mod.addImport("seat_metrics", host_seat_metrics);
+    seat_completion_mod.addImport("seat_metrics", host_seat_metrics);
+    const seat_metrics_tests = b.addTest(.{ .root_module = host_seat_metrics });
+    const run_seat_metrics_tests = b.addRunArtifact(seat_metrics_tests);
+    b.step("test-seat-metrics", "Run Seat Reservation metrics policy tests")
+        .dependOn(&run_seat_metrics_tests.step);
     const runtime_test_modules = [_]*std.Build.Module{
         lambda_test_mod,
         query_test_mod,
@@ -1240,6 +1270,7 @@ pub fn build(b: *std.Build) void {
     http_test_step.dependOn(&run_authentication_tests.step);
     const test_step = b.step("test", "Run offline Zig unit and integration tests");
     test_step.dependOn(&run_log_tests.step);
+    test_step.dependOn(&run_seat_metrics_tests.step);
     test_step.dependOn(&run_seat_reservation_tests.step);
     test_step.dependOn(&run_seat_processor_tests.step);
     test_step.dependOn(&run_seat_persistence_tests.step);
@@ -1266,4 +1297,18 @@ pub fn build(b: *std.Build) void {
     const check_step = b.step("check", "Run offline and loopback runtime Zig tests");
     check_step.dependOn(test_step);
     check_step.dependOn(runtime_test_step);
+}
+
+fn seat_metrics_module(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    outcome_log: *std.Build.Module,
+) *std.Build.Module {
+    return b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .root_source_file = b.path("src/seat_metrics.zig"),
+        .imports = &.{.{ .name = "outcome_log", .module = outcome_log }},
+    });
 }
