@@ -14,6 +14,11 @@ The system-guaranteed unique identifier that names an Operation and correlates i
 independently of the Resource IDs in its Body.
 _Avoid_: Resource ID, transfer ID
 
+**Internal ULID**:
+The server-assigned 128-bit unsigned identifier shared by all processors handling one Operation.
+It stays stable across matching submission retries and has value zero when unassigned.
+_Avoid_: Operation UUID, Resource ID
+
 **Operation Tenant**:
 Required server-owned UTF-8 metadata identifying the subject that requested and may read an
 Operation; Lambda derives it only from the verified PASETO `sub` claim, while the host CLI accepts
@@ -91,9 +96,9 @@ creation lists are independent Linked Chains and all three lists execute in sepa
 _Avoid_: Execution group, cross-family batch
 
 **Processor Message**:
-A message correlating an Operation UUID and trusted Operation Tenant with a processor's input or
-output Body, Context, Processor Grants, and an optional Result Queue. It carries work between processors without the Operation's
-lifecycle metadata.
+A message that carries work between processors and correlates its Body, Context, Processor
+Grants, and optional Result Queue with the Operation UUID and trusted Operation Tenant.
+It includes the Internal ULID when available and omits Operation lifecycle metadata.
 _Avoid_: Operation snapshot, Completion batch
 
 **Processor Body**:

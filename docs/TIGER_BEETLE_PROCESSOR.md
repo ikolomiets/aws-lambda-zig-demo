@@ -38,7 +38,11 @@ shared [`processor_message.zig`](../src/processor_message.zig) codec. See
   Deeper values return the corresponding field size error. Raw input has the same envelope cap
   before JSON parsing. SQS request and Lambda event escaping are separate layers.
 - Intake routes Operation name `TigerBeetle` through `TigerBeetleQueue`. Every internal SQS
-  record contains `{operation_id, tenant, body, context, processor_grants, result_queue?}`. UUIDs are canonical
+  record contains `{operation_id, tenant, body, context, processor_grants}` and may include `result_queue`.
+  The Zig field `message.internal_ulid` is a `u128`. On input the codec decodes a canonical
+  26-character uppercase ULID string and uses zero if the JSON key is absent. On output the
+  codec encodes nonzero values as strings and omits the JSON key for zero.
+  UUIDs are canonical
   lowercase hyphenated strings. Tenant contains 1–64 decoded UTF-8 bytes, preserving its spelling
   without trimming or normalization. `body`, `context`, and `processor_grants` accept any JSON
   value. Context and Processor Grants use explicit null for absence. Unknown fields and duplicate decoded keys
@@ -594,11 +598,11 @@ For a non-array lookup family:
 {"create_accounts":[],"create_transfers":[],"lookup_accounts":[],"error":{"message":"Expected an array of commands.","field":"lookup_accounts"}}
 ```
 
-Processor Message framing carries the Operation UUID, trusted tenant, opaque Context, and Processor
-Grants outside Body:
+The Processor Message carries the Operation UUID, tenant, Context, and Processor Grants
+alongside the Body. The codec emits a nonzero `u128` Internal ULID as a JSON string.
 
 ```json
-{"operation_id":"00112233-4455-6677-8899-aabbccddeeff","tenant":"demo-tenant","context":null,"processor_grants":null,"body":{"create_accounts":[{"error_code":"created"}],"create_transfers":[],"lookup_accounts":[]}}
+{"operation_id":"00112233-4455-6677-8899-aabbccddeeff","tenant":"demo-tenant","internal_ulid":"01ARZ3NDEKTSV4RRFFQ69G5FAV","context":null,"processor_grants":null,"body":{"create_accounts":[{"error_code":"created"}],"create_transfers":[],"lookup_accounts":[]}}
 ```
 
 ## Scope exclusions

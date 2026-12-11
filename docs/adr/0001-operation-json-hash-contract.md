@@ -4,6 +4,10 @@ Use one `Operation` model for input, output, and DynamoDB persistence so that in
 once while each view admits only its own fields. `Operation.tenant` is required server-owned
 metadata: Lambda derives it only from the verified PASETO `sub` claim, while the persistence
 `create` command accepts it only through `--tenant`. Caller-supplied Operation JSON cannot set it.
+Intake and the persistence CLI generate a nonzero Internal ULID before the conditional create.
+`Operation.internal_ulid` is a `u128` with zero representing an unassigned value. DynamoDB stores
+the winning value in `internal_ulid` as a canonical uppercase ULID string. Matching retries use
+that value, and the public input and output views expose only the Operation UUID as an identifier.
 The operation hash is always BLAKE3-256 of the compact Zig 0.16 `std.json.Value` serialization of
 the fixed-order envelope
 `{"tenant":<JSON-encoded-tenant>,"name":<JSON-encoded-name>,"body":<normalized-body>}`. This

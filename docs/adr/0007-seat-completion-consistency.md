@@ -32,17 +32,14 @@ provides a new Event. Separate writes cannot replace the transaction, and deleti
 of a disposable Operation does not authorize reconstructing or repairing completion.
 
 No durable per-Operation execution plan, outbox or reconciliation process is added.
-A terminal Result does not establish exactly-once native effects or reverse another
-attempt's effects; subsequent native execution must allow abandoned holds and retain
+Native effects and the terminal Result commit separately. Native execution retains
 stable saved initialization identities. Recovery remains bounded by Operation retention.
 The [seat reference](../SEAT_RESERVATION.md) owns the implemented wire and delivery contract.
 
-Reserve submission generates a fresh pending transfer ID after whole-command
-admission and carries that exact ID in flat Context. Complete singleton native
-evidence establishes success; Context alone does not. Retries of submission may
-create different holds, so one Operation can leave abandoned holds even when a
-capacity rejection wins its immutable Result. Operation finalization does not
-cancel those holds or choose which native attempt may execute.
+Reserve submission uses the Operation's nonzero Internal ULID as the pending transfer ID
+after whole-command admission and carries that ID in flat Context. If `internal_ulid` is zero,
+submission derives the ID from the Operation UUID. Submission retries for the same Operation
+reuse the pending transfer ID. Complete singleton native evidence establishes success.
 
 Replaying a constructed native message retains every transfer field and ID.
 The timeout begins at native creation and replay never renews it. Native cleanup
@@ -51,7 +48,8 @@ has expired. Results therefore identify a successfully created hold without
 promising remaining lifetime or synthesizing an expiry timestamp. Avoiding saved
 plans and reservation ownership storage keeps this limitation explicit.
 
-Confirmation generates a separate fresh posting ID and carries it alongside the
+Confirmation uses its own Operation's Internal ULID as the posting ID, with the
+same fallback for older messages. It carries that ID alongside the
 pending reference, Event ID and command in Context. Callers need no class:
 the zero debit account ID inherits the held Availability Account, while explicit
 authorized Allocation credit, ledger and code bind native execution to the selected
@@ -59,5 +57,5 @@ Event, including when the pending transfer is already posted. The immutable Even
 credit identity provides this binding without a transfer lookup or reservation
 ownership store. Matching replay and already-posted outcomes establish effective
 success. The Result names the Event and this attempt's submitted posting ID.
-Fresh submission retries may choose new posting IDs. The first valid Operation
-Result still wins across competing confirmation attempts.
+Submission retries reuse the posting ID. The first valid Operation Result wins
+across competing completions.

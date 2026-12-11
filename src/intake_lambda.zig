@@ -6,6 +6,7 @@ const http_test = if (@import("builtin").is_test) @import("http_test_support") e
 const aws_http = @import("aws_http");
 const bearer_auth = @import("bearer_auth");
 const operation = @import("operation");
+const ulid = @import("ulid");
 const processor_message = @import("processor_message");
 const operation_persistence = @import("operation_persistence");
 const sqs_queue = @import("sqs_queue");
@@ -62,7 +63,7 @@ pub fn main(init: std.process.Init) void {
     };
     defer resources.deinit();
 
-    installRuntimeIntakeAdapter(IntakeAdapter.init(&resources));
+    installRuntimeIntakeAdapter(IntakeAdapter.init(init.io, &resources));
     defer uninstallRuntimeIntakeAdapter();
     lambda.handle(init, handler, .{});
 }
@@ -139,6 +140,7 @@ const RuntimeResources = struct {
 };
 
 pub const IntakeAdapter = struct {
+    io: std.Io,
     context: *anyopaque,
     create_fn: *const fn (
         *anyopaque,
@@ -154,7 +156,7 @@ pub const IntakeAdapter = struct {
         *const logging.Context,
     ) anyerror!void,
 
-    pub fn init(pointer: anytype) IntakeAdapter {
+    pub fn init(io: std.Io, pointer: anytype) IntakeAdapter {
         const Pointer = @TypeOf(pointer);
         const pointer_info = @typeInfo(Pointer);
         comptime std.debug.assert(pointer_info == .pointer);
@@ -189,6 +191,7 @@ pub const IntakeAdapter = struct {
             }
         };
         return .{
+            .io = io,
             .context = pointer,
             .create_fn = Adapter.create,
             .send_fn = Adapter.send,
@@ -373,7 +376,7 @@ fn post_invocation_outcome(
     var operation_arena = std.heap.ArenaAllocator.init(allocator);
     defer operation_arena.deinit();
     const arena = operation_arena.allocator();
-    const parsed = operation.parseInputJSON(
+    var parsed = operation.parseInputJSON(
         arena,
         input_json,
         .{
@@ -398,6 +401,11 @@ fn post_invocation_outcome(
     const queue_url = sqs_queue.configured_queue_url(env, queue_key) catch |err| {
         trace.record.reason = @errorName(err);
         return .bad_request;
+    };
+    trace.record.stage = "id_generate";
+    parsed.internal_ulid = ulid.generate(intake.io) catch |err| {
+        trace.record.reason = @errorName(err);
+        return .internal_server_error;
     };
     trace.record.stage = "persist_create";
     const created = intake.create(arena, &parsed, trace) catch |err| {
@@ -465,6 +473,7 @@ fn operation_message_body(
 
     return processor_message.encode(allocator, &.{
         .operation_id = queued.id,
+        .internal_ulid = queued.internal_ulid,
         .tenant = queued.tenant,
         .body = queued.body.?,
         .context = .null,
@@ -555,6 +564,7 @@ const FakeIntake = struct {
     create_count: u8 = 0,
     send_count: u8 = 0,
     last_id: u128 = 0,
+    last_internal_ulid: u128 = 0,
     last_state: ?operation.StateTag = null,
     last_updated: ?operation.UnixSeconds = null,
     last_expires_at: ?operation.UnixSeconds = null,
@@ -580,6 +590,7 @@ const FakeIntake = struct {
         std.debug.assert(source.name.len <= fake.last_name_buffer.len);
         fake.create_count += 1;
         fake.last_id = source.id;
+        fake.last_internal_ulid = source.internal_ulid;
         fake.last_state = operation.stateTag(&source.state);
         fake.last_updated = source.last_updated;
         fake.last_expires_at = source.expires_at;
@@ -626,6 +637,15 @@ const FakeIntake = struct {
         return fake.last_tenant_buffer[0..fake.last_tenant_len];
     }
 
+    fn expect_submission_message(fake: *const FakeIntake, body: []const u8) !void {
+        try std.testing.expect(fake.last_internal_ulid != 0);
+        const expected = try std.fmt.allocPrint(std.testing.allocator,
+            \\{{"operation_id":"00112233-4455-6677-8899-aabbccddeeff","tenant":"lambda-test-user","internal_ulid":"{s}","context":null,"processor_grants":null,"body":{s}}}
+        , .{ ulid.encode(fake.last_internal_ulid), body });
+        defer std.testing.allocator.free(expected);
+        try std.testing.expectEqualStrings(expected, fake.lastMessage());
+    }
+
     fn lastBody(fake: *const FakeIntake) []const u8 {
         return fake.last_body_buffer[0..fake.last_body_len];
     }
@@ -654,7 +674,7 @@ fn handleInvocationForTest(
         allocator,
         event,
         env,
-        IntakeAdapter.init(fake),
+        IntakeAdapter.init(std.testing.io, fake),
         bearer_auth.testing.timestamp(now),
     );
 }
@@ -699,7 +719,7 @@ pub const test_support = if (@import("builtin").is_test) struct {
             allocator,
             event,
             &environment,
-            IntakeAdapter.init(backend),
+            IntakeAdapter.init(std.testing.io, backend),
             bearer_auth.testing.timestamp(1000),
             options.logger,
         );
@@ -851,7 +871,7 @@ test "POST rejects empty and oversized queue mappings before persistence" {
             std.testing.allocator,
             &fixture.request,
             &environment,
-            IntakeAdapter.init(&fake),
+            IntakeAdapter.init(std.testing.io, &fake),
             bearer_auth.testing.timestamp(1000),
             .{},
         );
@@ -892,7 +912,7 @@ test "generic HTTP submission authenticates before method and deferred body acce
         std.testing.allocator,
         &request,
         &environment,
-        IntakeAdapter.init(&fake),
+        IntakeAdapter.init(std.testing.io, &fake),
         bearer_auth.testing.timestamp(1000),
         .{},
     );
@@ -911,7 +931,7 @@ test "generic HTTP submission authenticates before method and deferred body acce
         std.testing.allocator,
         &request,
         &environment,
-        IntakeAdapter.init(&fake),
+        IntakeAdapter.init(std.testing.io, &fake),
         bearer_auth.testing.timestamp(1000),
         .{},
     );
@@ -925,7 +945,7 @@ test "generic HTTP submission authenticates before method and deferred body acce
         std.testing.allocator,
         &request,
         &environment,
-        IntakeAdapter.init(&fake),
+        IntakeAdapter.init(std.testing.io, &fake),
         bearer_auth.testing.timestamp(1000),
         .{},
     );
@@ -987,9 +1007,6 @@ test "authenticated POST persists and queues SUBMITTED then returns without its 
         "\\\"last_updated\\\":1700000000," ++
         "\\\"expires_at\\\":1700086400," ++
         "\\\"hash\\\":\\\"471493bf210a9c6922a2f0870d05a655ba9f859bffecd57972ebfe39863b672c\\\"}\"}";
-    const expected_message =
-        "{\"operation_id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"tenant\":\"lambda-test-user\",\"context\":null,\"processor_grants\":null,\"body\":{\"message\":\"hello\",\"count\":2}}";
-
     for (inputs) |input| {
         var fake: FakeIntake = .{};
         const event = try test_authorization_request_event(
@@ -1029,7 +1046,7 @@ test "authenticated POST persists and queues SUBMITTED then returns without its 
             "{\"message\":\"hello\",\"count\":2}",
             fake.lastBody(),
         );
-        try std.testing.expectEqualStrings(expected_message, fake.lastMessage());
+        try fake.expect_submission_message(fake.lastBody());
         try std.testing.expectEqualStrings(test_queue_url, fake.lastQueueURL());
         try std.testing.expectEqual(@as(u8, 1), fake.send_count);
         var expected_hash: [32]u8 = undefined;
@@ -1054,16 +1071,7 @@ test "POST queues every JSON body variant as exact minimal Processor Message JSO
     try put_test_queue_url(&environment, "variants");
 
     const bodies = [_][]const u8{ "null", "false", "42", "\"text\"", "[1]", "{\"a\":1}" };
-    const messages = [_][]const u8{
-        "{\"operation_id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"tenant\":\"lambda-test-user\",\"context\":null,\"processor_grants\":null,\"body\":null}",
-        "{\"operation_id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"tenant\":\"lambda-test-user\",\"context\":null,\"processor_grants\":null,\"body\":false}",
-        "{\"operation_id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"tenant\":\"lambda-test-user\",\"context\":null,\"processor_grants\":null,\"body\":42}",
-        "{\"operation_id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"tenant\":\"lambda-test-user\",\"context\":null,\"processor_grants\":null,\"body\":\"text\"}",
-        "{\"operation_id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"tenant\":\"lambda-test-user\",\"context\":null,\"processor_grants\":null,\"body\":[1]}",
-        "{\"operation_id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"tenant\":\"lambda-test-user\",\"context\":null,\"processor_grants\":null,\"body\":{\"a\":1}}",
-    };
-
-    for (bodies, messages) |body, expected_message| {
+    for (bodies) |body| {
         const input = try std.fmt.allocPrint(
             std.testing.allocator,
             "{{\"id\":\"00112233-4455-6677-8899-aabbccddeeff\"," ++
@@ -1084,13 +1092,13 @@ test "POST queues every JSON body variant as exact minimal Processor Message JSO
             std.testing.allocator,
             &fixture.request,
             &environment,
-            IntakeAdapter.init(&fake),
+            IntakeAdapter.init(std.testing.io, &fake),
             bearer_auth.testing.timestamp(1_700_000_000),
             .{},
         );
         defer response.deinit();
 
-        try std.testing.expectEqualStrings(expected_message, fake.lastMessage());
+        try fake.expect_submission_message(body);
         try expectContains(response.body, "\"state\":\"SUBMITTED\"");
         try expectNotContains(response.body, "\"body\":");
         try std.testing.expectEqual(@as(u8, 1), fake.send_count);
@@ -1133,7 +1141,7 @@ test "POST derives tenant and hash from distinct bounded verified subjects" {
             std.testing.allocator,
             &fixture.request,
             &environment,
-            IntakeAdapter.init(&fake),
+            IntakeAdapter.init(std.testing.io, &fake),
             bearer_auth.testing.timestamp(1000),
             .{},
         );
@@ -1201,6 +1209,7 @@ test "matching SUBMITTED POST requeues and returns the stored snapshot" {
         ) catch unreachable,
         .tenant = tenant,
         .name = "echo",
+        .internal_ulid = 42,
         .state = .submitted,
         .last_updated = 1_699_999_000,
         .expires_at = 1_700_085_400,
@@ -1211,7 +1220,7 @@ test "matching SUBMITTED POST requeues and returns the stored snapshot" {
         std.testing.allocator,
         &fixture.request,
         &environment,
-        IntakeAdapter.init(&fake),
+        IntakeAdapter.init(std.testing.io, &fake),
         bearer_auth.testing.timestamp(1_700_000_500),
         .{},
     );
@@ -1225,6 +1234,8 @@ test "matching SUBMITTED POST requeues and returns the stored snapshot" {
     try expectContains(response.body, "\"expires_at\":1700085400");
     try expectContains(fake.lastMessage(), "\"body\":{\"message\":\"hello\",\"count\":2}");
     try expectNotContains(fake.lastMessage(), "last_updated");
+    try expectContains(fake.lastMessage(), "0000000000000000000000001A");
+    try expectNotContains(response.body, "internal_ulid");
     try std.testing.expectEqual(@as(u8, 1), fake.send_count);
 }
 
@@ -1281,7 +1292,7 @@ test "matching POST retry returns the latest stored persistent view" {
         std.testing.allocator,
         &fixture.request,
         &environment,
-        IntakeAdapter.init(&fake),
+        IntakeAdapter.init(std.testing.io, &fake),
         bearer_auth.testing.timestamp(1_700_000_000),
         .{},
     );
@@ -1338,7 +1349,7 @@ test "matching submitted POST retry publishes the current verified Processor Gra
             allocator,
             &fixture.request,
             &environment,
-            IntakeAdapter.init(&fake),
+            IntakeAdapter.init(std.testing.io, &fake),
             bearer_auth.testing.timestamp(case.now),
             .{},
         );
@@ -1420,7 +1431,7 @@ test "matching POST with every completed outcome returns without enqueueing" {
             std.testing.allocator,
             &fixture.request,
             &environment,
-            IntakeAdapter.init(&fake),
+            IntakeAdapter.init(std.testing.io, &fake),
             bearer_auth.testing.timestamp(1_700_000_000),
             .{},
         );
@@ -1460,7 +1471,7 @@ test "POST conflict returns only the static conflict response" {
         std.testing.allocator,
         &fixture.request,
         &environment,
-        IntakeAdapter.init(&fake),
+        IntakeAdapter.init(std.testing.io, &fake),
         bearer_auth.testing.timestamp(1000),
         .{},
     );
@@ -1508,7 +1519,7 @@ test "POST persistence failures return only the static internal error" {
             std.testing.allocator,
             &fixture.request,
             &environment,
-            IntakeAdapter.init(&fake),
+            IntakeAdapter.init(std.testing.io, &fake),
             bearer_auth.testing.timestamp(1000),
             .{},
         );
@@ -1552,7 +1563,7 @@ test "SQS failure leaves SUBMITTED unchanged and a matching POST can requeue" {
             std.testing.allocator,
             &fixture.request,
             &environment,
-            IntakeAdapter.init(&fake),
+            IntakeAdapter.init(std.testing.io, &fake),
             bearer_auth.testing.timestamp(1000),
             .{},
         );
@@ -1575,7 +1586,7 @@ test "SQS failure leaves SUBMITTED unchanged and a matching POST can requeue" {
         std.testing.allocator,
         &fixture.request,
         &environment,
-        IntakeAdapter.init(&fake),
+        IntakeAdapter.init(std.testing.io, &fake),
         bearer_auth.testing.timestamp(1001),
         .{},
     );
@@ -1599,7 +1610,7 @@ test "warm invocations reuse one adapter without retaining request data" {
     try put_test_queue_url(&environment, "first-operation");
     try put_test_queue_url(&environment, "second-operation");
     var fake: FakeIntake = .{};
-    const intake = IntakeAdapter.init(&fake);
+    const intake = IntakeAdapter.init(std.testing.io, &fake);
     const inputs = [_][]const u8{
         "{\"id\":\"00112233-4455-6677-8899-aabbccddeeff\"," ++
             "\"name\":\"first-operation\",\"body\":{\"value\":1}}",
@@ -1649,11 +1660,14 @@ test "authenticated POST rejects missing and invalid operation JSON" {
     var environment = std.process.Environ.Map.init(std.testing.allocator);
     defer environment.deinit();
     try bearer_auth.testing.put_public_key(&environment, 0x43);
+    try put_test_queue_url(&environment, "echo");
     var fake: FakeIntake = .{};
 
     const invalid_inputs = [_]?[]const u8{
         null,
         "{invalid-json-marker",
+        \\{"id":"00112233-4455-6677-8899-aabbccddeeff","name":"echo","body":null,"internal_ulid":"01ARZ3NDEKTSV4RRFFQ69G5FAV"}
+        ,
         "{\"id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"name\":\"echo\"}",
         "{\"id\":\"00112233-4455-6677-8899-aabbccddeeff\"," ++
             "\"tenant\":\"spoofed\",\"name\":\"echo\",\"body\":null}",
@@ -1677,7 +1691,7 @@ test "authenticated POST rejects missing and invalid operation JSON" {
             std.testing.allocator,
             &fixture.request,
             &environment,
-            IntakeAdapter.init(&fake),
+            IntakeAdapter.init(std.testing.io, &fake),
             bearer_auth.testing.timestamp(1000),
             .{},
         );
@@ -1898,7 +1912,7 @@ test "Intake checks fractional token expiry and stores Operation times in second
     try bearer_auth.testing.put_public_key(&environment, 0x54);
     try put_test_queue_url(&environment, "echo");
     var fake: FakeIntake = .{};
-    const intake = IntakeAdapter.init(&fake);
+    const intake = IntakeAdapter.init(std.testing.io, &fake);
     const deadline_ns = 1_000_125_000_000;
     const rejected = handleInvocation(
         allocator,
@@ -2153,7 +2167,7 @@ test "public intake preserves the 4 KiB cap and rejects internal routing metadat
             allocator,
             &fixture.request,
             &environment,
-            IntakeAdapter.init(&fake),
+            IntakeAdapter.init(std.testing.io, &fake),
             bearer_auth.testing.timestamp(1000),
             .{},
         );
@@ -2318,7 +2332,7 @@ test "runtime integration: authenticated intake persists and publishes through t
     try bearer_auth.testing.put_public_key(&fixture.tester.env_map, 0x62);
     try fixture.tester.env_map.put("TigerBeetleQueue", test_queue_url);
     var fake: FakeIntake = .{};
-    installRuntimeIntakeAdapter(IntakeAdapter.init(&fake));
+    installRuntimeIntakeAdapter(IntakeAdapter.init(std.testing.io, &fake));
     defer uninstallRuntimeIntakeAdapter();
 
     try fixture.run_handler(.{}, handler);
@@ -2441,7 +2455,7 @@ test "transport body materialization is deferred beyond authentication and metho
             allocator,
             &request,
             &environment,
-            IntakeAdapter.init(&fake),
+            IntakeAdapter.init(std.testing.io, &fake),
             bearer_auth.testing.timestamp(1000),
             .{},
         );

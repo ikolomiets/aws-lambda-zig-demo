@@ -3,7 +3,11 @@
 Processors exchange one `{operation_id, tenant, body, context, processor_grants, result_queue?}`
 envelope per SQS message. The Operation UUID correlates the work and trusted tenant identifies the
 authenticated requester. Context is an opaque JSON value owned by participating domain processors.
-Processor Grants carry issuer-signed JSON from Intake to the selected processor. Both fields are
+`internal_ulid` is a `u128` in both the Operation and the Processor Message. Intake copies the
+value returned by persistence so matching retries carry the same Internal ULID. Processors forward
+it on every outgoing message. The JSON uses a canonical uppercase ULID string for nonzero values
+and omits the key for zero. An omitted key decodes to zero.
+Processor Grants carry issuer-signed JSON from Intake to the selected processor. Context and grants are
 required and use explicit null for absence. Native outputs preserve tenant and Context, including
 on diagnostics. Seat submission and native execution emit null Processor Grants. Name, lifecycle,
 timestamps and original-input hash remain at intake and persistence,

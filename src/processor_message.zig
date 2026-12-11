@@ -1,5 +1,6 @@
 const std = @import("std");
 const operation = @import("operation");
+const ulid = @import("ulid");
 const opaque_json = @import("opaque_json");
 const Allocator = std.mem.Allocator;
 
@@ -22,6 +23,7 @@ comptime {
 
 pub const Message = struct {
     operation_id: u128,
+    internal_ulid: u128 = 0,
     tenant: []const u8,
     body: std.json.Value,
     context: std.json.Value,
@@ -31,6 +33,7 @@ pub const Message = struct {
 
 pub const FrameOptions = struct {
     operation_id: u128,
+    internal_ulid: u128 = 0,
     tenant: []const u8,
     context: std.json.Value,
     processor_grants: std.json.Value = .null,
@@ -39,6 +42,7 @@ pub const FrameOptions = struct {
 
 const WireMessage = struct {
     operation_id: std.json.Value,
+    internal_ulid: opaque_json.Field = .{},
     tenant: std.json.Value,
     body: std.json.Value,
     context: std.json.Value,
@@ -81,6 +85,10 @@ pub fn decode(arena: Allocator, input: []const u8) !Message {
     }
     return .{
         .operation_id = uuid,
+        .internal_ulid = if (wire.internal_ulid.value) |value| blk: {
+            if (value != .string) return error.InvalidULID;
+            break :blk try ulid.decode(value.string);
+        } else 0,
         .tenant = tenant.string,
         .body = wire.body,
         .context = wire.context,
@@ -112,6 +120,7 @@ pub fn encode(arena: Allocator, message: *const Message) ![]const u8 {
     errdefer output.deinit();
     try write_header(&output.writer, &.{
         .operation_id = message.operation_id,
+        .internal_ulid = message.internal_ulid,
         .tenant = message.tenant,
         .context = message.context,
         .processor_grants = message.processor_grants,
@@ -159,6 +168,9 @@ fn write_header(writer: *std.Io.Writer, options: *const FrameOptions) !void {
         operation.uuidToString(options.operation_id, &uuid),
     });
     try std.json.Stringify.value(options.tenant, .{}, writer);
+    if (options.internal_ulid != 0) {
+        try writer.print(",\"internal_ulid\":\"{s}\"", .{ulid.encode(options.internal_ulid)});
+    }
     try writer.writeAll(",\"context\":");
     try std.json.Stringify.value(options.context, .{}, writer);
     try writer.writeAll(",\"processor_grants\":");
@@ -171,6 +183,39 @@ fn write_route(writer: *std.Io.Writer, route: ?[]const u8) !void {
         try validate_route(queue);
         try writer.writeAll(",\"result_queue\":");
         try std.json.Stringify.value(queue, .{}, writer);
+    }
+}
+
+test "missing and zero internal ULIDs decode to zero and encode as absent" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const header =
+        \\{"operation_id":"00000000-0000-0000-0000-000000000001","tenant":"t"
+    ;
+    const body = ",\"context\":null,\"processor_grants\":null,\"body\":false}";
+    const absent = header ++ body;
+    const zero = header ++ ",\"internal_ulid\":\"00000000000000000000000000\"" ++ body;
+    for ([_][]const u8{ absent, zero }) |input| {
+        const message = try decode(arena.allocator(), input);
+        try std.testing.expectEqual(@as(u128, 0), message.internal_ulid);
+        try std.testing.expectEqualStrings(absent, try encode(arena.allocator(), &message));
+    }
+}
+
+test "internal ULID survives a Processor Message round trip" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const input =
+        \\{"operation_id":"00000000-0000-0000-0000-000000000001","tenant":"tenant-a","internal_ulid":"01ARZ3NDEKTSV4RRFFQ69G5FAV","context":null,"processor_grants":null,"body":false}
+    ;
+    const decoded = try decode(arena.allocator(), input);
+    try std.testing.expectEqualStrings(input, try encode(arena.allocator(), &decoded));
+    const prefix =
+        \\{"operation_id":"00000000-0000-0000-0000-000000000001","tenant":"t","context":null,"processor_grants":null,"body":true,"internal_ulid":
+    ;
+    for ([_][]const u8{ "null", "42", "\"bad\"", "\"80000000000000000000000000\"" }) |bad| {
+        const malformed = try std.mem.concat(arena.allocator(), u8, &.{ prefix, bad, "}" });
+        try std.testing.expectError(error.InvalidULID, decode(arena.allocator(), malformed));
     }
 }
 

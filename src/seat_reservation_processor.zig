@@ -3,6 +3,7 @@ const aws = @import("aws");
 const dynamodb = @import("dynamodb");
 const lambda = @import("aws-lambda");
 const operation = @import("operation");
+const ulid = @import("ulid");
 const messages = @import("processor_message");
 const seat = @import("seat_reservation");
 const events = @import("seat_reservation_persistence");
@@ -109,10 +110,12 @@ const Runtime = struct {
     native_queue: []const u8,
     counter: ledger_counter.Counter,
     io: std.Io,
+    previous_account_id: u128,
     ready_cache: events.ReadyCache,
 
     fn init(self: *Runtime, process_init: std.process.Init) !void {
         self.io = process_init.io;
+        self.previous_account_id = 0;
         self.native_queue = try sqs_queue.configured_queue_url(
             process_init.environ_map,
             "TigerBeetleQueue",
@@ -233,15 +236,16 @@ const RuntimeEffects = struct {
         return self.resources.counter.allocate_observed(arena, self.trace);
     }
 
-    pub fn generate_id(self: *RuntimeEffects) !u128 {
+    pub fn generate_account_id(self: *RuntimeEffects) !u128 {
         self.trace.record.stage = "id_generate";
-        for (0..4) |_| {
-            var bytes: [16]u8 = undefined;
-            try std.Io.randomSecure(self.resources.io, &bytes);
-            const id = std.mem.readInt(u128, &bytes, .little);
-            if (id > 0 and id <= seat.native_id_max) return id;
-        }
-        return error.IDGenerationFailed;
+        const previous = self.resources.previous_account_id;
+        std.debug.assert(previous <= seat.native_id_max);
+
+        const id = try ulid.generate_monotonic(self.resources.io, previous);
+        if (id > seat.native_id_max) return error.IDGenerationFailed;
+        std.debug.assert(id > previous);
+        self.resources.previous_account_id = id;
+        return id;
     }
 
     pub fn put(self: *RuntimeEffects, arena: Allocator, request: dynamodb.PutItemInput) !void {
@@ -372,8 +376,11 @@ fn process_record(
                 .reserve_seats, .confirm_seats, .check_seats => dispatch_native(
                     arena,
                     &message,
-                    &accepted.command,
-                    &accepted.event.?,
+                    &.{
+                        .command = &accepted.command,
+                        .event = &accepted.event.?,
+                        .attempt_id = accepted.attempt_id,
+                    },
                     options,
                     trace,
                     backend,
@@ -413,6 +420,7 @@ fn publish_rejection(
     try body.put(arena, "code", .{ .string = @tagName(rejection.code) });
     const output = messages.encode(arena, &.{
         .operation_id = message.operation_id,
+        .internal_ulid = message.internal_ulid,
         .tenant = message.tenant,
         .body = .{ .object = body },
         .context = message.body,
@@ -440,6 +448,7 @@ fn publish_local_success(
     const result = try seat.encode_result(arena, &.{ .success = success.* });
     const output = try messages.encode(arena, &.{
         .operation_id = message.operation_id,
+        .internal_ulid = message.internal_ulid,
         .tenant = message.tenant,
         .body = try seat.parse_value(arena, result, messages.body_size_max),
         .context = message.body,
@@ -479,42 +488,39 @@ fn create_event(
     try seat.validate_configuration(&command.create_event, &saved);
     // Permanent terminal Events never restart native initialization.
     if (saved.state != .creating) return false;
-    return dispatch_native(arena, message, command, &saved, options, trace, backend);
+    return dispatch_native(
+        arena,
+        message,
+        &.{ .command = command, .event = &saved, .attempt_id = 0 },
+        options,
+        trace,
+        backend,
+    );
 }
 
 fn dispatch_native(
     arena: Allocator,
     message: *const messages.Message,
-    command: *const seat.Command,
-    saved: *const seat.Event,
+    native: *const seat.NativeBody,
     options: *const Options,
     trace: *logging.Context,
     backend: anytype,
 ) !bool {
-    trace.record.stage = "id_generate";
-    const attempt_id = switch (command.*) {
-        .reserve_seats, .confirm_seats => try backend.generate_id(),
-        .create_event, .check_seats => 0,
-        .get_event, .get_events => unreachable,
-    };
     trace.record.stage = "native_encode";
-    const body = try seat.encode_native_body(arena, &.{
-        .command = command,
-        .event = saved,
-        .attempt_id = attempt_id,
-    });
+    const body = try seat.encode_native_body(arena, native);
     trace.record.stage = "context_encode";
     const context = try seat.encode_context(
         arena,
-        command,
-        switch (command.*) {
-            .reserve_seats, .confirm_seats => attempt_id,
+        native.command,
+        switch (native.command.*) {
+            .reserve_seats, .confirm_seats => native.attempt_id,
             else => null,
         },
     );
     trace.record.stage = "message_encode";
     const output = try messages.encode(arena, &.{
         .operation_id = message.operation_id,
+        .internal_ulid = message.internal_ulid,
         .tenant = message.tenant,
         .body = try seat.parse_value(arena, body, messages.body_size_max),
         .context = try seat.parse_value(arena, context, messages.context_size_max),
@@ -537,13 +543,13 @@ fn insert_event(
     trace.record.stage = "ledger_allocate";
     const ledger = try backend.allocate(arena);
     trace.record.stage = "id_generate";
-    const capacity = try backend.generate_id();
-    const allocation = try backend.generate_id();
+    const capacity = try backend.generate_account_id();
+    const allocation = try backend.generate_account_id();
     const classes = try arena.alloc(seat.EventClass, create.classes.len);
     for (create.classes, classes) |source, *target| target.* = .{
         .tag = source.tag,
         .total = source.total,
-        .tb_account_id = try backend.generate_id(),
+        .tb_account_id = try backend.generate_account_id(),
     };
     const candidate: seat.Event = .{
         .tenant = message.tenant,
@@ -568,7 +574,7 @@ const Admission = union(enum) {
     rejected: Rejection,
     get_event: seat.Event,
     get_events,
-    accepted: struct { command: seat.Command, event: ?seat.Event },
+    accepted: struct { command: seat.Command, event: ?seat.Event, attempt_id: u128 },
 };
 
 fn validate_processor_grant(
@@ -652,6 +658,7 @@ fn admission(
     trace.record.stage = "admission";
     _ = seat.admit(arena, &command, if (saved) |*event| event else null, &.{
         .operation_id = message.operation_id,
+        .internal_ulid = message.internal_ulid,
         .tenant = message.tenant,
         .result_queue = options.completion_queue,
         .now = backend.now(),
@@ -664,7 +671,32 @@ fn admission(
         error.OutOfMemory => err,
         else => .{ .rejected = .{ .code = .invalid_request, .reason = @errorName(err) } },
     };
-    return .{ .accepted = .{ .command = command, .event = saved } };
+    const attempt_id = switch (command) {
+        .reserve_seats, .confirm_seats => id: {
+            const id = transfer_id(message);
+            seat.validate_attempt_id(&command, id) catch |err| {
+                return .{ .rejected = .{ .code = .invalid_request, .reason = @errorName(err) } };
+            };
+            break :id id;
+        },
+        .create_event, .check_seats => 0,
+        .get_event, .get_events => unreachable,
+    };
+    return .{ .accepted = .{ .command = command, .event = saved, .attempt_id = attempt_id } };
+}
+
+fn transfer_id(message: *const messages.Message) u128 {
+    if (message.internal_ulid != 0) return message.internal_ulid;
+
+    // Older Operations lack an Internal ULID. A separate derivation gives their retries a stable ID.
+    var uuid: [16]u8 = undefined;
+    std.mem.writeInt(u128, &uuid, message.operation_id, .big);
+    var hash = std.crypto.hash.Blake3.init(.{});
+    hash.update("seat-reservation:legacy-transfer-id");
+    hash.update(&uuid);
+    var digest: [16]u8 = undefined;
+    hash.final(&digest);
+    return std.mem.readInt(u128, &digest, .big);
 }
 
 pub fn encode_response(arena: Allocator, sqs_id: []const u8, retry: bool) ![]const u8 {
@@ -768,11 +800,66 @@ fn run_runtime_test(
     try fixture.run(script, handler);
 }
 
+test "seat account IDs follow the TigerBeetle sequence across clock and entropy changes" {
+    const Clock = struct {
+        timestamp_ms: i64 = -1,
+        entropy: ?u80 = null,
+
+        fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            std.debug.assert(clock == .real);
+            const fixture: *@This() = @ptrCast(@alignCast(userdata.?));
+            return .{ .nanoseconds = @as(i96, fixture.timestamp_ms) * std.time.ns_per_ms };
+        }
+
+        fn random(userdata: ?*anyopaque, bytes: []u8) std.Io.RandomSecureError!void {
+            const fixture: *@This() = @ptrCast(@alignCast(userdata.?));
+            const entropy = fixture.entropy orelse return error.EntropyUnavailable;
+            std.debug.assert(bytes.len == 10);
+            std.mem.writeInt(u80, bytes[0..10], entropy, .big);
+        }
+    };
+    var clock: Clock = .{};
+    var vtable = std.testing.io.vtable.*;
+    vtable.now = Clock.now;
+    vtable.randomSecure = Clock.random;
+    var resources: Runtime = undefined;
+    resources.io = .{ .userdata = &clock, .vtable = &vtable };
+    resources.previous_account_id = 0;
+    var trace = logging.Context.init(.{}, component);
+    var effects: RuntimeEffects = .{ .resources = &resources, .trace = &trace, .deadline_ms = 0 };
+
+    try std.testing.expectEqual(@as(u128, 1), try effects.generate_account_id());
+    clock.timestamp_ms = 100;
+    clock.entropy = std.math.maxInt(u80) - 1;
+    const first = (@as(u128, 100) << 80) | (std.math.maxInt(u80) - 1);
+    try std.testing.expectEqual(first, try effects.generate_account_id());
+    clock.entropy = null;
+    try std.testing.expectEqual(first + 1, try effects.generate_account_id());
+    clock.timestamp_ms = 99;
+    try std.testing.expectEqual(@as(u128, 101) << 80, try effects.generate_account_id());
+    clock.timestamp_ms = 101;
+    const carried_id = (@as(u128, 101) << 80) | 1;
+    try std.testing.expectEqual(carried_id, try effects.generate_account_id());
+
+    clock.timestamp_ms = 102;
+    try std.testing.expectError(error.EntropyUnavailable, effects.generate_account_id());
+    try std.testing.expectEqual(carried_id, resources.previous_account_id);
+    clock.entropy = 42;
+    try std.testing.expectEqual((@as(u128, 102) << 80) | 42, try effects.generate_account_id());
+
+    resources.previous_account_id = seat.native_id_max;
+    try std.testing.expectError(error.IDGenerationFailed, effects.generate_account_id());
+    try std.testing.expectEqual(seat.native_id_max, resources.previous_account_id);
+}
+
 test "submission reports the final SQS outcome after a rejected command is published" {
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
     const arena = storage.allocator();
-    var backend: test_support.Backend = .{ .allocator = arena };
+    var backend: test_support.Backend = .{
+        .allocator = arena,
+        .event = try test_support.ready_event(arena),
+    };
     var observer: logging.metrics.TestObserver = .{ .arena = arena };
     const message = try test_support.submission_message(arena, 1, "{}");
     const event = try test_support.sqs_event(arena, "submission", message);
@@ -791,6 +878,90 @@ test "submission reports the final SQS outcome after a rejected command is publi
     try std.testing.expectEqual(1, outcome.get("Records").?.integer);
 }
 
+test "reserve submission reuses its native transfer and Context on redelivery" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const body = try seat.parse_value(arena,
+        \\{"command":"reserve_seats","event_id":"00000000-0000-0000-0000-000000000001","class":"a","quantity":1}
+    , messages.body_size_max);
+    const options: Options = .{
+        .events_table = "Events",
+        .native_queue = "native",
+        .completion_queue = "completion",
+    };
+    var legacy_id: ?u128 = null;
+    for ([_]u128{ test_support.test_internal_ulid, 0, 0 }, 1..) |internal_ulid, id| {
+        var backend: test_support.Backend = .{
+            .allocator = arena,
+            .event = try test_support.ready_event(arena),
+        };
+        const input = try messages.encode(arena, &.{
+            .operation_id = id,
+            .internal_ulid = internal_ulid,
+            .tenant = "tenant-a",
+            .body = body,
+            .context = .null,
+        });
+        const event = try test_support.sqs_event(arena, "reserve", input);
+        for (0..2) |_| {
+            try std.testing.expectEqualStrings(
+                "{\"batchItemFailures\":[]}",
+                try handle_invocation(arena, event, &options, &backend),
+            );
+        }
+        try backend.expect_effects(.{ .event_reads = 2, .send_attempts = 2, .published = 2 });
+        try std.testing.expectEqualStrings("native", backend.outputs[0].queue);
+        try std.testing.expectEqualStrings(backend.outputs[0].body, backend.outputs[1].body);
+        const native = try messages.decode(arena, backend.outputs[0].body);
+        const transfer = native.body.object.get("create_transfers").?.array.items[0];
+        const transfer_id_value = try std.fmt.parseInt(u128, transfer.object.get("id").?.string, 10);
+        const reservation_id = native.context.object.get("reservation_id").?.string;
+        try std.testing.expectEqual(internal_ulid, native.internal_ulid);
+        try std.testing.expectEqual(transfer_id_value, try operation.uuidFromString(reservation_id));
+        if (internal_ulid != 0) {
+            try std.testing.expectEqual(internal_ulid, transfer_id_value);
+        } else {
+            try seat.validate_native_id(transfer_id_value);
+            try std.testing.expect(legacy_id != transfer_id_value);
+            legacy_id = transfer_id_value;
+        }
+    }
+}
+
+test "confirmation rejects an Internal ULID that cannot be its posting ID" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const body = try seat.parse_value(arena,
+        \\{"command":"confirm_seats","event_id":"00000000-0000-0000-0000-000000000001","reservation_id":"00000000-0000-0000-0000-00000000007b"}
+    , messages.body_size_max);
+    for ([_]u128{ 123, std.math.maxInt(u128) }) |internal_ulid| {
+        var backend: test_support.Backend = .{
+            .allocator = arena,
+            .event = try test_support.ready_event(arena),
+        };
+        const input = try messages.encode(arena, &.{
+            .operation_id = 2,
+            .internal_ulid = internal_ulid,
+            .tenant = "tenant-a",
+            .body = body,
+            .context = .null,
+        });
+        const response = try handle_invocation(
+            arena,
+            try test_support.sqs_event(arena, "confirm", input),
+            &.{ .events_table = "Events", .native_queue = "native", .completion_queue = "completion" },
+            &backend,
+        );
+        try std.testing.expectEqualStrings("{\"batchItemFailures\":[]}", response);
+        try backend.expect_effects(.{ .event_reads = 1, .send_attempts = 1, .published = 1 });
+        try std.testing.expectEqualStrings("completion", backend.outputs[0].queue);
+        const rejected = try messages.decode(arena, backend.outputs[0].body);
+        try std.testing.expectEqual(seat.FailureCode.invalid_request, try seat.local_failure(&rejected.body));
+    }
+}
+
 test "runtime integration: seat submission reuses ready metadata across warm invocations" {
     if (comptime !runtime_tests_enabled) return error.SkipZigTest;
     var fixture: test_support.RuntimeFixture = undefined;
@@ -799,7 +970,7 @@ test "runtime integration: seat submission reuses ready metadata across warm inv
     const script = try fixture.warm_events(.submission);
     try run_runtime_test(&fixture, &script);
     try fixture.expect_warm();
-    try fixture.backend.expect_effects(.{ .event_reads = 1, .generated = 3, .send_attempts = 3, .published = 3 });
+    try fixture.backend.expect_effects(.{ .event_reads = 1, .send_attempts = 3, .published = 3 });
 }
 
 test "runtime integration: seat submission retries a failed publication then acknowledges" {
@@ -811,7 +982,7 @@ test "runtime integration: seat submission retries a failed publication then ack
     fixture.backend.fail_next_send = error.SendFailed;
     try run_runtime_test(&fixture, &script);
     try fixture.expect_retry("dispatched");
-    try fixture.backend.expect_effects(.{ .event_reads = 1, .generated = 2, .send_attempts = 2, .published = 1 });
+    try fixture.backend.expect_effects(.{ .event_reads = 1, .send_attempts = 2, .published = 1 });
 }
 
 test "runtime integration: seat submission reports malformed SQS input and recovers" {
@@ -822,7 +993,7 @@ test "runtime integration: seat submission reports malformed SQS input and recov
     const script = try fixture.recovery_events(.submission);
     try run_runtime_test(&fixture, &script);
     try fixture.expect_recovery();
-    try fixture.backend.expect_effects(.{ .event_reads = 1, .generated = 1, .send_attempts = 1, .published = 1 });
+    try fixture.backend.expect_effects(.{ .event_reads = 1, .send_attempts = 1, .published = 1 });
 }
 
 test "runtime integration: seat submission queries DynamoDB with the tenant and cursor" {

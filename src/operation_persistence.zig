@@ -2,6 +2,7 @@ const std = @import("std");
 const aws = @import("aws");
 const dynamodb = @import("dynamodb");
 const operation = @import("operation");
+const ulid = @import("ulid");
 const logging = @import("outcome_log");
 
 const Allocator = std.mem.Allocator;
@@ -12,7 +13,7 @@ const AttributeName = aws.map.StringMapEntry;
 const id_size = 36;
 const hash_size = 64;
 const attribute_count_min = 7;
-const attribute_count_max = 8;
+const attribute_count_max = 9;
 const create_condition = "attribute_not_exists(id)";
 
 pub const SeatIdentity = struct { id: u128, tenant: []const u8 };
@@ -95,7 +96,7 @@ pub fn seat_completion_update(
 comptime {
     std.debug.assert(id_size == 36);
     std.debug.assert(hash_size == 2 * 32);
-    std.debug.assert(attribute_count_max == attribute_count_min + 1);
+    std.debug.assert(attribute_count_max == attribute_count_min + 2); // internal_ulid and result
 }
 
 /// Stores and retrieves Operations using the repository's fixed DynamoDB item contract.
@@ -274,6 +275,7 @@ pub const Persistence = struct {
 
 const CreateRequest = struct {
     id_buffer: [id_size]u8,
+    ulid_buffer: ulid.Text,
     hash_buffer: [hash_size]u8,
     timestamp_buffer: [32]u8,
     expires_at_buffer: [32]u8,
@@ -288,6 +290,7 @@ const ReadRequest = struct {
 };
 
 const UpdateRequest = struct {
+    ulid_buffer: ulid.Text,
     id_buffer: [id_size]u8,
     old_hash_buffer: [hash_size]u8,
     old_timestamp_buffer: [32]u8,
@@ -298,7 +301,7 @@ const UpdateRequest = struct {
     new_result_buffer: [operation.result_size_max]u8,
     key: [1]Attribute,
     names: [5]AttributeName,
-    values: [12]Attribute,
+    values: [13]Attribute,
     value_count: u8,
     condition_expression: []const u8,
     update_expression: []const u8,
@@ -339,6 +342,11 @@ fn createRequestInit(request: *CreateRequest, source: *const operation.Operation
     request.items[5] = numberAttribute("expires_at", expires_at);
     request.items[6] = stringAttribute("hash", &request.hash_buffer);
     request.item_count = attribute_count_min;
+    if (source.internal_ulid != 0) {
+        request.ulid_buffer = ulid.encode(source.internal_ulid);
+        request.items[request.item_count] = stringAttribute("internal_ulid", &request.ulid_buffer);
+        request.item_count += 1;
+    }
     if (operation.stateCompletion(&source.state)) |completion| {
         const result = try operation.writeCompletionJSON(&request.result_buffer, completion);
         request.items[request.item_count] = stringAttribute("result", result);
@@ -383,6 +391,8 @@ fn updateRequestInit(
     request.values = undefined;
     request.value_count = 0;
     updateValue(request, ":id", .{ .s = id });
+    request.ulid_buffer = ulid.encode(snapshot.internal_ulid);
+    updateValue(request, ":old_internal_ulid", .{ .s = &request.ulid_buffer });
     updateValue(request, ":old_tenant", .{ .s = snapshot.tenant });
     updateValue(request, ":old_name", .{ .s = snapshot.name });
     updateValue(request, ":old_state", .{
@@ -410,9 +420,9 @@ fn updateRequestResult(
             completion,
         );
         updateValue(request, ":old_result", .{ .s = serialized });
-        request.condition_expression = condition_with_result;
+        request.condition_expression = snapshot_condition(condition_with_result, snapshot);
     } else {
-        request.condition_expression = condition_without_result;
+        request.condition_expression = snapshot_condition(condition_without_result, snapshot);
     }
     if (operation.stateCompletion(&replacement.state)) |completion| {
         const serialized = try operation.writeCompletionJSON(
@@ -502,6 +512,13 @@ fn updateValue(request: *UpdateRequest, key: []const u8, value: AttributeValue) 
     std.debug.assert(request.value_count <= request.values.len);
 }
 
+fn snapshot_condition(comptime base: []const u8, snapshot: *const operation.Operation) []const u8 {
+    return if (snapshot.internal_ulid != 0)
+        base ++ " AND internal_ulid = :old_internal_ulid"
+    else
+        base ++ " AND (attribute_not_exists(internal_ulid) OR internal_ulid = :old_internal_ulid)";
+}
+
 const condition_without_result =
     "id = :id AND #tenant = :old_tenant AND #name = :old_name AND " ++
     "#state = :old_state AND " ++
@@ -539,6 +556,7 @@ fn decodeItem(arena: Allocator, item: []const Attribute) !operation.Operation {
 
 const DecodedFields = struct {
     id: ?[]const u8 = null,
+    internal_ulid_text: ?[]const u8 = null,
     tenant: ?[]const u8 = null,
     name: ?[]const u8 = null,
     state: ?[]const u8 = null,
@@ -551,6 +569,9 @@ const DecodedFields = struct {
         if (std.mem.eql(u8, attribute.key, "id")) {
             if (fields.id != null) return error.InvalidItem;
             fields.id = try stringValue(attribute.value);
+        } else if (std.mem.eql(u8, attribute.key, "internal_ulid")) {
+            if (fields.internal_ulid_text != null) return error.InvalidItem;
+            fields.internal_ulid_text = try stringValue(attribute.value);
         } else if (std.mem.eql(u8, attribute.key, "tenant")) {
             if (fields.tenant != null) return error.InvalidItem;
             fields.tenant = try stringValue(attribute.value);
@@ -584,6 +605,10 @@ const DecodedFields = struct {
         if (!std.mem.eql(u8, id_text, operation.uuidToString(id, &id_buffer))) {
             return error.InvalidItem;
         }
+        const internal_ulid = if (fields.internal_ulid_text) |text|
+            ulid.decode(text) catch return error.InvalidItem
+        else
+            0;
         const state_text = fields.state orelse return error.InvalidItem;
         const state_tag = operation.stateTagFromString(state_text) catch return error.InvalidItem;
         const state: operation.State = switch (state_tag) {
@@ -601,6 +626,7 @@ const DecodedFields = struct {
         operation.validateTenant(tenant_text) catch return error.InvalidItem;
         return .{
             .id = id,
+            .internal_ulid = internal_ulid,
             .tenant = try arena.dupe(u8, tenant_text),
             .name = try arena.dupe(u8, name_text),
             .state = state,
@@ -647,6 +673,7 @@ fn validateStored(source: *const operation.Operation) !void {
 fn validateCreation(source: *const operation.Operation) !void {
     try validateStored(source);
     if (source.state != .submitted) return error.InvalidState;
+    if (source.internal_ulid == 0) return error.MissingInternalULID;
 }
 
 fn validateCompletion(queued: *const operation.Operation) !void {
@@ -665,6 +692,7 @@ fn validateUpdate(
     try validateStored(snapshot);
     try validateStored(replacement);
     if (snapshot.id != replacement.id) return error.ImmutableField;
+    if (snapshot.internal_ulid != replacement.internal_ulid) return error.ImmutableField;
     if (!std.mem.eql(u8, snapshot.tenant, replacement.tenant)) return error.ImmutableField;
     if (!std.mem.eql(u8, snapshot.name, replacement.name)) return error.ImmutableField;
     if (!operation.verifyHash(snapshot, &replacement.hash.?)) return error.ImmutableField;
@@ -678,6 +706,7 @@ fn validateUpdateResult(
     replacement: *const operation.Operation,
 ) !void {
     if (updated.id != replacement.id) return error.InvalidItem;
+    if (updated.internal_ulid != replacement.internal_ulid) return error.InvalidItem;
     if (!std.mem.eql(u8, updated.tenant, replacement.tenant)) return error.InvalidItem;
     if (!std.mem.eql(u8, updated.name, replacement.name)) return error.InvalidItem;
     if (!operation.verifyHash(updated, &replacement.hash.?)) return error.InvalidItem;
@@ -826,6 +855,7 @@ const test_hash = @as([32]u8, @splat(0xAB));
 fn testOperation(state_tag: operation.StateTag, completion: ?operation.Completion) operation.Operation {
     return .{
         .id = operation.uuidFromString(test_id) catch unreachable,
+        .internal_ulid = 12345,
         .tenant = "tenant-a",
         .name = "echo",
         .state = switch (state_tag) {
@@ -872,6 +902,7 @@ test "items round trip submitted and both completed outcomes without body" {
         const item = request.items[0..request.item_count];
         const decoded = try decodeItem(arena.allocator(), item);
 
+        try std.testing.expectEqual(source.internal_ulid, decoded.internal_ulid);
         try std.testing.expectEqual(state_tag, operation.stateTag(&decoded.state));
         try std.testing.expectEqualStrings(
             operation.stateTagToString(state_tag),
@@ -892,7 +923,7 @@ test "create request uses the exact item contract and returns a failed condition
     const source = testOperation(.submitted, null);
     var request: CreateRequest = undefined;
     try createRequestInit(&request, &source);
-    try std.testing.expectEqual(@as(u8, 7), request.item_count);
+    try std.testing.expectEqual(@as(u8, 8), request.item_count);
     try std.testing.expectEqualStrings("00112233-4455-6677-8899-aabbccddeeff", try stringValue(
         findAttribute(request.items[0..request.item_count], "id").?,
     ));
@@ -907,6 +938,7 @@ test "create request uses the exact item contract and returns a failed condition
         "last_updated",
         "expires_at",
         "hash",
+        "internal_ulid",
     };
     for (request.items[0..request.item_count], expected_keys) |attribute, key| {
         try std.testing.expectEqualStrings(key, attribute.key);
@@ -999,6 +1031,33 @@ test "decoder rejects missing and malformed tenant attributes" {
     }
 }
 
+test "Operations without an assigned internal ULID read and update with zero" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var legacy = testOperation(.submitted, null);
+    legacy.internal_ulid = 0;
+    try std.testing.expectError(error.MissingInternalULID, validateCreation(&legacy));
+    var item: CreateRequest = undefined;
+    try createRequestInit(&item, &legacy);
+    try std.testing.expectEqual(attribute_count_min, item.item_count);
+    const zero_text = ulid.encode(0);
+    item.items[item.item_count] = stringAttribute("internal_ulid", &zero_text);
+    for ([_]u8{ item.item_count, item.item_count + 1 }) |count| {
+        const decoded = try decodeItem(arena.allocator(), item.items[0..count]);
+        try std.testing.expectEqual(@as(u128, 0), decoded.internal_ulid);
+        var update: UpdateRequest = undefined;
+        try updateRequestInit(&update, &decoded, &decoded);
+        try std.testing.expectEqualStrings(
+            condition_without_result ++
+                " AND (attribute_not_exists(internal_ulid) OR internal_ulid = :old_internal_ulid)",
+            update.condition_expression,
+        );
+        try std.testing.expectEqualStrings(&zero_text, try stringValue(
+            findUpdateValue(&update, ":old_internal_ulid").?,
+        ));
+    }
+}
+
 test "decoder rejects duplicate unknown wrong and malformed attributes" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1008,10 +1067,10 @@ test "decoder rejects duplicate unknown wrong and malformed attributes" {
 
     var duplicate = request.items;
     duplicate[7] = duplicate[0];
-    try std.testing.expectError(error.InvalidItem, decodeItem(arena.allocator(), &duplicate));
+    try std.testing.expectError(error.InvalidItem, decodeItem(arena.allocator(), duplicate[0..8]));
     var unknown = request.items;
     unknown[7] = stringAttribute("body", "null");
-    try std.testing.expectError(error.InvalidItem, decodeItem(arena.allocator(), &unknown));
+    try std.testing.expectError(error.InvalidItem, decodeItem(arena.allocator(), unknown[0..8]));
     var malformed = request.items;
     malformed[0].value = .{ .s = "00112233-4455-6677-8899-AABBCCDDEEFF" };
     try std.testing.expectError(
@@ -1055,7 +1114,7 @@ test "decoder rejects duplicate unknown wrong and malformed attributes" {
         decodeItem(arena.allocator(), malformed[0..7]),
     );
     malformed = request.items;
-    malformed[7] = stringAttribute("result", "null");
+    malformed[8] = stringAttribute("result", "null");
     try std.testing.expectError(error.InvalidItem, decodeItem(arena.allocator(), &malformed));
 }
 
@@ -1081,6 +1140,7 @@ test "decoder enforces completion presence type canonical envelope and size" {
         request.items[5],
         request.items[6],
         request.items[7],
+        request.items[8],
     };
     try std.testing.expectError(error.InvalidItem, decodeItem(arena.allocator(), &missing_tenant));
     try std.testing.expectError(
@@ -1088,30 +1148,30 @@ test "decoder enforces completion presence type canonical envelope and size" {
         decodeItem(arena.allocator(), request.items[0..7]),
     );
     var malformed = request.items;
-    malformed[7].value = .{ .n = "1" };
+    malformed[8].value = .{ .n = "1" };
     try std.testing.expectError(error.InvalidItem, decodeItem(arena.allocator(), &malformed));
     malformed = request.items;
-    malformed[7].value = .{ .s = "null" };
+    malformed[8].value = .{ .s = "null" };
     try std.testing.expectError(error.InvalidItem, decodeItem(arena.allocator(), &malformed));
     malformed = request.items;
-    malformed[7].value = .{ .s = "{broken" };
+    malformed[8].value = .{ .s = "{broken" };
     try std.testing.expectError(error.InvalidItem, decodeItem(arena.allocator(), &malformed));
     malformed = request.items;
-    malformed[7].value = .{ .s = "{\"type\":\"SUCCESS\", \"payload\":true}" };
+    malformed[8].value = .{ .s = "{\"type\":\"SUCCESS\", \"payload\":true}" };
     try std.testing.expectError(error.InvalidItem, decodeItem(arena.allocator(), &malformed));
     malformed = request.items;
-    malformed[7].value = .{ .s = "{\"type\":\"success\",\"payload\":true}" };
+    malformed[8].value = .{ .s = "{\"type\":\"success\",\"payload\":true}" };
     try std.testing.expectError(error.InvalidItem, decodeItem(arena.allocator(), &malformed));
     malformed = request.items;
-    malformed[7].value = .{ .s = "{\"type\":\"SUCCESS\",\"payload\":true,\"extra\":1}" };
+    malformed[8].value = .{ .s = "{\"type\":\"SUCCESS\",\"payload\":true,\"extra\":1}" };
     try std.testing.expectError(error.InvalidItem, decodeItem(arena.allocator(), &malformed));
     malformed = request.items;
-    malformed[7].value = .{ .s = "{\"type\":\"SUCCESS\",\"payload\":null}" };
+    malformed[8].value = .{ .s = "{\"type\":\"SUCCESS\",\"payload\":null}" };
     try std.testing.expectError(error.InvalidItem, decodeItem(arena.allocator(), &malformed));
     const oversized = "{\"type\":\"SUCCESS\",\"payload\":\"" ++
         (&@as([operation.result_size_max - 30]u8, @splat('a'))) ++ "\"}";
     malformed = request.items;
-    malformed[7].value = .{ .s = oversized };
+    malformed[8].value = .{ .s = oversized };
     try std.testing.expectError(error.InvalidItem, decodeItem(arena.allocator(), &malformed));
 }
 
@@ -1166,7 +1226,13 @@ test "updates snapshot every stored field and return all new attributes" {
     var request: UpdateRequest = undefined;
     try updateRequestInit(&request, &snapshot, &replacement);
 
-    try std.testing.expectEqualStrings(condition_without_result, request.condition_expression);
+    try std.testing.expectEqualStrings(
+        condition_without_result ++ " AND internal_ulid = :old_internal_ulid",
+        request.condition_expression,
+    );
+    try std.testing.expectEqualStrings(&ulid.encode(snapshot.internal_ulid), try stringValue(
+        findUpdateValue(&request, ":old_internal_ulid").?,
+    ));
     try std.testing.expectEqualStrings(update_with_result, request.update_expression);
     try std.testing.expectEqualStrings("tenant-a", try stringValue(
         findUpdateValue(&request, ":old_tenant").?,
@@ -1523,6 +1589,7 @@ test "matching create retry returns the stored Operation in every state" {
             if (completion == null) .submitted else .completed,
             completion,
         );
+        existing.internal_ulid = 67890;
         existing.last_updated.? -= 10;
         existing.expires_at.? -= 10;
         var diagnostic_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1542,6 +1609,7 @@ test "matching create retry returns the stored Operation in every state" {
             &diagnostic,
             &requested,
         );
+        try std.testing.expectEqual(existing.internal_ulid, created.internal_ulid);
         try std.testing.expect(try stateEqual(&existing.state, &created.state));
         try std.testing.expectEqual(existing.last_updated, created.last_updated);
         try std.testing.expectEqual(existing.expires_at, created.expires_at);

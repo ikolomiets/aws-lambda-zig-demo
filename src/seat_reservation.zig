@@ -919,6 +919,7 @@ pub fn validate_configuration(requested: anytype, saved: *const Event) !void {
 }
 
 pub const AdmissionOptions = struct {
+    internal_ulid: u128 = 0,
     operation_id: u128,
     tenant: []const u8,
     result_queue: []const u8,
@@ -989,6 +990,7 @@ pub fn admit(
     const result = try admission_result(arena, command, event, attempt_id);
     const message = try processor_message.encode(arena, &.{
         .operation_id = options.operation_id,
+        .internal_ulid = options.internal_ulid,
         .tenant = options.tenant,
         .result_queue = options.result_queue,
         .context = try parse_value(arena, context, processor_message.context_size_max),
@@ -1198,7 +1200,7 @@ pub fn canonical_uuid(text: []const u8) !u128 {
     return id;
 }
 
-fn validate_attempt_id(command: *const Command, attempt_id: u128) !void {
+pub fn validate_attempt_id(command: *const Command, attempt_id: u128) !void {
     try validate_native_id(attempt_id);
     if (command.* == .confirm_seats and attempt_id == command.confirm_seats.reservation_id) {
         return error.InvalidNativeID;

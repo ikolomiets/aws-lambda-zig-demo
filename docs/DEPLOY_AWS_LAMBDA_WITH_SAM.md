@@ -551,8 +551,9 @@ TigerBeetle processor with SQS events. The mapping remains enabled when the
 managed WireGuard gateway is disabled; operators must provide another trusted
 route to the configured TigerBeetle address or accept timeout-driven
 partial-batch retries. Each record is a minimal Processor Message with canonical `operation_id`,
-trusted `tenant`, JSON `body`, explicit `context` and `processor_grants`, and optional internal
-`result_queue`. Invalid envelopes acknowledge without native
+trusted `tenant`, JSON `body`, explicit `context` and `processor_grants`, and an optional internal
+`result_queue`. The JSON omits `internal_ulid` when the in-memory `u128` is zero. A nonzero value
+is a canonical uppercase ULID string. Invalid envelopes acknowledge without native
 work. Intake omits the route and exposes no route field to external callers. Internal Bodies may
 contain up to 98,304 bytes of compact JSON; public intake stays at 4,096 bytes. Context permits
 4,096 compact JSON bytes, Processor Grants permit 512 compact JSON bytes, tenant permits 1–64
@@ -590,6 +591,22 @@ The final function retains its 15-second timeout, 128 MiB memory, non-VPC config
 90-second queue visibility timeout. Each invocation now makes at most one completion write.
 
 ### Processor message rollout
+
+For the Internal ULID rollout, update Operations table readers, queue consumers, and host
+tools before enabling the updated Intake and CLI create paths. Older decoders reject the new
+DynamoDB attribute and envelope field. Updated readers accept existing rows and queued
+messages without the `internal_ulid` key, which decodes as `u128` zero. A matching retry of
+such an Operation keeps zero and omits the key in its outgoing message. For rollback, keep
+compatible readers until rows containing the attribute have
+expired and been deleted and messages containing it have drained, including replayable
+dead-letter messages.
+
+When switching seat reservation and confirmation to ULID-based transfer IDs,
+pause submissions and let outstanding work finish before updating the Seat
+Reservation submission handler. Replaying an Operation that already dispatched
+with a generated transfer ID across this cutover can submit a second transfer
+under the new ID. Existing native messages retain their original IDs in Body
+and Context. Use the same cutover order when reverting the handler.
 
 The internal envelope requires trusted tenant, explicit Context, and explicit `processor_grants`.
 Messages missing required metadata are invalid and acknowledge without native work or completion
@@ -722,6 +739,7 @@ The DynamoDB item contract enforced by `src/operation_persistence.zig` is:
 | Attribute | DynamoDB type | Contract |
 | --- | --- | --- |
 | `id` | `S` | Always present; partition key; canonical lowercase hyphenated Operation UUID. |
+| `internal_ulid` | `S` | Server-generated nonzero `u128` on create. Stored as a canonical 26-character uppercase ULID. Reads map an omitted attribute or the all-zero string to `0`. |
 | `tenant` | `S` | Always present; server-owned valid UTF-8; 1 to 64 bytes. |
 | `name` | `S` | Always present. |
 | `state` | `S` | One of `SUBMITTED` or `COMPLETED`. |
@@ -735,7 +753,7 @@ The Operation hash covers only the fixed-order JSON envelope containing
 The body is parsed once into an arena-owned `std.json.Value` and serialized
 directly into the hash stream, so insignificant whitespace and equivalent
 string escapes do not change the hash, while object member order remains
-significant. The `id`, `state`, `last_updated`, `expires_at`, and `result`
+significant. The `id`, `internal_ulid`, `state`, `last_updated`, `expires_at`, and `result`
 fields are excluded. Lambda derives tenant exclusively from the verified
 PASETO `sub` claim. The persistence `create` command accepts it only through
 `--tenant`; caller-supplied Operation JSON cannot set it. One lifetime arena
@@ -762,7 +780,7 @@ failed create condition succeeds as an idempotent retry only when the returned
 item has the requested tenant and Operation hash, regardless of its current
 state; otherwise it is an Operation conflict. Reads are strongly consistent.
 Read-modify-write updates condition on the previously read snapshot, including
-the old `expires_at`, preserve `id`, `tenant`, `name`, and `hash`, and return
+the old `expires_at`, preserve `id`, `internal_ulid`, `tenant`, `name`, and `hash`, and return
 and validate `ALL_NEW`. A submitted Operation may refresh as `SUBMITTED` or
 transition once to `COMPLETED`; every completed Operation is immutable,
 including a same-outcome refresh. New items and every successful update set
@@ -2753,7 +2771,9 @@ a new UUID for the retry. A matching submitted retry can republish work, so this
 does not provide exactly-once execution. Existing Events and seat tooling retain
 their current explicit UUID and retry behavior.
 
-The SQS message is compact `{operation_id,tenant,context,processor_grants,body}` JSON.
+The compact SQS JSON includes `operation_id`, `tenant`, `context`, `processor_grants`, and `body`.
+Intake copies the stored `u128` Internal ULID, including on a matching retry. It writes a canonical
+uppercase ULID string for a nonzero value and omits the JSON key for zero.
 Intake supplies the verified PASETO subject as tenant, null Context, the verified grant or null,
 and the submitted Body. The DynamoDB item and successful HTTP response omit `body`.
 A matching retry whose stored item is still `SUBMITTED` republishes with the current token's grant.

@@ -585,6 +585,7 @@ fn publish_results_observed(
         if (trace) |context| context.record.stage = "publication_encode";
         const message = processor_message.frame(completion_buffer, body, &.{
             .operation_id = entry.operation_id,
+            .internal_ulid = entry.internal_ulid,
             .tenant = entry.tenant,
             .context = entry.context,
             .processor_grants = .null,
@@ -4013,6 +4014,8 @@ fn test_pipeline_submit(allocator: Allocator, backend: *PipelineIntake) !void {
         try std.testing.expectEqualStrings("original", queued.processor_grants.string);
         try std.testing.expect(queued.result_queue == null);
         const stored = try backend.store.read(allocator, queued.operation_id);
+        try std.testing.expect(stored.internal_ulid != 0);
+        try std.testing.expectEqual(stored.internal_ulid, queued.internal_ulid);
         try std.testing.expectEqualStrings(queued.tenant, stored.tenant);
         try std.testing.expect(stored.state == .submitted);
     }
@@ -4049,6 +4052,8 @@ fn test_pipeline_redelivery(allocator: Allocator, intake: *PipelineIntake) !void
     try std.testing.expectEqualStrings("{\"batchItemFailures\":[]}", replay);
     for (replay_publisher.messages[0..3]) |message| {
         const output = try processor_message.decode(allocator, message);
+        const stored = try intake.store.read(allocator, output.operation_id);
+        try std.testing.expectEqual(stored.internal_ulid, output.internal_ulid);
         try std.testing.expect(output.processor_grants == .null);
         _ = try completion.test_support.invoke(allocator, message, intake.store);
         _ = try completion.test_support.invoke(allocator, message, intake.store);

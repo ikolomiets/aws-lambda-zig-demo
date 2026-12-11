@@ -101,7 +101,7 @@ pub const Backend = struct {
         return self.now_seconds;
     }
 
-    pub fn generate_id(self: *Backend) !u128 {
+    pub fn generate_account_id(self: *Backend) !u128 {
         std.debug.assert(self.effects.generated < capacity);
         self.effects.generated += 1;
         return 123 + self.effects.generated;
@@ -238,9 +238,10 @@ pub fn ready_event(arena: Allocator) !seat.Event {
 }
 
 pub fn stored_operation(arena: Allocator, result_json: ?[]const u8) ![]const events.Attribute {
-    const pending = try operation.parseInputJSON(arena,
+    var pending = try operation.parseInputJSON(arena,
         \\{"id":"00000000-0000-0000-0000-000000000001","name":"SeatReservation","body":null}
     , .{ .tenant = "tenant-a", .now = 1 });
+    pending.internal_ulid = test_internal_ulid;
     const request = try operations.create_request(arena, "Operations", &pending);
     if (result_json == null) return request.item;
     const items = try arena.alloc(events.Attribute, request.item.len + 1);
@@ -252,9 +253,12 @@ pub fn stored_operation(arena: Allocator, result_json: ?[]const u8) ![]const eve
     return items;
 }
 
+pub const test_internal_ulid: u128 = 12345;
+
 pub fn submission_message(arena: Allocator, id: u128, body: []const u8) ![]const u8 {
     return messages.encode(arena, &.{
         .operation_id = id,
+        .internal_ulid = test_internal_ulid + id,
         .tenant = "tenant-a",
         .body = try seat.parse_value(arena, body, messages.body_size_max),
         .context = .null,

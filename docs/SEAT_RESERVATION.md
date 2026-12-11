@@ -49,8 +49,8 @@ depending on local planning tickets.
   phases. Uncertain initialization stays `creating`; failed Events stay failed.
 - The first valid persisted terminal Result is immutable across competing
   attempts. A terminal Result does not establish exactly-once native effects.
-  Fresh submission retries can leave abandoned holds; native replay never
-  renews their timeout, and delayed success can identify an expired hold.
+  Reservation and confirmation retries reuse their transfer ID. Native replay
+  retains the original hold timeout, and delayed success can identify an expired hold.
 - Intake writes before queue publication, and recovery from a write/send gap
   depends on a matching caller retry. Recovery is bounded by Operation retention
   and deletion; the existing 24-hour TTL remains. No durable per-Operation plan,
@@ -73,6 +73,11 @@ The root `x-schema-version` field identifies the document release.
 
 The [Processor Message codec](../src/processor_message.zig) validates the SQS
 envelope, enforces serialized byte limits, and rejects duplicate decoded keys.
+Seat processors read the Operation's Internal ULID as `message.internal_ulid` (`u128`).
+An omitted JSON key decodes to zero, and outgoing messages omit the key for zero.
+Seat submission forwards the value to native execution and to direct completion,
+including on rejection. Seat account, reservation, and transfer identities follow
+their command-specific rules.
 The Seat Reservation processors validate delivery-specific Body and Context
 shapes and relationships such as sale-window ordering, grant scope, and
 whether completion evidence matches Context.
@@ -275,6 +280,11 @@ responses resolve to the saved winner. A losing candidate
 never supplies dispatch identities. Allocation and insertion uncertainty may leave
 gaps. Unresolved writes do not authorize dispatch.
 
+The submission processor generates [TigerBeetle time-based IDs](https://docs.tigerbeetle.com/coding/data-modeling/#tigerbeetle-time-based-identifiers-recommended)
+for new accounts. The high 48 bits hold Unix milliseconds and the low 80 bits
+start with secure randomness. Each warm runtime increments its last ID until
+the clock advances past that ID's timestamp, then draws fresh randomness.
+
 Retries reconstruct the saved complete chains and exact fields. Account creation
 orders Capacity (code 3, `credits_must_not_exceed_debits`), Allocation (code 2,
 `debits_must_not_exceed_credits`), then Availability accounts (code 1,
@@ -327,11 +337,13 @@ Event before checking the sale window and disclosing class existence. Admission
 requires `sale_starts_at <= now < sale_ends_at - timeout_seconds`, using the
 submission processor's UTC clock. A window at most as long as the timeout admits
 no reservations. An out-of-window request produces `outside_sale_window` before
-allocating an attempt ID or publishing native work. The actual serializers admit
-the entire native Body, flat Context, Result and envelope with maximum-width identifiers
-before generating an ID or publishing work. No ledger allocation or Event write
-occurs. One generated pending transfer debits the class's Availability Account
-and credits the Event's Allocation Account for the full quantity, with code 2,
+publishing native work. The actual serializers admit the entire native Body,
+flat Context, Result and envelope with maximum-width identifiers. Submission uses
+the Operation's nonzero Internal ULID as the pending transfer ID. When `message.internal_ulid`
+is zero, it derives the ID by taking the first 16 bytes of BLAKE3 over
+`seat-reservation:legacy-transfer-id` followed by the 16 big-endian Operation UUID bytes.
+The pending transfer debits the class's Availability Account and credits the
+Event's Allocation Account for the full quantity, with code 2,
 the saved ledger and timeout, and alias `reserve-${tag}`. The flat Context
 carries that same ID as a UUID in `reservation_id`. The native processor need not echo it.
 
@@ -350,14 +362,10 @@ and absent-Result guards, with authoritative winner readback after conflicts or
 uncertainty. Success contains only `event_id`, `class`, integer `quantity` and
 UUID `reservation_id`. Failure contains only `code`. Authenticated
 query reveals the Result only to the owner. Later completions preserve the first
-valid Result and its timestamps, even when another attempt has a different ID or
-outcome. Reservations never change Event state.
+valid Result and its timestamps. Reservations never change Event state.
 
-Fresh submission retries can generate different pending IDs and leave abandoned
-holds, including when a competing failure wins the Operation Result. No saved
-per-Operation plan or reservation ownership record coordinates these effects.
-Replaying a constructed native message preserves its ID and all fields. A hold's
-timeout starts at native creation, follows native time and never renews on replay.
+Admitted submission retries and native message replays reuse the same pending transfer ID.
+A hold's timeout starts at native creation and follows native time.
 The reservation cutoff leaves one configured timeout for confirmation before
 the sale ends. Queue and completion delays can consume part or all of that time.
 Cleanup may lag expiry. A delayed success can therefore name an already-expired
@@ -369,23 +377,25 @@ An owned ready Event admits `confirm_seats` with its Event ID and the reservatio
 UUID in `reservation_id`. Admission requires `sale_starts_at <= now < sale_ends_at`, using
 the submission processor's UTC clock. The final timeout interval is open for
 confirmation. An out-of-window request produces `outside_sale_window` before
-allocating a posting ID or publishing native work. Submission generates a fresh
-posting transfer ID and sends exactly one `post_pending_transfer`. It decodes
-`reservation_id` to the original native transfer ID for `pending_id` and sets
+publishing native work. Submission sends exactly one `post_pending_transfer`
+whose ID comes from the Operation as in the [reservation workflow](#reservation-workflow).
+The processor decodes `reservation_id` to the original native transfer ID for `pending_id` and sets
 alias `confirm`, amount 2^128−1, zero debit account ID, explicit nonzero Allocation
 credit ID, the Event ledger, and code 2. TigerBeetle inherits the Availability
 debit account from the pending transfer. There is no timeout. The maximum-u128
 amount posts the entire held quantity, for any Seat Class of the authorized Event.
 Context carries the command, Event ID, and reservation UUID along with the
-generated posting transfer UUID in `confirmation_id`.
+posting transfer UUID in `confirmation_id`. Both commands return `invalid_request`
+when the transfer ID is reserved by TigerBeetle. Confirmation also returns
+`invalid_request` when its posting ID equals the pending transfer ID.
 
 An admitted confirmation can finish after the sale ends. Completion rereads
 the tenant-scoped ready Event and requires exactly one transfer
 outcome with the matching alias and no account creations or lookups. `created`,
 matching `exists` replay, and `pending_transfer_already_posted` establish the same
 effective success. Explicit credit, ledger and code fields bind even an
-already-posted reference to the authorized Event. A repeat confirmation
-can use a new posting ID without posting the hold twice.
+already-posted reference to the authorized Event. A separate confirmation
+Operation can use its own posting ID without posting the hold twice.
 
 Success contains exactly `event_id` and `confirmation_id`. The confirmation UUID
 identifies the posting transfer submitted by this attempt. Native evidence of an
@@ -404,8 +414,8 @@ acknowledged without finalizing the Operation. This classification takes precede
 over the definite-rejection fallback.
 
 Dispatch, native execution and publication uncertainty retain source retry
-eligibility. Replaying constructed native work preserves the posting ID and every
-field; retrying submission may choose a fresh ID. Guarded Operation-only completion
+eligibility. Replaying constructed native work preserves every field, and
+an admitted submission retry reuses the posting ID. Guarded Operation-only completion
 preserves the first valid terminal Result, even if another valid completion
 proposes a different success or failure. Confirmation never changes Event metadata.
 

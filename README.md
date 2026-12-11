@@ -512,7 +512,9 @@ invocations. Lambda polls `TigerBeetleQueue` in batches of at most 10 records wi
 delay.
 
 For every record, the handler decodes
-`{operation_id, tenant, body, context, processor_grants, result_queue?}`.
+`{operation_id, tenant, body, context, processor_grants, result_queue?}` from SQS JSON.
+The SQS JSON carries a nonzero `internal_ulid` as a canonical uppercase ULID string.
+The decoded `message.internal_ulid` is a `u128` and defaults to zero when the key is omitted.
 Tenant is trusted metadata derived by intake from the verified PASETO subject. Context is an opaque
 JSON value, and Processor Grants carry an opaque JSON value from the verified claim. Both require
 explicit null when absent. Its Body contains
@@ -807,11 +809,12 @@ strings, GET bodies, and gateway path parameters neither provide nor alter it.
 A different token subject receives the
 same `404 Not Found` response as a missing Operation.
 
-For `SUBMITTED`, Intake sends compact `{operation_id,tenant,context,processor_grants,body}` JSON
-to SQS and returns the bodyless Operation view. It supplies the verified PASETO subject as tenant,
+For `SUBMITTED`, Intake sends a compact Processor Message to SQS and returns the bodyless
+Operation view. It supplies the verified PASETO subject as tenant,
 null Context, and the verified grant or null. A matching retry while the item is `SUBMITTED`
 publishes with the current token's grant. A matching `COMPLETED` retry returns the stored view
-directly.
+directly. Intake assigns a nonzero `u128` Internal ULID to each new Operation. It publishes the
+stored value as a canonical uppercase ULID string and omits the JSON key when the value is zero.
 
 If `SendMessage` fails, DynamoDB remains `SUBMITTED` and the handler returns the
 static `503 Service Unavailable` response so the caller can retry. Intake

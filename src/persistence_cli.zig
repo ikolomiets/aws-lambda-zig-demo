@@ -1,6 +1,7 @@
 const std = @import("std");
 const aws = @import("aws");
 const operation = @import("operation");
+const ulid = @import("ulid");
 const operation_persistence = @import("operation_persistence");
 
 const Allocator = std.mem.Allocator;
@@ -31,6 +32,7 @@ const UpdateOptions = struct {
 };
 
 const Context = struct {
+    io: std.Io,
     allocator: Allocator,
     now: operation.UnixSeconds,
     stdin: []const u8,
@@ -76,6 +78,7 @@ pub fn main(init: std.process.Init) u8 {
         return finish(&stdout_file.interface, &stderr_file.interface, 2, .validation);
     };
     const context = Context{
+        .io = init.io,
         .allocator = init.gpa,
         .now = unixSeconds(init.io),
         .stdin = stdin,
@@ -379,6 +382,7 @@ fn runCommand(command: Command, context: Context, backend: ?PersistenceInterface
     var arena = std.heap.ArenaAllocator.init(context.allocator);
     defer arena.deinit();
     const command_context = Context{
+        .io = context.io,
         .allocator = arena.allocator(),
         .now = context.now,
         .stdin = context.stdin,
@@ -450,7 +454,7 @@ fn executeCreate(
     backend: PersistenceInterface,
     options: CreateOptions,
 ) !void {
-    const parsed = try operation.parseInputJSON(
+    var parsed = try operation.parseInputJSON(
         context.allocator,
         context.stdin,
         .{
@@ -458,6 +462,7 @@ fn executeCreate(
             .now = context.now,
         },
     );
+    parsed.internal_ulid = try ulid.generate(context.io);
     const created = try backend.create(context.allocator, &parsed);
     try operation.validatePersistent(&created);
     try writeOperation(context, &created);
@@ -615,6 +620,7 @@ fn runForTest(
     };
     const backend = if (command == .help) null else PersistenceInterface.init(fake);
     const code = runCommand(command, .{
+        .io = std.testing.io,
         .allocator = std.testing.allocator,
         .now = now,
         .stdin = input,

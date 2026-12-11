@@ -87,6 +87,8 @@ pub fn validateStateTransition(current: *const State, replacement: *const State)
 
 pub const Operation = struct {
     id: u128,
+    /// Zero represents an Operation without an assigned Internal ULID.
+    internal_ulid: u128 = 0,
     tenant: []const u8,
     name: []const u8,
     body: ?JSONValue = null,

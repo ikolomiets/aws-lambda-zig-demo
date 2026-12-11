@@ -555,12 +555,13 @@ test "seat submission checks both cutoffs before creating any native work" {
                 &backend,
             );
             try std.testing.expectEqualStrings(seat_ack, response);
-            try std.testing.expectEqual(@as(usize, @intFromBool(allowed)), backend.effects.generated);
+            try std.testing.expectEqual(@as(usize, 0), backend.effects.generated);
             try std.testing.expectEqual(@as(usize, 1), backend.effects.published);
             try std.testing.expectEqualStrings(if (allowed) "native" else "completion", backend.outputs[0].queue);
+            const output = try messages.decode(arena, backend.outputs[0].body);
+            try std.testing.expectEqual(test_support.test_internal_ulid + 1, output.internal_ulid);
             if (!allowed) {
-                const rejection = try messages.decode(arena, backend.outputs[0].body);
-                try std.testing.expectEqual(seat.FailureCode.outside_sale_window, try seat.local_failure(&rejection.body));
+                try std.testing.expectEqual(seat.FailureCode.outside_sale_window, try seat.local_failure(&output.body));
             }
         }
     }
@@ -579,7 +580,7 @@ test "the UUID in a reservation Result confirms the same native transfer" {
     , &backend);
     const hold = reserve.body.object.get("create_transfers").?.array.items[0];
     const native_id = hold.object.get("id").?.string;
-    try std.testing.expectEqualStrings("124", native_id);
+    try std.testing.expectEqual(reserve.internal_ulid, try std.fmt.parseInt(u128, native_id, 10));
     const reserve_completion = try messages.encode(arena, &.{
         .operation_id = reserve.operation_id,
         .tenant = reserve.tenant,
@@ -620,7 +621,7 @@ test "the UUID in a reservation Result confirms the same native transfer" {
     const result = try operation.parseCompletionJSON(arena, backend.writes[0].result);
     const payload = result.success.object;
     const uuid = payload.get("reservation_id").?.string;
-    try std.testing.expectEqualStrings("00000000-0000-0000-0000-00000000007c", uuid);
+    try std.testing.expectEqual(reserve.internal_ulid, try operation.uuidFromString(uuid));
     try std.testing.expectEqualStrings(uuid, reserve.context.object.get("reservation_id").?.string);
 
     const confirm = try submit_test_command(arena, 6, try std.json.Stringify.valueAlloc(arena, .{
@@ -630,12 +631,14 @@ test "the UUID in a reservation Result confirms the same native transfer" {
     }, .{}), &backend);
     const posting = confirm.body.object.get("create_transfers").?.array.items[0];
     try std.testing.expectEqualStrings(native_id, posting.object.get("pending_id").?.string);
-    try std.testing.expectEqualStrings("125", posting.object.get("id").?.string);
+    try std.testing.expectEqual(confirm.internal_ulid, try std.fmt.parseInt(
+        u128,
+        posting.object.get("id").?.string,
+        10,
+    ));
     try std.testing.expectEqualStrings(uuid, confirm.context.object.get("reservation_id").?.string);
-    try std.testing.expectEqualStrings(
-        "00000000-0000-0000-0000-00000000007d",
-        confirm.context.object.get("confirmation_id").?.string,
-    );
+    const confirmation_id = confirm.context.object.get("confirmation_id").?.string;
+    try std.testing.expectEqual(confirm.internal_ulid, try operation.uuidFromString(confirmation_id));
     const confirm_completion = try messages.encode(arena, &.{
         .operation_id = confirm.operation_id,
         .tenant = confirm.tenant,
@@ -655,7 +658,7 @@ test "the UUID in a reservation Result confirms the same native transfer" {
     try std.testing.expectEqual(@as(usize, 2), confirmed.success.object.count());
     try std.testing.expect(!confirmed.success.object.contains("reservation_id"));
     try std.testing.expectEqualStrings(
-        "00000000-0000-0000-0000-00000000007d",
+        confirmation_id,
         confirmed.success.object.get("confirmation_id").?.string,
     );
 }
@@ -749,7 +752,6 @@ test "confirmation flows through submission native evidence and completion after
         const inconsistent = @intFromBool(case.inconsistent);
         try backend.expect_effects(.{
             .event_reads = 2,
-            .generated = 1,
             .send_attempts = 1,
             .published = 1,
             .update_attempts = 1 - inconsistent,
@@ -760,7 +762,7 @@ test "confirmation flows through submission native evidence and completion after
     }
 }
 
-test "confirmation schema rejects unknown fields before metadata reads or ID generation" {
+test "confirmation schema rejects unknown fields before metadata reads or native dispatch" {
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
     const arena = storage.allocator();
@@ -1501,7 +1503,6 @@ test "seat submission enforces Processor Grants before tenant-scoped Event looku
         try std.testing.expectEqualStrings("{\"batchItemFailures\":[]}", response);
         try backend.expect_effects(.{
             .event_reads = case.event_reads,
-            .generated = @intFromBool(case.native_command == .reserve_seats),
             .send_attempts = 1,
             .published = 1,
         });

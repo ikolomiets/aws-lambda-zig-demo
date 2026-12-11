@@ -133,6 +133,7 @@ pub fn build(b: *std.Build) void {
         .target = lambda_target,
     }).module("zig-paseto");
     const opaque_json = b.createModule(.{ .root_source_file = b.path("src/opaque_json.zig") });
+    const ulid = b.createModule(.{ .root_source_file = b.path("src/ulid.zig") });
     const lambda_paseto = b.createModule(.{
         .target = lambda_target,
         .optimize = optimize,
@@ -174,6 +175,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/processor_message.zig"),
         .imports = &.{
             .{ .name = "operation", .module = lambda_operation },
+            .{ .name = "ulid", .module = ulid },
             .{ .name = "opaque_json", .module = opaque_json },
         },
     });
@@ -185,6 +187,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "aws", .module = lambda_aws },
             .{ .name = "dynamodb", .module = lambda_dynamodb },
             .{ .name = "operation", .module = lambda_operation },
+            .{ .name = "ulid", .module = ulid },
         },
     });
     const lambda_sqs_queue = b.createModule(.{
@@ -216,6 +219,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/processor_message.zig"),
         .imports = &.{
             .{ .name = "operation", .module = tiger_beetle_processor_operation },
+            .{ .name = "ulid", .module = ulid },
             .{ .name = "opaque_json", .module = opaque_json },
         },
     });
@@ -254,6 +258,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "aws-lambda", .module = lambda_runtime },
             .{ .name = "bearer_auth", .module = bearer_auth },
             .{ .name = "operation", .module = lambda_operation },
+            .{ .name = "ulid", .module = ulid },
             .{ .name = "processor_message", .module = lambda_processor_message },
             .{ .name = "operation_persistence", .module = lambda_operation_persistence },
             .{ .name = "sqs_queue", .module = lambda_sqs_queue },
@@ -404,6 +409,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "dynamodb", .module = lambda_dynamodb },
             .{ .name = "aws-lambda", .module = lambda_runtime },
             .{ .name = "operation", .module = lambda_operation },
+            .{ .name = "ulid", .module = ulid },
             .{ .name = "processor_message", .module = lambda_processor_message },
             .{ .name = "seat_reservation", .module = lambda_seat },
             .{ .name = "seat_reservation_persistence", .module = lambda_seat_persistence },
@@ -523,6 +529,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/processor_message.zig"),
         .imports = &.{
             .{ .name = "operation", .module = host_operation },
+            .{ .name = "ulid", .module = ulid },
             .{ .name = "opaque_json", .module = opaque_json },
         },
     });
@@ -612,6 +619,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "aws", .module = host_aws },
             .{ .name = "dynamodb", .module = host_dynamodb },
             .{ .name = "operation", .module = host_operation },
+            .{ .name = "ulid", .module = ulid },
         },
     });
     host_seat_persistence.addImport("operation", host_operation);
@@ -712,6 +720,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "aws", .module = host_aws },
             .{ .name = "operation", .module = host_operation },
+            .{ .name = "ulid", .module = ulid },
             .{ .name = "operation_persistence", .module = host_operation_persistence },
         },
     });
@@ -793,6 +802,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "aws-lambda", .module = test_runtime },
             .{ .name = "bearer_auth", .module = host_bearer_auth },
             .{ .name = "operation", .module = host_operation },
+            .{ .name = "ulid", .module = ulid },
             .{ .name = "processor_message", .module = host_processor_message },
             .{ .name = "operation_persistence", .module = host_operation_persistence },
             .{ .name = "sqs_queue", .module = host_sqs_queue },
@@ -878,6 +888,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "dynamodb", .module = host_dynamodb },
             .{ .name = "aws-lambda", .module = test_runtime },
             .{ .name = "operation", .module = host_operation },
+            .{ .name = "ulid", .module = ulid },
             .{ .name = "processor_message", .module = host_processor_message },
             .{ .name = "seat_reservation", .module = host_seat_reservation },
             .{ .name = "seat_reservation_persistence", .module = host_seat_persistence },
@@ -913,10 +924,13 @@ pub fn build(b: *std.Build) void {
     const seat_processors_build = b.step("build-seat-processors", "Compile host seat invocation adapters");
     seat_processors_build.dependOn(&seat_submission_exe.step);
     seat_processors_build.dependOn(&seat_completion_exe.step);
+    const seat_submission_tests = b.addTest(.{ .root_module = seat_submission_mod });
+    const run_seat_submission_tests = b.addRunArtifact(seat_submission_tests);
     const seat_processor_tests = b.addTest(.{ .root_module = seat_completion_mod });
     const run_seat_processor_tests = b.addRunArtifact(seat_processor_tests);
-    b.step("test-seat-processors", "Run composed seat submission and completion tests")
-        .dependOn(&run_seat_processor_tests.step);
+    const seat_processors_test = b.step("test-seat-processors", "Run seat submission and completion tests");
+    seat_processors_test.dependOn(&run_seat_submission_tests.step);
+    seat_processors_test.dependOn(&run_seat_processor_tests.step);
 
     const bearer_auth_tests = b.addTest(.{
         .root_module = host_bearer_auth,
@@ -927,6 +941,15 @@ pub fn build(b: *std.Build) void {
         .root_module = host_operation,
     });
     const run_operation_tests = b.addRunArtifact(operation_tests);
+
+    const ulid_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .target = b.graph.host,
+            .optimize = optimize,
+            .root_source_file = ulid.root_source_file,
+        }),
+    });
+    const run_ulid_tests = b.addRunArtifact(ulid_tests);
 
     const processor_message_tests = b.addTest(.{
         .root_module = host_processor_message,
@@ -1272,7 +1295,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_log_tests.step);
     test_step.dependOn(&run_seat_metrics_tests.step);
     test_step.dependOn(&run_seat_reservation_tests.step);
-    test_step.dependOn(&run_seat_processor_tests.step);
+    test_step.dependOn(seat_processors_test);
     test_step.dependOn(&run_seat_persistence_tests.step);
     test_step.dependOn(&run_events_cli_tests.step);
     test_step.dependOn(&run_ledger_counter_tests.step);
@@ -1286,6 +1309,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_lambda_tests.step);
     test_step.dependOn(&run_processor_message_tests.step);
     test_step.dependOn(&run_operation_tests.step);
+    test_step.dependOn(&run_ulid_tests.step);
     test_step.dependOn(&run_operation_persistence_tests.step);
     test_step.dependOn(&run_sqs_queue_tests.step);
     test_step.dependOn(&run_paseto_tests.step);
