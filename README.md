@@ -884,11 +884,11 @@ and response bodies, query strings, and client IP addresses are excluded. See
 
 ## Seat Reservation simulator
 
-The host-native `seat-simulator` CLI runs repeated scripted Seat Reservation
-visits offline. Build it with `zig build build-seat-simulator --system zig-pkg` and
+The host-native `seat-simulator` CLI runs phased open and closed Seat Reservation
+workloads offline. Build it with `zig build build-seat-simulator --system zig-pkg` and
 run `zig-out/bin/seat-simulator`. The [simulator guide](docs/LOAD_SIMULATOR.md#run-settings-and-shutdown)
-shows how to configure Event discovery, Seat Class and party preferences,
-eventgoer decisions, fixture inventory, sale windows and Operation delays.
+shows how to configure warm-up, participant capacity, HTTP slots, route budgets,
+Eventgoer decisions, fixture inventory and Operation timing.
 
 ## Development and Validation
 

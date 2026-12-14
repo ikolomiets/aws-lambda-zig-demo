@@ -5,12 +5,15 @@ const operation = @import("operation");
 const seat = @import("seat_reservation");
 const simulator = @import("seat_simulator");
 const Preferences = simulator.Preferences;
+const Visit = simulator.Visit;
 const VisitPolicy = simulator.VisitPolicy;
 const VirtualOperations = simulator.VirtualOperations;
 const Fault = VirtualOperations.Fault;
 
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
+const Scheduler = http.Scheduler;
+const Model = @FieldType(Scheduler.Config, "model");
 const assert = std.debug.assert;
 const ns_per_s = std.time.ns_per_s;
 const default_event_id = 1;
@@ -24,21 +27,39 @@ const submission_url = "https://seat-simulator.example.test/operations";
 const event_argument_count_max = 2 + 4 * seat.class_count_max + 3 + 4 + 3;
 const argument_count_max = 1 + 2 * std.enums.values(Option).len +
     seat.events_count_max * event_argument_count_max + 2 * VirtualOperations.fault_count_max +
-    3 * (Preferences.class_count_max + Preferences.party_count_max);
-const run_seconds = 60;
-const post_rate = 10;
-const post_burst = 20;
+    3 * (Preferences.class_count_max + Preferences.party_count_max) + 2 * phase_count_max;
+const phase_count_max = 128;
+const capacity_max = 10_000;
+const slots_max = 1024;
+const default_phase: PhaseSpec = .{
+    .duration_ns = 60 * ns_per_s,
+    .demand = .{ .start = 1 },
+    .routes = .{
+        .{ .rate = .{ .start = 10 }, .burst = 20 },
+        .{ .rate = .{ .start = 50 }, .burst = 100 },
+    },
+};
 const usage =
     \\Usage
     \\  seat-simulator [scripted] [options]
     \\  seat-simulator [scripted] --help
     \\
-    \\Simulate one eventgoer's Seat Reservation visits over 60 virtual seconds.
+    \\Simulate Seat Reservation visits with virtual time and shared inventory.
     \\  --seed N                     Scripted seed (default 1)
     \\  --user-id-offset N           Synthetic user ID (default 0)
     \\  --start-unix N               Virtual start in UTC Unix seconds (default 1700000000)
     \\  --http-delay DURATION        Delay each HTTP reply (default 0ns)
     \\  --completion-delay DURATION  Delay each terminal Operation Result (default 0ns)
+    \\
+    \\Workload profile
+    \\  --model closed|open          Closed population or open starts per second (default closed).
+    \\  --capacity N                Participant records (default 1, maximum 10000).
+    \\  --slots N                   Concurrent HTTP attempts (default 1, maximum 1024).
+    \\  --warmup-phase SPEC         Run before all active phases (repeatable).
+    \\  --phase SPEC                Run an active phase (repeatable).
+    \\  SPEC is DURATION,DEMAND,POST_RATE,POST_BURST,GET_RATE,GET_BURST.
+    \\  Demand and rates accept whole numbers or START..END ramps. Zero rates pause dispatch.
+    \\  Default active phase: 60s,1,10,20,50,100. At most 128 phases including warm-up.
     \\
     \\Repeatable fixture options
     \\  --event-id UUID              Declare and allow a Seat Event.
@@ -62,7 +83,7 @@ const usage =
     \\  --browse-delay DELAY        Before the first seat check (default 1s..5s).
     \\  --refresh-delay DELAY       Before a fresh seat check (default 1s..5s).
     \\  --confirm-delay DELAY       Before prompt confirmation (default 2s..15s).
-    \\  --idle-delay DELAY          Between visits, with a positive minimum (default 1s).
+    \\  --idle-delay DELAY          Between closed visits, with a positive minimum (default 1s).
     \\  --expiry-delay DELAY        Extra wait after the full hold duration (default 1s).
     \\
     \\Operation policy (per Operation)
@@ -105,6 +126,11 @@ const Settings = struct {
     start_unix: operation.UnixSeconds = 1_700_000_000,
     http_delay_ns: u64 = 0,
     completion_delay_ns: u64 = 0,
+    model: Model = .closed,
+    capacity: u32 = 1,
+    slots: u32 = 1,
+    warmup_phases: std.ArrayList(PhaseSpec) = .empty,
+    active_phases: std.ArrayList(PhaseSpec) = .empty,
     fixtures: std.ArrayList(Fixture) = .empty,
     party_weights: std.ArrayList(Preferences.PartyWeight) = .empty,
     faults: std.ArrayList(Fault) = .empty,
@@ -125,6 +151,18 @@ const Settings = struct {
     reserve_recovery: bool = true,
 };
 
+const PhaseSpec = struct {
+    duration_ns: u64,
+    demand: Scheduler.Ramp,
+    routes: [2]Scheduler.Budget,
+};
+
+const Profile = struct {
+    phases: []const Scheduler.Phase,
+    warmup_count: usize,
+    operation_count_max: u32,
+};
+
 const Fixture = struct {
     id: u128,
     classes: std.ArrayList(seat.EventClass) = .empty,
@@ -139,6 +177,11 @@ const Option = enum {
     @"--start-unix",
     @"--http-delay",
     @"--completion-delay",
+    @"--model",
+    @"--capacity",
+    @"--slots",
+    @"--warmup-phase",
+    @"--phase",
     @"--event-id",
     @"--inventory",
     @"--hold-seconds",
@@ -236,6 +279,7 @@ pub fn run(allocator: Allocator, arguments: []const []const u8, stdout: *Writer)
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
     var settings = try parse_settings(arena.allocator(), options);
+    const profile = try prepare_profile(arena.allocator(), &settings);
     const events = try prepare_events(arena.allocator(), &settings);
     const event_weights = try arena.allocator().alloc(Preferences.EventWeight, events.len);
     for (settings.fixtures.items, event_weights) |*fixture, *weight| {
@@ -245,7 +289,7 @@ pub fn run(allocator: Allocator, arguments: []const []const u8, stdout: *Writer)
     if (settings.party_weights.items.len > 0) {
         settings.preferences.parties = settings.party_weights.items;
     }
-    try run_scripted(allocator, &settings, events, stdout);
+    try run_scripted(allocator, &settings, &profile, events, stdout);
 }
 
 fn parse_settings(arena: Allocator, arguments: []const []const u8) !Settings {
@@ -270,6 +314,15 @@ fn parse_settings(arena: Allocator, arguments: []const []const u8) !Settings {
                 if (settings.faults.items.len == VirtualOperations.fault_count_max)
                     return error.TooManyFaults;
                 try settings.faults.append(arena, try parse_fault(entry.values[0]));
+            },
+            .@"--warmup-phase", .@"--phase" => {
+                if (settings.warmup_phases.items.len + settings.active_phases.items.len ==
+                    phase_count_max) return error.TooManyPhases;
+                const phases = if (entry.option == .@"--warmup-phase")
+                    &settings.warmup_phases
+                else
+                    &settings.active_phases;
+                try phases.append(arena, try parse_phase(entry.values[0]));
             },
             else => {
                 if (seen.contains(entry.option)) return error.DuplicateOption;
@@ -307,6 +360,10 @@ fn apply_singleton(settings: *Settings, option: Option, value: []const u8) !void
         .@"--start-unix" => settings.start_unix = try unix_seconds(value),
         .@"--http-delay" => settings.http_delay_ns = try duration_ns(value),
         .@"--completion-delay" => settings.completion_delay_ns = try duration_ns(value),
+        .@"--model" => settings.model = std.meta.stringToEnum(Model, value) orelse
+            return error.InvalidModel,
+        .@"--capacity" => settings.capacity = try decimal(u32, value),
+        .@"--slots" => settings.slots = try decimal(u32, value),
         .@"--entry-weights" => {
             settings.preferences.entry_weights = parse_weights(2, value) catch
                 return error.InvalidEntryWeights;
@@ -522,118 +579,304 @@ fn parse_delay(text: []const u8) !VisitPolicy.Delay {
     return .fixed(try duration_ns(text));
 }
 
+fn parse_phase(text: []const u8) !PhaseSpec {
+    var fields = std.mem.splitScalar(u8, text, ',');
+    const duration = try duration_ns(fields.next().?);
+    if (duration == 0) return error.InvalidPhase;
+    const demand = try parse_ramp(fields.next() orelse return error.InvalidPhase);
+    var routes: [2]Scheduler.Budget = undefined;
+    for (&routes) |*route| {
+        const rate = try parse_ramp(fields.next() orelse return error.InvalidPhase);
+        const burst = try decimal(u32, fields.next() orelse return error.InvalidPhase);
+        if (burst == 0) return error.InvalidPhase;
+        route.* = .{ .rate = rate, .burst = burst };
+    }
+    if (fields.next() != null) return error.InvalidPhase;
+    return .{ .duration_ns = duration, .demand = demand, .routes = routes };
+}
+
+fn parse_ramp(text: []const u8) !Scheduler.Ramp {
+    if (std.mem.find(u8, text, "..")) |split| {
+        return .{
+            .start = try decimal(u32, text[0..split]),
+            .end = try decimal(u32, text[split + 2 ..]),
+        };
+    }
+    return .{ .start = try decimal(u32, text) };
+}
+
+fn prepare_profile(arena: Allocator, settings: *const Settings) !Profile {
+    if (settings.capacity == 0 or settings.capacity > capacity_max) return error.InvalidCapacity;
+    if (settings.slots == 0 or settings.slots > slots_max) return error.InvalidSlotCount;
+    _ = std.math.add(u64, settings.user_id_offset, settings.capacity - 1) catch
+        return error.UserIdRangeOverflow;
+
+    const warmup = settings.warmup_phases.items;
+    const active = if (settings.active_phases.items.len > 0)
+        settings.active_phases.items
+    else
+        &.{default_phase};
+    const count = warmup.len + active.len;
+    if (count > phase_count_max) return error.TooManyPhases;
+    const phases = try arena.alloc(Scheduler.Phase, count);
+    var duration: u64 = 0;
+    var post_area_twice: u128 = 0;
+    const demand_max = if (settings.model == .closed) settings.capacity else ns_per_s;
+    for (phases, 0..) |*phase, index| {
+        const spec = if (index < warmup.len) &warmup[index] else &active[index - warmup.len];
+        if (@max(spec.demand.start, spec.demand.end orelse spec.demand.start) > demand_max)
+            return error.InvalidDemand;
+        duration = std.math.add(u64, duration, spec.duration_ns) catch return error.ProfileTooLong;
+        phase.* = .{ .duration_ns = spec.duration_ns, .demand = spec.demand, .routes = &spec.routes };
+        const rate = spec.routes[0].rate;
+        post_area_twice += (@as(u128, rate.start) + (rate.end orelse rate.start)) * spec.duration_ns;
+    }
+    const last_second = @divFloor(duration - 1, ns_per_s);
+    if (settings.start_unix + @as(i96, last_second) > seat.timestamp_max)
+        return error.ProfileTooLong;
+
+    // Distinct Operations and recovery records are bounded by the initial POST credit
+    // plus the integral of all POST rates. Later phases carry credit without granting a burst.
+    const token_twice = 2 * ns_per_s;
+    const post_count_max = phases[0].routes[0].burst + post_area_twice / token_twice;
+    return .{
+        .phases = phases,
+        .warmup_count = warmup.len,
+        .operation_count_max = std.math.cast(u32, @max(1, post_count_max)) orelse
+            return error.PostBudgetTooLarge,
+    };
+}
+
+const Participant = struct {
+    visit: Visit,
+    uuid_random: std.Random.Xoshiro256,
+    attempts: [2]u64 = @splat(0),
+};
+
 fn run_scripted(
     allocator: Allocator,
     settings: *const Settings,
+    profile: *const Profile,
     events: []const seat.Event,
     stdout: *Writer,
 ) !void {
     assert(events.len > 0);
-    // Operation UUIDs use a generator independent of the eventgoer's decisions and polling.
-    var user_seed: std.Random.SplitMix64 = .init(settings.user_id_offset);
-    var uuid_random: std.Random.Xoshiro256 = .init(settings.seed ^ user_seed.next());
-    var visit = try simulator.Visit.init(allocator, &.{
+    var recovery_records: std.ArrayList(Visit.RecoveryRecord) = .empty;
+    defer {
+        for (recovery_records.items) |record| allocator.free(record.request);
+        recovery_records.deinit(allocator);
+    }
+    const participants = try allocator.alloc(Participant, settings.capacity);
+    defer allocator.free(participants);
+    var initialized: usize = 0;
+    defer for (participants[0..initialized]) |*participant| participant.visit.deinit();
+    for (participants, 0..) |*participant, id| {
+        try init_participant(allocator, settings, id, participant, &recovery_records);
+        initialized += 1;
+    }
+    var peer = try simulator.VirtualOperations.init(allocator, &.{
+        .submission_url = submission_url,
+        .tenant = tenant,
+        .events = events,
+        .epoch_seconds = settings.start_unix,
+        .operation_count_max = profile.operation_count_max,
+        .reply_delay_ns = settings.http_delay_ns,
+        .terminal_delay_ns = settings.completion_delay_ns,
+        .faults = settings.faults.items,
+    });
+    defer peer.deinit();
+    var backend = try http.Backend.scripted_provider(allocator, settings.slots, peer.reply_provider());
+    defer {
+        backend.close();
+        backend.deinit();
+    }
+    const inventory = try allocator.alloc([seat.class_count_max]u32, if (profile.warmup_count > 0)
+        events.len
+    else
+        0);
+    defer allocator.free(inventory);
+    var report: Report = .{
+        .participants = participants,
+        .peer = &peer,
+        .warmup_count = profile.warmup_count,
+        .warmup_inventory = inventory,
+        .stdout = stdout,
+    };
+    var scheduler = try Scheduler.init(allocator, &backend, &.{
+        .capacity = settings.capacity,
+        .response_bytes = operation.output_size_max,
+        .model = settings.model,
+        .phases = profile.phases,
+        .phase_observer = if (profile.warmup_count > 0)
+            .{ .context = &report, .on_change = Report.phase_changed }
+        else
+            null,
+    });
+    defer scheduler.deinit();
+    try scheduler.run(&report);
+    try report.write_warmup();
+    const totals = report.totals(&scheduler);
+    assert(totals.outcomes == totals.arrivals);
+    try totals.since(&report.warmup).write(stdout, "active");
+    try stdout.print("profile peak_participants={d} peak_slots={d}\n", .{
+        scheduler.stats.peak_active, scheduler.stats.peak_in_flight,
+    });
+}
+
+fn init_participant(
+    allocator: Allocator,
+    settings: *const Settings,
+    id: usize,
+    participant: *Participant,
+    recovery_records: *std.ArrayList(Visit.RecoveryRecord),
+) !void {
+    // Keep the UUID generator in its final location and independent of decision streams.
+    var user_seed: std.Random.SplitMix64 = .init(settings.user_id_offset + @as(u64, @intCast(id)));
+    participant.* = .{ .visit = undefined, .uuid_random = .init(settings.seed ^ user_seed.next()) };
+    participant.visit = try Visit.init(allocator, &.{
+        .id = id,
         .seed = settings.seed,
         .user_id_offset = settings.user_id_offset,
         .clock = .{ .unix_ns = @as(i96, settings.start_unix) * ns_per_s, .monotonic = 0 },
-        .uuid_random = uuid_random.random(),
+        .uuid_random = participant.uuid_random.random(),
         .submission_url = submission_url,
         .tenant = tenant,
         .credential_ref = "scripted-owner",
         .preferences = settings.preferences,
         .visit_policy = settings.visit_policy,
         .repeat_visits = true,
+        .idle_between_visits = settings.model == .closed,
+        .recovery_records = recovery_records,
         .policy = settings.operation_policy,
     });
-    defer visit.deinit();
-
-    var peer = try simulator.VirtualOperations.init(allocator, &.{
-        .submission_url = submission_url,
-        .tenant = tenant,
-        .events = events,
-        .epoch_seconds = settings.start_unix,
-        // The POST bucket bounds the number of distinct UUIDs retained by the peer.
-        .operation_count_max = post_burst + post_rate * run_seconds,
-        .reply_delay_ns = settings.http_delay_ns,
-        .terminal_delay_ns = settings.completion_delay_ns,
-        .faults = settings.faults.items,
-    });
-    defer peer.deinit();
-    var backend = try http.Backend.scripted_provider(allocator, 1, peer.reply_provider());
-    defer {
-        backend.close();
-        backend.deinit();
-    }
-    var scheduler = try http.Scheduler.init(allocator, &backend, &.{
-        .capacity = 1,
-        .response_bytes = operation.output_size_max,
-        .model = .closed,
-        .phases = &.{.{
-            .duration_ns = run_seconds * ns_per_s,
-            .demand = .{ .start = 1 },
-            .routes = &.{
-                .{ .rate = .{ .start = post_rate }, .burst = post_burst },
-                .{ .rate = .{ .start = 50 }, .burst = 100 },
-            },
-        }},
-    });
-    defer scheduler.deinit();
-    var report: Report = .{ .visit = &visit, .scheduler = &scheduler, .stdout = stdout };
-    try scheduler.run(&report);
-    assert(scheduler.stats.arrivals == report.last_visit);
 }
 
 const Report = struct {
-    visit: *simulator.Visit,
-    scheduler: *const http.Scheduler,
+    participants: []Participant,
+    peer: *VirtualOperations,
+    warmup_count: usize,
+    warmup_inventory: [][seat.class_count_max]u32,
     stdout: *Writer,
-    last_visit: u32 = 0,
-    posts_total: u64 = 0,
-    gets_total: u64 = 0,
+    outcomes: u64 = 0,
+    confirmed: u64 = 0,
+    warmup: Totals = .{},
+    warmup_pending: bool = false,
 
-    pub fn step(self: *Report, event: *const http.Scheduler.Event) !http.Scheduler.Action {
-        const action = try self.visit.step(event);
-        if (self.visit.outcome != null and self.last_visit != self.visit.number) {
-            assert(self.visit.number == self.last_visit + 1);
-            const routes = self.visit.options.policy.routes;
-            const posts = self.scheduler.routes[routes.post].stats.dispatched;
-            const gets = self.scheduler.routes[routes.get].stats.dispatched;
+    fn phase_changed(context: *anyopaque, scheduler: *const Scheduler) void {
+        const self: *Report = @ptrCast(@alignCast(context));
+        if (scheduler.phase_index != self.warmup_count) return;
+        self.warmup = self.totals(scheduler);
+        self.warmup_pending = true;
+        const inventory = self.peer.inventory(scheduler.phase_start);
+        for (self.peer.options.events, inventory, self.warmup_inventory) |*event, *available, *saved| {
+            const count = event.classes.len;
+            @memcpy(saved[0..count], available[0..count]);
+        }
+    }
+
+    fn write_warmup(self: *Report) !void {
+        if (!self.warmup_pending) return;
+        try self.warmup.write(self.stdout, "warmup");
+        for (self.peer.options.events, self.warmup_inventory) |*event, *available| {
+            var uuid_buffer: [operation.uuid_string_size]u8 = undefined;
+            const event_id = operation.uuidToString(event.event_id, &uuid_buffer);
+            for (event.classes, available[0..event.classes.len]) |*class, count| {
+                try self.stdout.print("warmup_inventory event_id={s} class=", .{event_id});
+                try std.json.Stringify.value(class.tag.slice(), .{}, self.stdout);
+                try self.stdout.print(" available={d} total={d}\n", .{ count, class.total });
+            }
+        }
+        self.warmup_pending = false;
+    }
+
+    pub fn step(self: *Report, event: *const Scheduler.Event) !Scheduler.Action {
+        try self.write_warmup();
+        const participant = &self.participants[event.id];
+        const visit = &participant.visit;
+        const had_outcome = event.kind != .arrival and visit.outcome != null;
+        switch (event.kind) {
+            .arrival => participant.attempts = @splat(0),
+            .completion => |completion| participant.attempts[completion.route] += 1,
+            else => {},
+        }
+        const action = try visit.step(event);
+        if (!had_outcome and visit.outcome != null) {
+            self.outcomes += 1;
+            self.confirmed += @intFromBool(visit.outcome.? == .confirmed);
             try write_outcome(
                 self.stdout,
-                self.visit,
-                posts - self.posts_total,
-                gets - self.gets_total,
+                visit,
+                &participant.attempts,
+                if (event.phase_index < self.warmup_count) "warmup" else "active",
             );
-            self.last_visit = self.visit.number;
-            self.posts_total = posts;
-            self.gets_total = gets;
         }
         return action;
+    }
+
+    fn totals(self: *const Report, scheduler: *const Scheduler) Totals {
+        return .{
+            .arrivals = scheduler.stats.arrivals,
+            .missed = scheduler.stats.missed,
+            .posts = scheduler.routes[0].stats.dispatched,
+            .gets = scheduler.routes[1].stats.dispatched,
+            .outcomes = self.outcomes,
+            .confirmed = self.confirmed,
+        };
+    }
+};
+
+const Totals = struct {
+    arrivals: u64 = 0,
+    missed: u64 = 0,
+    posts: u64 = 0,
+    gets: u64 = 0,
+    outcomes: u64 = 0,
+    confirmed: u64 = 0,
+
+    fn since(totals: *const Totals, earlier: *const Totals) Totals {
+        return .{
+            .arrivals = totals.arrivals - earlier.arrivals,
+            .missed = totals.missed - earlier.missed,
+            .posts = totals.posts - earlier.posts,
+            .gets = totals.gets - earlier.gets,
+            .outcomes = totals.outcomes - earlier.outcomes,
+            .confirmed = totals.confirmed - earlier.confirmed,
+        };
+    }
+
+    fn write(totals: *const Totals, stdout: *Writer, label: []const u8) !void {
+        try stdout.print("{s} arrivals={d} missed={d} posts={d} gets={d} outcomes={d} confirmed={d}\n", .{
+            label,           totals.arrivals,  totals.missed, totals.posts, totals.gets,
+            totals.outcomes, totals.confirmed,
+        });
     }
 };
 
 fn write_outcome(
     stdout: *Writer,
-    visit: *const simulator.Visit,
-    posts: u64,
-    gets: u64,
+    visit: *const Visit,
+    attempts: *const [2]u64,
+    period: []const u8,
 ) !void {
     assert(visit.outcome != null);
     const outcome = visit.outcome.?;
     var uuid_buffer: [operation.uuid_string_size]u8 = undefined;
     try stdout.print("outcome={s} user_id={d} event_id={s} class=", .{
         @tagName(outcome),
-        visit.options.user_id_offset,
+        visit.options.user_id_offset + @as(u64, @intCast(visit.options.id)),
         if (visit.event_id) |id| operation.uuidToString(id, &uuid_buffer) else "null",
     });
     try std.json.Stringify.value(visit.selected_class(), .{}, stdout);
-    try stdout.print(" operations={d} posts={d} gets={d}", .{ visit.operations_finished, posts, gets });
+    try stdout.print(" operations={d} posts={d} gets={d}", .{
+        visit.operations_finished, attempts[0], attempts[1],
+    });
     try stdout.print(" visit={d} entry={s} contentions={d} quantity=", .{
         visit.number,
         @tagName(visit.entry),
         visit.contentions,
     });
     try std.json.Stringify.value(visit.quantity, .{}, stdout);
+    try stdout.print(" period={s}", .{period});
     if (visit.late_reserve_success) try stdout.writeAll(" late_reserve_success=true");
     switch (outcome) {
         .confirmed => |id| try stdout.print(" confirmation_id={s}", .{

@@ -529,6 +529,13 @@ pub const Scheduler = struct {
         response_bytes: usize,
         model: enum { open, closed },
         phases: []const Phase,
+        phase_observer: ?PhaseObserver = null,
+    };
+
+    pub const PhaseObserver = struct {
+        context: *anyopaque,
+        /// Observe the transition before the new phase delivers events or dispatches requests.
+        on_change: *const fn (*anyopaque, *const Scheduler) void,
     };
 
     pub const Phase = struct {
@@ -698,7 +705,7 @@ pub const Scheduler = struct {
         return (numerator + denominator - 1) / denominator;
     }
 
-    /// The backend and the profile slices must outlive the scheduler.
+    /// The backend, profile slices and observer context must outlive the scheduler.
     pub fn init(allocator: std.mem.Allocator, backend: *Backend, config: *const Config) !Scheduler {
         if (config.capacity == 0 or config.phases.len == 0) return error.InvalidProfile;
         const count = config.phases[0].routes.len;
@@ -854,6 +861,10 @@ pub const Scheduler = struct {
             }
             s.phase_start = s.updated;
             s.phase_index += 1;
+            if (s.phase_index == s.config.phases.len) break;
+            if (s.config.phase_observer) |observer| {
+                observer.on_change(observer.context, s);
+            }
         }
         return false;
     }

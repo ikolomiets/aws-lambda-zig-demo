@@ -11,7 +11,7 @@ The [HTTP module](../src/load_http.zig) and
 [`PendingOperation`](../src/load_operation.zig) drive
 [concurrent Seat Reservation Visits](#proposed-seat-reservation-scenario)
 against shared virtual inventory. The [host CLI](#run-settings-and-shutdown)
-runs repeated configurable Visits offline with one Eventgoer.
+runs configurable open and closed workloads offline.
 
 ### What is implemented today
 
@@ -22,7 +22,7 @@ runs repeated configurable Visits offline with one Eventgoer.
 | [Scheduler](#running-a-profile) | Drive open or closed workloads with timers, per-route rates and bursts, and [timed load profiles](#dynamic-load). |
 | [Operations API lifecycle](#operations-api-lifecycle) | Submit, validate and poll an Operation at a fixed interval with optional jitter. Back off on transient failures and support bounded recovery after an uncertain POST. |
 | [Seat Reservation Visit](../src/seat_simulator.zig) | Choose an allowlisted Seat Event, Party Size and Seat Class, then decide whether to refresh Seat Availability, reserve seats, confirm a Seat Reservation or leave. Use exact-request scripts or shared virtual inventory, with [query-first Reserve recovery](#reservation-specific-recovery-deadline). |
-| [Seat simulator CLI](#run-settings-and-shutdown) | Run a fixed closed population of one with configurable Eventgoer decisions, inventory, Operation policy and deterministic [scripted faults](#reproduce-a-lost-reserve-reply). |
+| [Seat simulator CLI](#run-settings-and-shutdown) | Run [phased open or closed workloads](#workload-profile) with warm-up, configurable Eventgoer decisions, shared inventory, Operation policy and deterministic [scripted faults](#reproduce-a-lost-reserve-reply). |
 | [Timings and counters](#built-in-timings-and-counters) | Track admission delay, HTTP latency, queue depth, slot use, completions and failures. |
 | [Tests](#validation) | Exercise scripted Operation lifecycles and loopback HTTP and HTTPS. A virtual-time test drives 10,000 participants through seven slots with one GET each. |
 
@@ -35,7 +35,7 @@ The following work extends the scripted visits to a measurable workload.
 | 1 | [Seat Reservation scenario](#proposed-seat-reservation-scenario) | Manage live credentials. |
 | 2 | [Workload controls](#size-the-workload-first) | Limit pending and unresolved Operations and enforce a total request budget that includes retries, polls and drain. |
 | 3 | [Statistical reporting](#proposed-experiment-report) | Produce per-Eventgoer summaries, histograms, percentiles, confirmation rates and business outcomes by command and Visit. |
-| 4 | [Simulator CLI](#run-settings-and-shutdown) | Validate settings, run scripted or live workloads, drain on interruption and write reports and recovery records. |
+| 4 | [Simulator CLI](#run-settings-and-shutdown) | Preflight fixtures, run live workloads, drain on interruption and write reports and recovery records. |
 | 5 | [Progressive polling](#compare-two-policies) | Vary the delay after healthy pending responses and compare query traffic, observation latency and confirmation rates against fixed polling. |
 | 6 | [Integration and benchmarking](#proposed-experiments) | Exercise complete visits at scale, calibrate against local HTTPS and measure live capacity for a stated host, request mix and rate. |
 
@@ -541,6 +541,11 @@ Return `.finish` to release the ID for another visit or `.stop` to retire it.
 Include any wait between closed-model visits before returning `.finish`.
 A scenario that repeatedly reschedules at the same instant can fail with
 `error.NoProgress`.
+
+Set `Scheduler.Config.phase_observer` to observe transitions before the new
+phase dispatches requests or delivers events. Its callback receives the caller's
+context and a read-only scheduler pointer. Cumulative counters at that point
+include the elapsed phase. Keep the context alive through scheduler teardown.
 
 ### The main event loop
 
@@ -1057,9 +1062,9 @@ zig build build-seat-simulator --system zig-pkg
 zig-out/bin/seat-simulator
 ```
 
-Omitting the mode is equivalent to `scripted`. Each run reuses one eventgoer
-with one virtual HTTP slot and a 60-second virtual run limit. The default
-fixture has one ready Seat Event, and the default party size is one.
+Omitting the mode is equivalent to `scripted`. The default workload has one
+closed Eventgoer, one virtual HTTP slot and a 60-second active phase. The
+default fixture has one ready Seat Event, and the default party size is one.
 This mode needs no credentials or network connection.
 `--seed` and `--user-id-offset` default to `1` and `0` and produce
 reproducible Operation UUIDs using a separate generator from the visit's
@@ -1109,7 +1114,7 @@ with an `ns`, `us`, `ms` or `s` suffix.
 | `--browse-delay DELAY` | Wait after reading Event details before the first Check. Defaults to `1s..5s`. |
 | `--refresh-delay DELAY` | Wait before the next Check after choosing refresh. Defaults to `1s..5s`. |
 | `--confirm-delay DELAY` | Wait before prompt Confirm. Defaults to `2s..15s`. |
-| `--idle-delay DELAY` | Wait before the next visit. Defaults to `1s` and requires a positive minimum. |
+| `--idle-delay DELAY` | Wait before the next closed-model Visit. Defaults to `1s` and requires a positive minimum. |
 | `--expiry-delay DELAY` | Add this wait to the full hold duration when choosing late Confirm. Defaults to `1s`. |
 
 Event, class and party weights are repeatable with distinct keys. Weights are
@@ -1117,6 +1122,62 @@ unsigned 64-bit integers. Zero excludes a choice, and each configured group's
 sum must fit in 64 bits. The available and reserved decision weights may all
 be zero to leave at that step. A delay takes one duration or an inclusive
 `MIN..MAX` range, such as `200ms..1s`. Use a unit on each endpoint.
+
+#### Workload profile
+
+`--model closed` treats demand as the target Eventgoer population. A falling
+target lets excess Eventgoers finish their Visits. The closed idle delay counts
+toward the population. `--model open` treats demand as Visit starts per second.
+An open Visit releases its participant record as soon as it ends. The scheduler
+counts missed starts while all records are occupied. Both models reuse each
+participant's random streams when starting its next Visit.
+
+`--capacity` sets the number of participant records from 1 through 10,000.
+`--slots` independently sets the number of simultaneous HTTP attempts from 1
+through 1,024. Both default to 1. Response buffers are allocated per slot.
+Synthetic user IDs run from `--user-id-offset` through that offset plus capacity
+minus one and must fit in an unsigned 64-bit integer.
+
+Repeat `--phase DURATION,DEMAND,POST_RATE,POST_BURST,GET_RATE,GET_BURST` to
+run successive active phases. `--warmup-phase` uses the same format and runs
+before every active phase, with each group in argument order. A run supports
+up to 128 phases, including warm-up. Without an explicit active phase, the CLI
+uses `60s,1,10,20,50,100`.
+
+Durations are positive and take `ns`, `us`, `ms` or `s`. The total duration must
+fit in unsigned 64-bit nanoseconds and keep the profile within the virtual
+timestamp range. Demand and POST and GET rates are whole numbers or linear
+`START..END` ramps. Closed demand is capped at participant capacity. Open demand
+is capped at one arrival per nanosecond. A zero route rate pauses dispatch.
+Bursts are positive. The initial POST burst plus the integrated POST rates must
+fit in an unsigned 32-bit count for the scripted Operation store.
+
+Run a closed ramp followed by a constant population with separate POST and GET
+budgets.
+
+```sh
+zig-out/bin/seat-simulator scripted --seed 42 \
+  --model closed --capacity 100 --slots 16 \
+  --phase 60s,10..100,2..10,20,10..50,100 \
+  --phase 120s,100,10,20,50,100
+```
+
+Start with two open arrivals per second, then increase the arrival rate while
+keeping capacity and the route budgets fixed.
+
+```sh
+zig-out/bin/seat-simulator scripted --model open --capacity 8 --slots 2 \
+  --warmup-phase 10s,2,10,20,50,100 \
+  --phase 20s,2..10,10,20,50,100
+```
+
+Warm-up uses the same inventory, unfinished Visits and rate credit as the active
+phases. The CLI prints warm-up totals and the available and configured seat
+counts per class at the transition. The active totals count arrivals and HTTP
+dispatches during active phases and outcomes observed during those phases or
+at shutdown. A Visit that straddles the transition contributes to each period
+as its events occur. The profile also reports peak occupied participants and
+peak occupied HTTP slots across the full run.
 
 #### Operation policy
 
@@ -1175,7 +1236,8 @@ random streams for decisions and think times independent.
 per numbered Visit with the entry path, any chosen Seat Event, Seat Class and
 Party Size, Operation and HTTP attempt counts, and the number of insufficient-stock
 observations or definitive Reserve rejections. The `outcome` field records how
-the Visit ended. The proposed experiment report counts Reservation Abandonment
+the Visit ended. The `period` field indicates when the outcome was observed.
+The proposed experiment report counts Reservation Abandonment
 from the hold's disposition. [Reporting rules](#proposed-experiment-report)
 
 A completed simulation exits zero, including Visits that end by leaving or
@@ -1187,9 +1249,8 @@ redacted copy of versioned settings with the run seed, process identifier,
 compiler and source revision. Validate weights, fixture access, deadlines,
 rates, bursts, slot count and total attempt ceiling before starting.
 
-Ramp participants, warm up, measure and drain to a fixed cutoff. Record
-warm-up effects on inventory. Include retries, polling and drain in the
-ceiling. Reserve part of it for drain or count unresolved work at exhaustion.
+Drain to a fixed cutoff. Include retries, polling and drain in the ceiling.
+Reserve part of it for drain or count unresolved work at exhaustion.
 On interruption, stop starting commands, bound the drain, cancel remaining
 attempts, join workers and flush recovery records. Flag interrupted visits
 and cleanup overruns. Count dropped optional traces and surface any failure
@@ -1308,7 +1369,7 @@ root with the pinned packages provisioned in `zig-pkg`.
 |---|---|
 | `zig build test-load-operation --system zig-pkg` | [Scripted lifecycle tests](../tests/load_operation.zig) cover identity checks, admission, polling, throttling and recovery limits. |
 | `zig build build-seat-simulator --system zig-pkg` | Install the host executable at `zig-out/bin/seat-simulator`. |
-| `zig build test-seat-simulator --system zig-pkg` | [Exact-request tests](../tests/seat_simulator.zig) cover discovery, fresh refreshes, class switches, timed decisions, repeat visits, limits, Result validation, Reserve recovery and shutdown. [Virtual peer tests](../tests/seat_simulator_peer.zig) cover listing limits, concurrent visits, contention, expiry and replay after a lost Reserve reply. [CLI tests](../tests/seat_simulator_cli.zig) cover deterministic runs, fixture configuration and Visit Policy options. |
+| `zig build test-seat-simulator --system zig-pkg` | [Exact-request tests](../tests/seat_simulator.zig) cover discovery, fresh refreshes, class switches, timed decisions, repeat visits, limits, Result validation, Reserve recovery and shutdown. [Virtual peer tests](../tests/seat_simulator_peer.zig) cover listing limits, concurrent visits, contention, expiry and replay after a lost Reserve reply. [CLI tests](../tests/seat_simulator_cli.zig) cover deterministic runs, fixture configuration, Visit Policy, open and closed admission, slot and route limits, and warm-up counters and inventory. |
 | `zig build test --system zig-pkg` | The aggregate offline suite includes the scripted suites and the [backend and scheduler tests](../tests/load_http.zig), including rate ramps, missed arrivals, deadlines and shutdown. |
 | `zig build test-runtime --system zig-pkg` | The [runtime suite](agents/local-checks.md#runtime-integration-checks) includes [loopback HTTP and HTTPS tests](../tests/load_http_runtime.zig) for connection reuse, verification, address failover, refresh, framing and cancellation. It needs loopback socket access and OpenSSL 3 or 4. |
 

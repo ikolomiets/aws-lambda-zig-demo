@@ -125,7 +125,7 @@ pub const Visit = struct {
     refreshes: u32 = 0,
     operations_finished: u32 = 0,
     late_reserve_success: bool = false,
-    /// Owns recovery records across Visits until deinit.
+    /// Owns recovery records when the caller supplies no run-level collection.
     unresolved: std.ArrayList(RecoveryRecord) = .empty,
     outcome: ?Outcome = null,
 
@@ -164,6 +164,9 @@ pub const Visit = struct {
         preferences: Preferences,
         visit_policy: VisitPolicy = .{},
         repeat_visits: bool = false,
+        idle_between_visits: bool = true,
+        /// The caller owns these records and frees the requests with the Visit allocator.
+        recovery_records: ?*std.ArrayList(RecoveryRecord) = null,
         /// Recovery is opt-in and applies only to Reserve. The Visit adds the Event cutoffs.
         policy: PendingOperation.Policy,
     };
@@ -320,8 +323,9 @@ pub const Visit = struct {
     fn retain_unresolved(self: *Visit, reason: RecoveryRecord.Reason) !void {
         const pending = &self.pending.?;
         const allocator = self.arena.child_allocator;
-        try self.unresolved.ensureUnusedCapacity(allocator, 1);
-        self.unresolved.appendAssumeCapacity(.{
+        const records = self.options.recovery_records orelse &self.unresolved;
+        try records.ensureUnusedCapacity(allocator, 1);
+        records.appendAssumeCapacity(.{
             .uuid = pending.uuid,
             .tenant = self.options.tenant,
             .credential_ref = self.options.credential_ref,
@@ -656,6 +660,10 @@ pub const Visit = struct {
         assert(self.outcome == null);
         self.outcome = outcome;
         if (self.options.repeat_visits and outcome != .shutdown) {
+            if (!self.options.idle_between_visits) {
+                self.phase = .waiting;
+                return .finish;
+            }
             self.phase = .idle;
             const idle_delay = self.options.visit_policy.idle_delay;
             const delay_ns = idle_delay.sample(self.streams.think.random());

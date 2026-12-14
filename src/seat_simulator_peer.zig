@@ -120,6 +120,12 @@ pub const VirtualOperations = struct {
         return .{ .context = self, .provide = provide };
     }
 
+    /// Return the available seats in fixture order at the given virtual time.
+    pub fn inventory(self: *VirtualOperations, now: http.Time) []const [seat.class_count_max]u32 {
+        self.expire_holds(now);
+        return self.available;
+    }
+
     fn provide(context: *anyopaque, request: *const http.Request, now: http.Time) !http.ProvidedReply {
         const self: *VirtualOperations = @ptrCast(@alignCast(context));
         var scratch: std.heap.ArenaAllocator = .init(self.storage.child_allocator);

@@ -248,6 +248,8 @@ test "closed scripted population starts fresh visits after abandonment" {
         try contains(line, "operations=3 posts=3 gets=0");
         try contains(line, number);
     }
+    try contains(lines.next() orelse return error.MissingTotals, "active arrivals=4");
+    try contains(lines.next() orelse return error.MissingPeaks, "peak_participants=1 peak_slots=1");
     try testing.expectEqual(null, lines.next());
 }
 
@@ -262,6 +264,130 @@ test "scripted late confirmation reports the virtual peer's expiry Result" {
     try contains(result, "outcome=operation_failed");
     try contains(result, "code=reservation_expired");
     try contains(result, "operations=4 posts=4 gets=0");
+}
+
+test "closed profile ramps demand and lets excess Eventgoers finish" {
+    var buffer: [4096]u8 = undefined;
+    const result = try output(&.{
+        "--model",          "closed",                       "--capacity",      "4",                    "--slots",             "2",
+        "--phase",          "3s,0..3,10..20,20,20..10,100", "--phase",         "2s,4..0,20,20,10,100", "--phase",             "6s,0,20,20,10,100",
+        "--user-id-offset", "10",                           "--entry-weights", "0,1",                  "--available-weights", "0,0,1",
+        "--browse-delay",   "3s",                           "--http-delay",    "200ms",                "--idle-delay",        "60s",
+    }, &buffer);
+    try contains(result, "outcome=left user_id=13");
+    try contains(result, "active arrivals=4 missed=0 posts=8 gets=0 outcomes=4 confirmed=0");
+    try contains(result, "peak_participants=4 peak_slots=2");
+}
+
+test "open profiles miss arrivals at capacity and reuse participant streams without idle waits" {
+    var first: [4096]u8 = undefined;
+    var second: [4096]u8 = undefined;
+    const args = reserve_and_confirm ++ .{
+        "--model", "open",               "--capacity",      "1",   "--slots",      "1",
+        "--phase", "3s,4,100,20,50,100", "--entry-weights", "0,1", "--http-delay", "100ms",
+    };
+    const result = try output(&args, &first);
+    try testing.expectEqualStrings(result, try output(&args, &second));
+    try contains(result, "active arrivals=6 missed=6 posts=24 gets=0 outcomes=6 confirmed=6");
+    try contains(result, "peak_participants=1 peak_slots=1");
+    var lines = std.mem.splitScalar(u8, result, '\n');
+    const first_visit = lines.next().?;
+    const second_visit = lines.next().?;
+    try contains(first_visit, "user_id=0 ");
+    try contains(second_visit, "user_id=0 ");
+    try contains(first_visit, "visit=1 ");
+    try contains(second_visit, "visit=2 ");
+    try testing.expect(!std.mem.eql(u8, try confirmation_id(first_visit), try confirmation_id(second_visit)));
+}
+
+test "warm-up sale changes active inventory and preserves the participant" {
+    var buffer: [4096]u8 = undefined;
+    const result = try output(&.{
+        "--event-id",      first_event,            "--inventory",         first_event,            "general",            "1",
+        "--warmup-phase",  "500ms,1,10,20,50,100", "--warmup-phase",      "500ms,1,10,20,50,100", "--phase",            "500ms,1,10,20,50,100",
+        "--entry-weights", "0,1",                  "--available-weights", "1,0,0",                "--reserved-weights", "1,0,0",
+        "--browse-delay",  "0ns",                  "--confirm-delay",     "0ns",
+    }, &buffer);
+    try contains(result, "warmup arrivals=1 missed=0 posts=4 gets=0 outcomes=1 confirmed=1");
+    try contains(result, "class=\"general\" available=0 total=1");
+    try contains(result, "outcome=insufficient_seats user_id=0");
+    try contains(result, "visit=2 ");
+    try contains(result, "active arrivals=1 missed=0 posts=2 gets=0 outcomes=1 confirmed=0");
+}
+
+test "profile route budgets disable dispatch independently and retain rate credit" {
+    var buffer: [4096]u8 = undefined;
+    const get_only = try output(&.{
+        "--warmup-phase",  "1s,1,1,1,0,1", "--phase",            "500ms,1,0,1,1,1",
+        "--entry-weights", "0,1",          "--completion-delay", "1ns",
+        "--browse-delay",  "0ns",
+    }, &buffer);
+    try contains(get_only, "warmup arrivals=1 missed=0 posts=1 gets=0");
+    try contains(get_only, "active arrivals=0 missed=0 posts=0 gets=1");
+
+    const credit = try output(&.{
+        "--warmup-phase",  "500ms,1,1,1,0,1", "--phase",        "200ms,1,1,1,0,1",
+        "--entry-weights", "0,1",             "--browse-delay", "0ns",
+    }, &buffer);
+    try contains(credit, "warmup arrivals=1 missed=0 posts=1 gets=0");
+    try contains(credit, "active arrivals=0 missed=0 posts=0 gets=0");
+}
+
+test "open warm-up counts missed arrivals before remaining in-flight work completes" {
+    var buffer: [4096]u8 = undefined;
+    const result = try output(&.{
+        "--model",         "open",          "--warmup-phase", "1s,4,10,2,0,1",
+        "--phase",         "1s,2,10,2,0,1", "--http-delay",   "1500ms",
+        "--entry-weights", "0,1",
+    }, &buffer);
+    try contains(result, "warmup arrivals=1 missed=3 posts=1 gets=0 outcomes=0 confirmed=0");
+    try contains(result, "active arrivals=0 missed=2 posts=0 gets=0 outcomes=1 confirmed=0");
+    try contains(result, "operations=1 posts=1 gets=0 visit=1");
+}
+
+test "invalid profiles fail before writing results" {
+    const cases = [_]struct { arguments: []const []const u8, err: anyerror }{
+        .{ .arguments = &.{ "--model", "other" }, .err = error.InvalidModel },
+        .{ .arguments = &.{ "--model", "closed", "--model", "open" }, .err = error.DuplicateOption },
+        .{ .arguments = &.{ "--capacity", "0" }, .err = error.InvalidCapacity },
+        .{ .arguments = &.{ "--capacity", "10001" }, .err = error.InvalidCapacity },
+        .{ .arguments = &.{ "--slots", "0" }, .err = error.InvalidSlotCount },
+        .{ .arguments = &.{ "--slots", "1025" }, .err = error.InvalidSlotCount },
+        .{ .arguments = &.{ "--slots", "1", "--slots", "2" }, .err = error.DuplicateOption },
+        .{ .arguments = &.{ "--phase", "1s,1,2,3,4" }, .err = error.InvalidPhase },
+        .{ .arguments = &.{ "--phase", "1s,1,2,3,4,5,6" }, .err = error.InvalidPhase },
+        .{ .arguments = &.{ "--phase", "0s,1,2,3,4,5" }, .err = error.InvalidPhase },
+        .{ .arguments = &.{ "--phase", "1s,1,2,0,4,5" }, .err = error.InvalidPhase },
+        .{ .arguments = &.{ "--phase", "1s,1,2,3,4,0" }, .err = error.InvalidPhase },
+        .{ .arguments = &.{ "--phase", "1s,1,2..3..4,3,4,5" }, .err = error.InvalidNumber },
+        .{ .arguments = &.{ "--phase", "1s,1..2,2,3,4,5" }, .err = error.InvalidDemand },
+        .{
+            .arguments = &.{ "--model", "open", "--phase", "1s,1000000001..0,2,3,4,5" },
+            .err = error.InvalidDemand,
+        },
+        .{
+            .arguments = &.{ "--warmup-phase", "18446744073709551615ns,0,0,1,0,1" },
+            .err = error.ProfileTooLong,
+        },
+        .{
+            .arguments = &.{ "--start-unix", "9007199254740991" },
+            .err = error.ProfileTooLong,
+        },
+        .{
+            .arguments = &.{ "--user-id-offset", "18446744073709551615", "--capacity", "2" },
+            .err = error.UserIdRangeOverflow,
+        },
+        .{
+            .arguments = &.{ "--phase", "1s,1,4294967295,1,0,1" },
+            .err = error.PostBudgetTooLarge,
+        },
+    };
+    for (cases) |case| {
+        var buffer: [512]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buffer);
+        try testing.expectError(case.err, cli.run(testing.allocator, case.arguments, &writer));
+        try testing.expectEqual(0, writer.buffered().len);
+    }
 }
 
 test "help lists the scripted interface" {
@@ -279,6 +405,12 @@ test "help lists the scripted interface" {
         "--start-unix",
         "--http-delay",
         "--completion-delay",
+        "--model closed|open",
+        "--capacity",
+        "--slots",
+        "--warmup-phase",
+        "--phase",
+        "DURATION,DEMAND,POST_RATE,POST_BURST,GET_RATE,GET_BURST",
         "--entry-weights",
         "--event-weight",
         "--class-weight",
@@ -360,10 +492,14 @@ test "scripted throttles retry both routes reproducibly without changing choices
     try contains(baseline, "outcome=confirmed");
     try contains(baseline, "operations=4 posts=4 gets=4");
     try contains(fault, "operations=4 posts=5 gets=5");
-    var baseline_parts = std.mem.splitSequence(u8, baseline, " operations=4 posts=4 gets=4");
-    var fault_parts = std.mem.splitSequence(u8, fault, " operations=4 posts=5 gets=5");
+    var baseline_lines = std.mem.splitScalar(u8, baseline, '\n');
+    var fault_lines = std.mem.splitScalar(u8, fault, '\n');
+    var baseline_parts = std.mem.splitSequence(u8, baseline_lines.first(), " operations=4 posts=4 gets=4");
+    var fault_parts = std.mem.splitSequence(u8, fault_lines.first(), " operations=4 posts=5 gets=5");
     try testing.expectEqualStrings(baseline_parts.first(), fault_parts.first());
     try testing.expectEqualStrings(baseline_parts.rest(), fault_parts.rest());
+    try contains(baseline_lines.rest(), "active arrivals=1 missed=0 posts=4 gets=4");
+    try contains(fault_lines.rest(), "active arrivals=1 missed=0 posts=5 gets=5");
 }
 
 test "scripted faults respect Retry-After, attempt deadlines and route budgets" {
@@ -502,7 +638,8 @@ fn contains(result: []const u8, expected: []const u8) !void {
 fn confirmation_id(result: []const u8) ![]const u8 {
     const marker = "confirmation_id=";
     const index = std.mem.indexOf(u8, result, marker) orelse return error.MissingConfirmationID;
-    const id = std.mem.trimEnd(u8, result[index + marker.len ..], "\n");
+    const tail = result[index + marker.len ..];
+    const id = tail[0 .. std.mem.indexOfScalar(u8, tail, '\n') orelse tail.len];
     try testing.expectEqual(36, id.len);
     try testing.expectEqual('4', id[14]);
     try testing.expect(std.mem.indexOfScalar(u8, "89ab", id[19]) != null);
