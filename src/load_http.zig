@@ -35,6 +35,22 @@ pub const Reply = struct {
     retry_after: ?[]const u8 = null,
 };
 
+pub const ProvidedReply = struct {
+    delay_ns: u64,
+    outcome: Outcome,
+    length: usize = 0,
+    /// Borrow these bytes until dispatch returns.
+    retry_after: ?[]const u8 = null,
+};
+
+pub const ReplyProvider = struct {
+    context: *anyopaque,
+    /// Write the reply into request.response and return its metadata. The request
+    /// is borrowed for this call only. An error rejects dispatch without effects.
+    /// Use a failure outcome when effects may already have occurred.
+    provide: *const fn (*anyopaque, *const Request, Time) anyerror!ProvidedReply,
+};
+
 pub const Completion = struct {
     handle: Handle,
     dispatched: Time,
@@ -78,6 +94,19 @@ const Slot = struct {
     result: Completion = undefined,
     reply: ?*const Reply = null,
     stop: Io.Event = .unset,
+
+    fn set_scripted_result(slot: *Slot, reply: ProvidedReply) void {
+        slot.result.outcome = reply.outcome;
+        if (reply.retry_after) |value| slot.result.set_retry(value) catch |err| {
+            slot.result.fail(err);
+            return;
+        };
+        if (reply.length > slot.request.response.len) {
+            slot.result.fail(error.ResponseTooLarge);
+        } else if (reply.outcome == .status) {
+            slot.result.length = reply.length;
+        }
+    }
 };
 
 const Live = struct {
@@ -95,6 +124,7 @@ pub const Backend = struct {
     closed: ?Time = null,
     virtual: Time = 0,
     script: []const Reply = &.{},
+    provider: ?ReplyProvider = null,
     live: ?Live = null,
 
     const Submission = union(enum) {
@@ -115,6 +145,17 @@ pub const Backend = struct {
     pub fn scripted(allocator: std.mem.Allocator, capacity: usize, script: []const Reply) !Backend {
         var backend = try init(allocator, capacity);
         backend.script = script;
+        return backend;
+    }
+
+    /// Borrow the provider's context until deinit. Calls run on the simulation owner.
+    pub fn scripted_provider(
+        allocator: std.mem.Allocator,
+        capacity: usize,
+        provider: ReplyProvider,
+    ) !Backend {
+        var backend = try init(allocator, capacity);
+        backend.provider = provider;
         return backend;
     }
 
@@ -211,15 +252,28 @@ pub const Backend = struct {
         if (b.live) |*l| {
             try l.tasks.concurrent(l.client.io, supervise, .{ b, slot });
         } else {
-            if (b.script.len == 0 or !b.script[0].expected.matches(&request.attempt))
-                return error.UnexpectedRequest;
-            slot.reply = &b.script[0];
-            if (start < deadline) slot.result.http_started = start;
-            slot.result.finished = @max(start, @min(deadline, start +| b.script[0].delay_ns));
-            b.script = b.script[1..];
+            try b.dispatch_scripted(slot, start);
         }
         b.last = handle;
         return .{ .accepted = .{ .handle = handle, .dispatched = start } };
+    }
+
+    fn dispatch_scripted(b: *Backend, slot: *Slot, start: Time) !void {
+        const deadline = slot.deadline;
+        if (start < deadline) slot.result.http_started = start;
+        if (b.provider) |provider| {
+            if (start >= deadline) return;
+            const reply = try provider.provide(provider.context, &slot.request, start);
+            slot.result.finished = @min(deadline, start +| reply.delay_ns);
+            if (slot.result.finished < deadline) slot.set_scripted_result(reply);
+            return;
+        }
+
+        if (b.script.len == 0 or !b.script[0].expected.matches(&slot.request.attempt))
+            return error.UnexpectedRequest;
+        slot.reply = &b.script[0];
+        slot.result.finished = @max(start, @min(deadline, start +| b.script[0].delay_ns));
+        b.script = b.script[1..];
     }
 
     pub fn close(b: *Backend) void {
@@ -234,6 +288,7 @@ pub const Backend = struct {
             } else if (s.result.finished > b.virtual) {
                 s.result.finished = b.virtual;
                 s.result.fail(error.Canceled);
+                s.result.retry_len = null;
                 s.state = .ready;
             }
         }
@@ -288,17 +343,16 @@ pub const Backend = struct {
         if (s.state == .ready) return collect(s);
         s.state = .ready;
         if (b.virtual >= s.deadline) return collect(s);
-        const reply = s.reply.?;
-        s.result.outcome = reply.outcome;
-        if (reply.retry_after) |value| s.result.set_retry(value) catch |err| {
-            s.result.fail(err);
-            return collect(s);
-        };
-        if (reply.body.len > s.request.response.len) {
-            s.result.fail(error.ResponseTooLarge);
-        } else if (reply.outcome == .status) {
-            @memcpy(s.request.response[0..reply.body.len], reply.body);
-            s.result.length = reply.body.len;
+        if (s.reply) |reply| {
+            s.set_scripted_result(.{
+                .delay_ns = reply.delay_ns,
+                .outcome = reply.outcome,
+                .length = reply.body.len,
+                .retry_after = reply.retry_after,
+            });
+            if (s.result.outcome == .status) {
+                @memcpy(s.request.response[0..s.result.length], reply.body);
+            }
         }
         return collect(s);
     }

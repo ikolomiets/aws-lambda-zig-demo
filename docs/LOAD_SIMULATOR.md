@@ -8,10 +8,10 @@ thousands of participants can share a small connection pool.
 ## Implementation status
 
 The [HTTP module](../src/load_http.zig) and
-[`PendingOperation`](../src/load_operation.zig) drive a
-[single Seat Reservation visit](#proposed-seat-reservation-scenario) in the
-offline tests. Shared virtual inventory, statistical reports and the simulator
-CLI remain to be built.
+[`PendingOperation`](../src/load_operation.zig) drive
+[concurrent Seat Reservation visits](#proposed-seat-reservation-scenario)
+against shared virtual inventory in the offline tests. Statistical reports and
+the simulator CLI remain to be built.
 
 ### What is implemented today
 
@@ -21,22 +21,20 @@ CLI remain to be built.
 | [Random streams](#deterministic-random-behavior) | Reproduce participant choices, think times and jitter independently from a seed. |
 | [Scheduler](#running-a-profile) | Drive open or closed workloads with timers, per-route rates and bursts, and [timed load profiles](#dynamic-load). |
 | [Operations API lifecycle](#operations-api-lifecycle) | Submit, validate and poll an Operation at a fixed interval with optional jitter. Back off on transient failures and support bounded recovery after an uncertain POST. |
-| [Seat Reservation visit](../src/seat_simulator.zig) | Run one fixed party and class through Event details, availability, Reserve and Confirm using an exact-request script. |
+| [Seat Reservation visit](../src/seat_simulator.zig) | Run fixed parties through Event details, availability, Reserve and Confirm using exact-request scripts or shared virtual inventory. |
 | [Timings and counters](#built-in-timings-and-counters) | Track admission delay, HTTP latency, queue depth, slot use, completions and failures. |
 | [Tests](#validation) | Exercise scripted Operation lifecycles and loopback HTTP and HTTPS. A virtual-time test drives 10,000 participants through seven slots with one GET each. |
 
 ### Remaining work
 
-**Next milestone.** Share stateful virtual inventory across concurrent
-eventgoers. Exercise contention, hold expiry and immutable responses to
-matching retries.
+**Next milestone.** Run a configurable offline simulation from the terminal.
 
 The following order builds from that first visit to a measurable workload.
 
 | Order | Component | Work remaining |
 |---|---|---|
 | 1 | [Eventgoer state machine](#shopping-decisions) | Add configurable browsing, seat selection, think times and decisions to reserve, confirm or leave. |
-| 2 | [Seat Reservation scenario](#proposed-seat-reservation-scenario) | Run concurrent visits against a stateful virtual Operations peer and manage live credentials. |
+| 2 | [Seat Reservation scenario](#proposed-seat-reservation-scenario) | Configure the virtual peer for CLI workloads and manage live credentials. |
 | 3 | [Reservation recovery policy](#reservation-specific-recovery-deadline) | Supply the existing recovery mechanism with the hold duration and the Seat Sale Window cutoff. |
 | 4 | [Workload controls](#size-the-workload-first) | Limit pending and unresolved Operations and enforce a total request budget that includes retries, polls and drain. |
 | 5 | [Statistical reporting](#proposed-experiment-report) | Produce per-user summaries, histograms, percentiles, conversion rates and business outcomes by command and visit. |
@@ -142,11 +140,11 @@ a fresh Operation UUID and the saved `reservation_id`.
 
 ## Asynchronous interface
 
-The [`Backend`](../src/load_http.zig#L91) exposes these operations to its caller.
+The [`Backend`](../src/load_http.zig#L120) exposes these operations to its caller.
 
 | Method | Purpose |
 |---|---|
-| [`prepare(url, options)`](../src/load_http.zig#L144) | Resolve and probe a live origin and optionally warm the connection pool. |
+| [`prepare(url, options)`](../src/load_http.zig#L185) | Resolve and probe a live origin and optionally warm the connection pool. |
 | `now()` | Obtain the current monotonic time in nanoseconds. |
 | `trySubmit(request, deadline)` | Attempt to start one HTTP exchange. |
 | `next(wake_at)` | Collect a completion or wait until the next scheduled event. |
@@ -232,7 +230,7 @@ if (try backend.next(next_wake)) |completion| {
 }
 ```
 
-A [`Completion`](../src/load_http.zig#L38) contains the unique request handle,
+A [`Completion`](../src/load_http.zig#L54) contains the unique request handle,
 HTTP status or transport error, response body length, optional `Retry-After`
 header and monotonic timestamps. It owns up to 64 bytes of raw `Retry-After`.
 Longer values fail the attempt with `error.RetryAfterTooLong`.
@@ -248,7 +246,7 @@ itself may still be pending.
 
 ### Slot and buffer ownership
 
-A [slot](../src/load_http.zig#L74) holds one request, its deadline, a
+A [slot](../src/load_http.zig#L90) holds one request, its deadline, a
 cancellation event and the eventual completion.
 
 ```text
@@ -270,12 +268,12 @@ The live backend uses a shared [Zig HTTP client][http] on `std.Io.Threaded`.
 It sets the idle connection limit (`connection_pool.free_size`) to the slot
 count. Slots bound active attempts separately.
 
-1. [`supervise()`](../src/load_http.zig#L310) calls
-   [`run()`](../src/load_http.zig#L331) to start an HTTP worker and wait for
+1. [`supervise()`](../src/load_http.zig#L364) calls
+   [`run()`](../src/load_http.zig#L385) to start an HTTP worker and wait for
    completion, deadline or cancellation.
-2. [`exchange()`](../src/load_http.zig#L348) acquires a connection and
+2. [`exchange()`](../src/load_http.zig#L402) acquires a connection and
    rechecks cancellation and the deadline before sending. It calls
-   [`read_response()`](../src/load_http.zig#L393) and timestamps the outcome
+   [`read_response()`](../src/load_http.zig#L447) and timestamps the outcome
    before connection teardown.
 3. After joining the worker, the supervisor compares the finish time with
    the earlier of shutdown and the attempt deadline. A reply must finish
@@ -394,7 +392,7 @@ slots and route tokens.
 
 ## Scripted HTTP
 
-The [scripted backend](../src/load_http.zig#L115) operates without sockets and
+The [scripted backend](../src/load_http.zig#L145) operates without sockets and
 uses virtual time. The caller supplies expected requests and corresponding
 responses. Keep the script and all referenced bytes alive through `deinit()`.
 
@@ -426,6 +424,13 @@ order, including method, URL, body and ordered headers. A mismatch or an
 exhausted script returns `error.UnexpectedRequest`. The backend simulates
 each completion independently according to its delay and deadline.
 
+`Backend.scripted_provider` calls an optional reply provider synchronously when
+an eligible request gets a slot. It passes the virtual dispatch time and the
+request's exclusive response buffer. The provider writes the body into that
+buffer and returns the outcome, length and response delay. The backend still
+collects completions by scheduled time and handle. A deadline or cancellation
+can discard delivery after the provider has applied an effect.
+
 ### Virtual time example
 
 Imagine two users submitting requests simultaneously.
@@ -441,14 +446,14 @@ Imagine two users submitting requests simultaneously.
 The simulator advances directly between these timestamps. It can simulate
 500 milliseconds without waiting that long in real time.
 
-[`advance()`](../src/load_http.zig#L279) chooses the earliest scheduled
+[`advance()`](../src/load_http.zig#L334) chooses the earliest scheduled
 response, request deadline or scheduler wake time. Equal-time completions
 follow submission order. This makes failures reproducible and allows tests
 to cover long scenarios quickly.
 
 ### Deterministic random behavior
 
-The module also provides [`Streams`](../src/load_http.zig#L436).
+The module also provides [`Streams`](../src/load_http.zig#L490).
 
 ```zig
 var streams = http.Streams.init(run_seed, user_id);
@@ -473,7 +478,7 @@ independently of these reproducible random streams.
 
 ## Scheduler
 
-The [scheduler](../src/load_http.zig#L454) runs one profile on an idle backend.
+The [scheduler](../src/load_http.zig#L508) runs one profile on an idle backend.
 It delivers one event at a time to the scenario, which owns the mutable state
 for each participant. HTTP workers never modify those records.
 
@@ -797,6 +802,29 @@ It saves the validated reservation UUID and confirms the full hold.
 Insufficient inventory, invalid Results, failure Results and unresolved
 delivery stop the visit. The [Seat Reservation reference](SEAT_RESERVATION.md#commands)
 owns command and Result shapes.
+
+### Virtual inventory
+
+The [virtual Operations peer](../src/seat_simulator_peer.zig) serves the four
+visit commands from configured Seat Events for one Operation Tenant. Requests
+sharing a dispatch time execute in acceptance order. Availability is captured
+at dispatch. Reserve deducts the full quantity from its Seat Class or records
+`insufficient_seats`. At the hold deadline the peer restores abandoned
+capacity before serving the next request. Confirm keeps the entire hold
+consumed. A confirmation of an expired hold during the sale returns
+`reservation_expired`.
+
+The peer uses the supplied epoch for the Seat Sale Window and the virtual clock
+for hold expiry and Result visibility. The reply delay and the terminal
+visibility delay are independent. Each reply shows the Operation state at its
+dispatch time, so an in-flight `SUBMITTED` reply can arrive after the Result
+becomes visible. Matching submissions and queries keep the original identity
+and terminal Result. A conflicting submission receives HTTP `409`.
+
+The peer keeps one compact record per accepted Operation up to its configured
+limit. Availability records store one count per Seat Class. HTTP response
+buffers are allocated per slot. The fixture retains Operation records for the
+run, including initial availability observations and expired holds.
 
 ### Identity and setup
 
@@ -1133,7 +1161,7 @@ root with the pinned packages provisioned in `zig-pkg`.
 | Command | Evidence |
 |---|---|
 | `zig build test-load-operation --system zig-pkg` | [Scripted lifecycle tests](../tests/load_operation.zig) cover identity checks, admission, polling, throttling and recovery limits. |
-| `zig build test-seat-simulator --system zig-pkg` | [Scripted visit tests](../tests/seat_simulator.zig) cover exact POST bodies and GET URLs, current Results, polling, failed visits and shutdown. |
+| `zig build test-seat-simulator --system zig-pkg` | [Exact-request tests](../tests/seat_simulator.zig) cover the four commands, Results, polling and shutdown. [Virtual peer tests](../tests/seat_simulator_peer.zig) cover concurrent visits, contention, expiry, replay and response ownership. |
 | `zig build test --system zig-pkg` | The aggregate offline suite includes both scripted suites and the [backend and scheduler tests](../tests/load_http.zig), including rate ramps, missed arrivals, deadlines and shutdown. |
 | `zig build test-runtime --system zig-pkg` | The [runtime suite](agents/local-checks.md#runtime-integration-checks) includes [loopback HTTP and HTTPS tests](../tests/load_http_runtime.zig) for connection reuse, verification, address failover, refresh, framing and cancellation. It needs loopback socket access and OpenSSL 3 or 4. |
 

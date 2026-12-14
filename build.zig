@@ -1346,22 +1346,25 @@ pub fn build(b: *std.Build) void {
             .{ .name = "seat_reservation", .module = host_seat_reservation },
         },
     });
-    const seat_simulator_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .target = b.graph.host,
-        .optimize = .safe,
-        .root_source_file = b.path("tests/seat_simulator.zig"),
-        .imports = &.{
-            .{ .name = "load_http", .module = load_http },
-            .{ .name = "seat_reservation", .module = host_seat_reservation },
-            .{ .name = "seat_simulator", .module = seat_simulator },
-        },
-    }) });
-    const run_seat_simulator_tests = b.addRunArtifact(seat_simulator_tests);
     const seat_simulator_test_step = b.step(
         "test-seat-simulator",
         "Run scripted Seat Reservation visits",
     );
-    seat_simulator_test_step.dependOn(&run_seat_simulator_tests.step);
+    for ([_][]const u8{ "tests/seat_simulator.zig", "tests/seat_simulator_peer.zig" }) |source| {
+        const suite = b.addTest(.{ .root_module = b.createModule(.{
+            .target = b.graph.host,
+            .optimize = .safe,
+            .root_source_file = b.path(source),
+            .imports = &.{
+                .{ .name = "load_http", .module = load_http },
+                .{ .name = "operation", .module = host_operation },
+                .{ .name = "seat_reservation", .module = host_seat_reservation },
+                .{ .name = "seat_simulator", .module = seat_simulator },
+            },
+        }) });
+        const run = b.addRunArtifact(suite);
+        seat_simulator_test_step.dependOn(&run.step);
+    }
     test_step.dependOn(seat_simulator_test_step);
     test_step.dependOn(&run_log_tests.step);
     test_step.dependOn(&run_seat_metrics_tests.step);

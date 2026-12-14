@@ -7,6 +7,8 @@ const seat = @import("seat_reservation");
 const assert = std.debug.assert;
 const Scheduler = http.Scheduler;
 
+pub const VirtualOperations = @import("seat_simulator_peer.zig").VirtualOperations;
+
 pub const Visit = struct {
     options: Options,
     arena: std.heap.ArenaAllocator,
