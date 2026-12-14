@@ -888,7 +888,8 @@ The host-native `seat-simulator` CLI runs phased open and closed Seat Reservatio
 workloads offline. Build it with `zig build build-seat-simulator --system zig-pkg` and
 run `zig-out/bin/seat-simulator`. The [simulator guide](docs/LOAD_SIMULATOR.md#run-settings-and-shutdown)
 shows how to configure warm-up, participant capacity, HTTP slots, route budgets,
-Eventgoer decisions, fixture inventory and Operation timing.
+Eventgoer decisions, fixture inventory and Operation timing. Each run writes
+[private settings and recovery files](docs/LOAD_SIMULATOR.md#private-run-files).
 
 ## Development and Validation
 

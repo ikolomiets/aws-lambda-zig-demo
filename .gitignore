@@ -8,3 +8,6 @@ zig-pkg/
 .DS_Store
 .scratch
 /.cloudflare/
+
+# Seat simulator run directories
+run-*/

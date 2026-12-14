@@ -22,7 +22,7 @@ runs configurable open and closed workloads offline.
 | [Scheduler](#running-a-profile) | Drive open or closed workloads with timers, per-route rates and bursts, and [timed load profiles](#dynamic-load). |
 | [Operations API lifecycle](#operations-api-lifecycle) | Submit, validate and poll an Operation at a fixed interval with optional jitter. Back off on transient failures and support bounded recovery after an uncertain POST. |
 | [Seat Reservation Visit](../src/seat_simulator.zig) | Choose an allowlisted Seat Event, Party Size and Seat Class, then decide whether to refresh Seat Availability, reserve seats, confirm a Seat Reservation or leave. Use exact-request scripts or shared virtual inventory, with [query-first Reserve recovery](#reservation-specific-recovery-deadline). |
-| [Seat simulator CLI](#run-settings-and-shutdown) | Validate a [workload plan](#plan-and-preflight), observe starting inventory, and run [phased open or closed workloads](#workload-profile) with warm-up, workload limits, GET-only drain, configurable Eventgoer decisions, shared inventory, Operation policy and deterministic [scripted faults](#reproduce-a-lost-reserve-reply). |
+| [Seat simulator CLI](#run-settings-and-shutdown) | Validate a [workload plan](#plan-and-preflight), observe starting inventory, and run [phased open or closed workloads](#workload-profile) with warm-up, workload limits, GET-only drain, [private run files](#private-run-files), configurable Eventgoer decisions, shared inventory, Operation policy and deterministic [scripted faults](#reproduce-a-lost-reserve-reply). |
 | [Timings and counters](#built-in-timings-and-counters) | Track admission delay, HTTP latency, queue depth, slot use, completions and failures. |
 | [Tests](#validation) | Exercise scripted Operation lifecycles and loopback HTTP and HTTPS. A virtual-time test drives 10,000 participants through seven slots with one GET each. |
 
@@ -819,7 +819,7 @@ and the [Seat Reservation command shapes](SEAT_RESERVATION.md#commands).
 
 ### Virtual inventory
 
-The [virtual Operations peer](../src/seat_simulator_peer.zig) serves discovery,
+The [virtual Operations peer](../src/seat_simulator.zig) serves discovery,
 details, availability, Reserve and Confirm for one Operation Tenant. Its listing
 uses the [public ordering and Result limits](SEAT_RESERVATION.md#event-listing-workflow). Requests
 sharing a dispatch time execute in acceptance order. The peer observes Seat
@@ -1134,6 +1134,39 @@ sum must fit in 64 bits. The available and reserved decision weights may all
 be zero to leave at that step. A delay takes one duration or an inclusive
 `MIN..MAX` range, such as `200ms..1s`. Use a unit on each endpoint.
 
+#### Private run files
+
+Every run creates a fresh owner-only directory in the current working directory
+before preflight sends its first request. Use `--output-dir PATH` to set the
+parent. The `run_directory` line on stdout contains the absolute path as a
+JSON string. Run directories have mode `0700` and files have mode `0600`.
+`--help` and `--plan` create no run files.
+
+- `settings.json` records schema version 3, the effective workload and
+  Operation controls, fixture settings, seed, participant offset and Zig version.
+  The `started_at_unix_ms` field records the wall-clock run start in Unix
+  milliseconds. The CLI replaces the snapshot after preflight with the observed
+  Reservation Time Limits, Seat Sale Windows and Seat Availability. If Event
+  details succeed and availability is unverified, the availability fields
+  are `null`. The snapshot also records counters and inventory observed at
+  the end of warm-up when that boundary is reached.
+- `recovery.jsonl` contains at most one record per Operation UUID. Each line
+  includes the non-secret credential reference, participant ID and Visit
+  number when applicable, and the start, first POST and recording timestamps
+  in nanoseconds from the run's virtual clock origin. Decode
+  `original_input_base64` to recover the exact original submission bytes.
+  `delivery_unresolved` means the lifecycle ended without a usable terminal
+  observation of publication or completion. `invalid_result` means the CLI
+  verified the terminal Operation's identity and could not use its Result.
+  Queued Operations that never reached dispatch have no recovery entry.
+
+The simulator synchronizes a recovery line before releasing its original
+submission. A directory, write or synchronization failure returns a failure
+status and stops further dispatch. A failed append can leave a partial final
+line. The files exclude authentication headers, credential values, raw
+environment values and response bodies. The CLI never reads recovery files
+to resubmit an Operation.
+
 #### Plan and preflight
 
 Add `--plan` to validate settings and print the normalized workload without
@@ -1167,8 +1200,8 @@ capacity. A future sale can pass preflight. Visits start their profile clock
 after setup, read fresh Event details and apply UTC sale cutoffs when acting.
 Failed, unresolved and unauthorized setup ends the invocation before warm-up.
 The scripted CLI reports the failed command and reason. When the Result is
-unusable or delivery is unresolved, it prints `preflight_recovery` with the
-Operation identity and original request.
+unusable or delivery is unresolved, it saves the Operation identity and
+original input in [the run's recovery file](#private-run-files).
 
 #### Workload profile
 
@@ -1458,7 +1491,7 @@ root with the pinned packages provisioned in `zig-pkg`.
 |---|---|
 | `zig build test-load-operation --system zig-pkg` | [Scripted lifecycle tests](../tests/load_operation.zig) cover identity checks, admission, polling, throttling and recovery limits. |
 | `zig build build-seat-simulator --system zig-pkg` | Install the host executable at `zig-out/bin/seat-simulator`. |
-| `zig build test-seat-simulator --system zig-pkg` | [Exact-request tests](../tests/seat_simulator.zig) cover discovery, fresh refreshes, class switches, timed decisions, repeat visits, limits, Result validation, Reserve recovery and shutdown. [Virtual peer tests](../tests/seat_simulator_peer.zig) cover listing limits, concurrent visits, contention, expiry and replay after a lost Reserve reply. [CLI tests](../tests/seat_simulator_cli.zig) cover deterministic runs, fixture configuration, Visit Policy, open and closed admission, slot and route limits, and warm-up counters and inventory. |
+| `zig build test-seat-simulator --system zig-pkg` | [Exact-request and virtual peer tests](../tests/seat_simulator.zig) cover discovery, fresh refreshes, class switches, timed decisions, repeat visits, limits, Result validation, Reserve recovery and shutdown, plus listing limits, concurrent visits, contention, expiry and replay after a lost Reserve reply. [CLI tests](../tests/seat_simulator_cli.zig) cover deterministic runs, fixture configuration, Visit Policy, open and closed admission, slot and route limits, and warm-up counters and inventory. |
 | `zig build test --system zig-pkg` | The aggregate offline suite includes the scripted suites and the [backend and scheduler tests](../tests/load_http.zig), including rate ramps, missed arrivals, deadlines and shutdown. |
 | `zig build test-runtime --system zig-pkg` | The [runtime suite](agents/local-checks.md#runtime-integration-checks) includes [loopback HTTP and HTTPS tests](../tests/load_http_runtime.zig) for connection reuse, verification, address failover, refresh, framing and cancellation. It needs loopback socket access and OpenSSL 3 or 4. |
 

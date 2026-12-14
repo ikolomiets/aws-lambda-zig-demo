@@ -6,12 +6,348 @@ const testing = std.testing;
 
 const first_event = "00000000-0000-0000-0000-00000000000b";
 const second_event = "00000000-0000-0000-0000-00000000000a";
+const sentinel_token = "v4.public.sentinel-token-for-artifact-redaction";
+const fixture_start_unix_ms = 1_788_000_123_456;
+
+test "run files are private and settings preserve observed inventory and warm-up" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const parent = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
+    var first: SetupPeer = .{ .mode = .ready };
+    var output_buffer: [4096]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&output_buffer);
+    const args = [_][]const u8{
+        "--output-dir",   parent,              "--event-id", first_event,         "--seed", "42", "--user-id-offset", "5",
+        "--warmup-phase", "1s,0,10,20,50,100", "--phase",    "1s,0,10,20,50,100",
+    };
+    var vtable = testing.io.vtable.*;
+    vtable.now = settings_clock_now;
+    const io: std.Io = .{ .vtable = &vtable, .userdata = testing.io.userdata };
+    try cli.run_with_peer(io, allocator, &args, &writer, first.provider());
+    const first_path = try run_path(allocator, writer.buffered());
+    var run_dir = try std.Io.Dir.openDirAbsolute(testing.io, first_path, .{});
+    defer run_dir.close(testing.io);
+    try testing.expectEqual(0o700, (try run_dir.stat(testing.io)).permissions.toMode() & 0o777);
+    for ([_][]const u8{ "settings.json", "recovery.jsonl" }) |name| {
+        const stat = try run_dir.statFile(testing.io, name, .{ .follow_symlinks = false });
+        try testing.expectEqual(.file, stat.kind);
+        try testing.expectEqual(0o600, stat.permissions.toMode() & 0o777);
+    }
+    var second: SetupPeer = .{ .mode = .ready };
+    writer = .fixed(&output_buffer);
+    try cli.run_with_peer(testing.io, allocator, &args, &writer, second.provider());
+    try testing.expect(!std.mem.eql(u8, first_path, try run_path(allocator, writer.buffered())));
+    try testing.expectEqual(2, first.calls);
+    try testing.expectEqual(2, second.calls);
+    const settings = try read_run_file(allocator, run_dir, "settings.json");
+    const value = try parse_json(allocator, settings);
+    try testing.expectEqual(3, value.object.get("version").?.integer);
+    try testing.expectEqual(42, value.object.get("seed").?.integer);
+    try testing.expectEqual(5, value.object.get("participant_offset").?.integer);
+    try testing.expectEqual(fixture_start_unix_ms, value.object.get("started_at_unix_ms").?.integer);
+    try testing.expect(value.object.get("zig_version").?.string.len > 0);
+    try testing.expect(!value.object.contains("source_revision"));
+    try testing.expectEqual(1, value.object.get("max_pending").?.integer);
+    try testing.expectEqual(3, value.object.get("phases").?.array.items.len);
+    const initial = value.object.get("starting_inventory").?.array.items[0].object;
+    try testing.expectEqual(30, initial.get("timeout_seconds").?.integer);
+    try testing.expectEqual(1_800_000_000, initial.get("sale_window").?.object.get("ends_at").?.integer);
+    try testing.expectEqual(2, initial.get("classes").?.array.items[0].object.get("available").?.integer);
+    const warmup = value.object.get("warmup").?.object;
+    try testing.expectEqual(std.time.ns_per_s, warmup.get("at_ns").?.integer);
+    try testing.expectEqual(0, warmup.get("totals").?.object.get("arrivals").?.integer);
+    try testing.expectEqualStrings("", try read_run_file(allocator, run_dir, "recovery.jsonl"));
+    try expect_redacted(settings);
+}
+
+fn settings_clock_now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+    if (clock == .real) return .fromNanoseconds(fixture_start_unix_ms * std.time.ns_per_ms);
+    return testing.io.vtable.now(userdata, clock);
+}
+
+test "preflight recovery preserves exact input and classifies unusable terminal Results" {
+    const modes = [_]SetupPeer.Mode{ .wrong_total, .wrong_event, .invalid_result, .unresolved };
+    for (modes) |mode| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        const parent = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
+        var peer: SetupPeer = .{ .mode = mode };
+        var buffer: [4096]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buffer);
+        try testing.expectError(error.PreflightFailed, cli.run_with_peer(
+            testing.io,
+            allocator,
+            &.{ "--output-dir", parent, "--event-id", first_event, "--max-attempts", "2" },
+            &writer,
+            peer.provider(),
+        ));
+        const path = try run_path(allocator, writer.buffered());
+        const run_dir = try std.Io.Dir.openDirAbsolute(testing.io, path, .{});
+        defer run_dir.close(testing.io);
+        const line = try read_run_file(allocator, run_dir, "recovery.jsonl");
+        const record = try assert_recovery(allocator, line, &peer);
+        try testing.expect(record.object.get("participant_id").? == .null);
+        try testing.expect(record.object.get("visit").? == .null);
+        try testing.expectEqualStrings(
+            if (mode == .unresolved) "delivery_unresolved" else "invalid_result",
+            record.object.get("disposition").?.string,
+        );
+        try expect_redacted(writer.buffered());
+        try expect_redacted(line);
+        try testing.expect(std.mem.indexOf(u8, writer.buffered(), "request=") == null);
+        if (mode == .wrong_total) {
+            const settings = try parse_json(allocator, try read_run_file(allocator, run_dir, "settings.json"));
+            const event = settings.object.get("starting_inventory").?.array.items[0].object;
+            try testing.expectEqual(30, event.get("timeout_seconds").?.integer);
+            try testing.expect(event.get("classes").?.array.items[0].object.get("available").? == .null);
+        }
+    }
+}
+
+test "shutdown records the cancelled Visit POST once and skips the queued Visit" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const parent = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
+    var peer: SetupPeer = .{ .mode = .cancel_visit };
+    var buffer: [4096]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try cli.run_with_peer(testing.io, allocator, &.{
+        "--output-dir",     parent, "--event-id", first_event, "--entry-weights", "0,1",
+        "--user-id-offset", "50",   "--capacity", "2",         "--phase",         "1ns,2,10,20,50,100",
+        "--drain",          "0ns",
+    }, &writer, peer.provider());
+    try testing.expectEqual(3, peer.calls);
+    try contains(writer.buffered(), "attempts=3 unresolved=1");
+    const path = try run_path(allocator, writer.buffered());
+    const run_dir = try std.Io.Dir.openDirAbsolute(testing.io, path, .{});
+    defer run_dir.close(testing.io);
+    const line = try read_run_file(allocator, run_dir, "recovery.jsonl");
+    const record = try assert_recovery(allocator, line, &peer);
+    try testing.expectEqual(50, record.object.get("participant_id").?.integer);
+    try testing.expectEqual(1, record.object.get("visit").?.integer);
+    try testing.expectEqualStrings("delivery_unresolved", record.object.get("disposition").?.string);
+    try testing.expectEqualStrings("shutdown", record.object.get("reason").?.string);
+}
+
+test "run directory collision preserves the existing directory and chooses another" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const parent = path_buffer[0..try tmp.dir.realPath(testing.io, &path_buffer)];
+    const existing = "run-00000000000000000000000000000000";
+    try tmp.dir.createDir(testing.io, existing, .fromMode(0o700));
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = existing ++ "/settings.json", .data = "previous" });
+    var vtable = testing.io.vtable.*;
+    vtable.random = run_directory_random;
+    fixture_random_calls = 0;
+    const io: std.Io = .{ .vtable = &vtable, .userdata = testing.io.userdata };
+    var peer: SetupPeer = .{ .mode = .ready };
+    var buffer: [4096]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try cli.run_with_peer(io, testing.allocator, &.{
+        "--output-dir", parent, "--event-id", first_event, "--phase", "1s,0,10,20,50,100",
+    }, &writer, peer.provider());
+    try contains(writer.buffered(), "run-01010101010101010101010101010101");
+    const previous = try read_run_file(testing.allocator, tmp.dir, existing ++ "/settings.json");
+    defer testing.allocator.free(previous);
+    try testing.expectEqualStrings("previous", previous);
+}
+
+test "scheduler error preserves a dispatched POST before releasing its Visit" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const parent = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
+    var peer: SetupPeer = .{ .mode = .abort_visit };
+    var buffer: [4096]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try testing.expectError(error.FixtureDispatchFailed, cli.run_with_peer(testing.io, allocator, &.{
+        "--output-dir", parent, "--event-id", first_event, "--entry-weights", "0,1",
+        "--capacity",   "2",    "--slots",    "2",         "--phase",         "1s,2,10,20,50,100",
+    }, &writer, peer.provider()));
+    try testing.expectEqual(4, peer.calls);
+    const path = try run_path(allocator, writer.buffered());
+    const dir = try std.Io.Dir.openDirAbsolute(testing.io, path, .{});
+    defer dir.close(testing.io);
+    const line = try read_run_file(allocator, dir, "recovery.jsonl");
+    const record = try assert_recovery(allocator, line, &peer);
+    try testing.expectEqual(0, record.object.get("participant_id").?.integer);
+    try testing.expectEqualStrings("FixtureDispatchFailed", record.object.get("reason").?.string);
+}
+
+test "run-file failures surface and stop request dispatch" {
+    const cases = [_]struct { fault: FileFault, mode: SetupPeer.Mode, calls: u32, err: anyerror }{
+        .{ .fault = .directory, .mode = .fail_on_contact, .calls = 0, .err = error.AccessDenied },
+        .{ .fault = .create, .mode = .fail_on_contact, .calls = 0, .err = error.AccessDenied },
+        .{ .fault = .write, .mode = .bad_visit, .calls = 3, .err = error.NoSpaceLeft },
+        .{ .fault = .sync, .mode = .ready, .calls = 2, .err = error.InputOutput },
+        .{ .fault = .sync_record, .mode = .bad_visit, .calls = 3, .err = error.InputOutput },
+    };
+    for (cases) |case| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        const parent = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
+        var buffer: [4096]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buffer);
+        var vtable = testing.io.vtable.*;
+        vtable.dirCreateDir = fixture_create_dir;
+        vtable.dirCreateFile = fixture_create_file;
+        vtable.fileSync = fixture_sync;
+        vtable.operate = fixture_operate;
+        file_fault = case.fault;
+        recovery_handle = null;
+        recovery_syncs = 0;
+        const io: std.Io = .{ .vtable = &vtable, .userdata = testing.io.userdata };
+        var peer: SetupPeer = .{ .mode = case.mode };
+        const demand = if (case.mode == .bad_visit) "1s,2,10,20,50,100" else "1s,0,10,20,50,100";
+        try testing.expectError(case.err, cli.run_with_peer(io, allocator, &.{
+            "--output-dir", parent, "--event-id", first_event, "--entry-weights", "0,1",
+            "--capacity",   "2",    "--phase",    demand,
+        }, &writer, peer.provider()));
+        try testing.expectEqual(case.calls, peer.calls);
+        if (case.fault == .sync_record) {
+            const dir = try std.Io.Dir.openDirAbsolute(
+                testing.io,
+                try run_path(allocator, writer.buffered()),
+                .{},
+            );
+            defer dir.close(testing.io);
+            const line = try read_run_file(allocator, dir, "recovery.jsonl");
+            const record = try assert_recovery(allocator, line, &peer);
+            try testing.expectEqualStrings("invalid_result", record.object.get("disposition").?.string);
+        }
+    }
+}
+
+const FileFault = enum { directory, create, write, sync, sync_record };
+threadlocal var fixture_random_calls: u8 = 0;
+threadlocal var file_fault: FileFault = undefined;
+threadlocal var recovery_handle: ?std.Io.File.Handle = null;
+threadlocal var recovery_syncs: u8 = 0;
+
+fn run_directory_random(_: ?*anyopaque, bytes: []u8) void {
+    @memset(bytes, fixture_random_calls);
+    fixture_random_calls += 1;
+}
+
+fn fixture_create_dir(
+    userdata: ?*anyopaque,
+    dir: std.Io.Dir,
+    path: []const u8,
+    permissions: std.Io.Dir.Permissions,
+) std.Io.Dir.CreateDirError!void {
+    if (file_fault == .directory) return error.AccessDenied;
+    return testing.io.vtable.dirCreateDir(userdata, dir, path, permissions);
+}
+
+fn fixture_create_file(
+    userdata: ?*anyopaque,
+    dir: std.Io.Dir,
+    path: []const u8,
+    options: std.Io.Dir.CreateFileOptions,
+) std.Io.File.OpenError!std.Io.File {
+    const recovery = std.mem.eql(u8, path, "recovery.jsonl");
+    if (recovery and file_fault == .create) return error.AccessDenied;
+    const file = try testing.io.vtable.dirCreateFile(userdata, dir, path, options);
+    if (recovery) recovery_handle = file.handle;
+    return file;
+}
+
+fn fixture_sync(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
+    if (file.handle == recovery_handle) {
+        recovery_syncs += 1;
+        if (file_fault == .sync or (file_fault == .sync_record and recovery_syncs == 1))
+            return error.InputOutput;
+    }
+    return testing.io.vtable.fileSync(userdata, file);
+}
+
+fn fixture_operate(userdata: ?*anyopaque, op: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
+    if (file_fault == .write and op == .file_write_streaming) {
+        if (op.file_write_streaming.file.handle == recovery_handle)
+            return .{ .file_write_streaming = error.NoSpaceLeft };
+    }
+    return testing.io.vtable.operate(userdata, op);
+}
+
+fn assert_recovery(allocator: std.mem.Allocator, line: []const u8, peer: *const SetupPeer) !std.json.Value {
+    var lines = std.mem.splitScalar(u8, line, '\n');
+    const record = try parse_json(allocator, lines.next().?);
+    try testing.expectEqualStrings("", lines.next().?);
+    try testing.expect(lines.next() == null);
+    try testing.expectEqualStrings("scripted-owner", record.object.get("credential_ref").?.string);
+    const encoded = record.object.get("original_input_base64").?.string;
+    const decoder = std.base64.standard.Decoder;
+    const decoded = try allocator.alloc(u8, try decoder.calcSizeForSlice(encoded));
+    try decoder.decode(decoded, encoded);
+    try testing.expectEqualStrings(peer.last_post[0..peer.last_post_len], decoded);
+    try testing.expectEqualStrings(
+        (try parse_json(allocator, decoded)).object.get("id").?.string,
+        record.object.get("operation_id").?.string,
+    );
+    const dispatch = record.object.get("first_post_at_ns").?.integer;
+    try testing.expect(record.object.get("started_at_ns").?.integer <= dispatch);
+    try testing.expect(record.object.get("recorded_at_ns").?.integer >= dispatch);
+    return record;
+}
+
+fn run_path(allocator: std.mem.Allocator, output_text: []const u8) ![]const u8 {
+    var lines = std.mem.splitScalar(u8, output_text, '\n');
+    const marker = "run_directory=";
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, marker)) {
+            return (try parse_json(allocator, line[marker.len..])).string;
+        }
+    }
+    return error.MissingRunDirectory;
+}
+
+fn parse_json(allocator: std.mem.Allocator, bytes: []const u8) !std.json.Value {
+    return std.json.parseFromSliceLeaky(std.json.Value, allocator, bytes, .{ .allocate = .alloc_always });
+}
+
+fn read_run_file(allocator: std.mem.Allocator, dir: std.Io.Dir, name: []const u8) ![]const u8 {
+    return dir.readFileAlloc(testing.io, name, allocator, .limited(64 * 1024));
+}
+
+fn expect_redacted(bytes: []const u8) !void {
+    try testing.expect(std.mem.indexOf(u8, bytes, sentinel_token) == null);
+    try testing.expect(std.mem.indexOf(u8, bytes, "Authorization") == null);
+}
+
+test "help and plan leave the requested output parent empty" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = path_buffer[0..try tmp.dir.realPath(testing.io, &path_buffer)];
+    var buffer: [8192]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try cli.run(testing.io, testing.allocator, &.{"--help"}, &writer);
+    writer = .fixed(&buffer);
+    try cli.run(testing.io, testing.allocator, &.{ "--plan", "--output-dir", path }, &writer);
+    var entries = tmp.dir.iterate();
+    try testing.expect(try entries.next(testing.io) == null);
+}
 
 test "plan reports configured inventory without running preflight" {
     var buffer: [4096]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
     var peer: SetupPeer = .{ .mode = .fail_on_contact };
-    try cli.run_with_peer(testing.allocator, &.{
+    try run_with_test_peer(&.{
         "scripted", "--plan",            "--event-id",            first_event, "--capacity",     "100",
         "--phase",  "2s,100,100,20,1,1", "--observation-timeout", "2s",        "--max-attempts", "4",
     }, &writer, peer.provider());
@@ -39,7 +375,7 @@ test "preflight reports observed availability independently of planned capacity"
     var buffer: [4096]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
     var peer: SetupPeer = .{ .mode = .ready };
-    try cli.run_with_peer(testing.allocator, &.{
+    try run_with_test_peer(&.{
         "--event-id", first_event, "--phase", "1s,0,10,20,50,100",
     }, &writer, peer.provider());
     try testing.expectEqual(2, peer.calls);
@@ -59,16 +395,14 @@ test "preflight refuses invalid, unavailable and unauthorized Events before Visi
         var peer: SetupPeer = .{ .mode = case.mode };
         var buffer: [4096]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&buffer);
-        try testing.expectError(error.PreflightFailed, cli.run_with_peer(testing.allocator, &.{
+        try testing.expectError(error.PreflightFailed, run_with_test_peer(&.{
             "--event-id", first_event,
         }, &writer, peer.provider()));
         const result = writer.buffered();
         try testing.expectEqual(case.calls, peer.calls);
         try contains(result, case.reason);
         try testing.expect(std.mem.indexOf(u8, result, "outcome=") == null);
-        if (case.mode == .wrong_total or case.mode == .wrong_event) {
-            try contains(result, "disposition=invalid_result request={\"id\":");
-        }
+        try testing.expect(std.mem.indexOf(u8, result, "request=") == null);
     }
 }
 
@@ -99,7 +433,7 @@ test "preflight rejects impossible plans and contradictory options" {
         var args: [16][]const u8 = undefined;
         args[0] = "--plan";
         @memcpy(args[1..][0..case.args.len], case.args);
-        try testing.expectError(case.err, cli.run(testing.allocator, args[0 .. 1 + case.args.len], &writer));
+        try testing.expectError(case.err, run_test(args[0 .. 1 + case.args.len], &writer));
         try testing.expectEqual(0, writer.buffered().len);
     }
 }
@@ -107,7 +441,7 @@ test "preflight rejects impossible plans and contradictory options" {
 test "preflight exhaustion preserves the original request and never starts Visitors" {
     var buffer: [4096]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
-    try testing.expectError(error.PreflightFailed, cli.run(testing.allocator, &.{
+    try testing.expectError(error.PreflightFailed, run_test(&.{
         "--event-id", first_event,      "--max-attempts", "4", "--completion-delay", "1ns",
         "--fault",    "throttle-get:2",
     }, &writer));
@@ -115,8 +449,7 @@ test "preflight exhaustion preserves the original request and never starts Visit
     try contains(result, "preflight status=failed posts=2 gets=2 attempts=4 unresolved=1");
     try contains(result, "stop_reason=attempt_limit");
     try contains(result, "command=check_seats reason=shutdown");
-    try contains(result, "disposition=delivery_unresolved request={\"id\":");
-    try contains(result, "\"command\":\"check_seats\",\"event_id\":\"" ++ first_event ++ "\"");
+    try testing.expect(std.mem.indexOf(u8, result, "request=") == null);
     try testing.expect(std.mem.indexOf(u8, result, "outcome=") == null);
 
     const carried = try output(&.{
@@ -131,8 +464,23 @@ test "preflight exhaustion preserves the original request and never starts Visit
 const SetupPeer = struct {
     mode: Mode,
     calls: u32 = 0,
+    last_post: [1024]u8 = undefined,
+    last_post_len: usize = 0,
 
-    const Mode = enum { fail_on_contact, ready, creating, unknown, unauthorized, wrong_event, wrong_total };
+    const Mode = enum {
+        fail_on_contact,
+        ready,
+        creating,
+        unknown,
+        unauthorized,
+        wrong_event,
+        wrong_total,
+        invalid_result,
+        unresolved,
+        cancel_visit,
+        bad_visit,
+        abort_visit,
+    };
 
     fn provider(self: *SetupPeer) http.ReplyProvider {
         return .{ .context = self, .provide = provide };
@@ -142,24 +490,38 @@ const SetupPeer = struct {
         const self: *SetupPeer = @ptrCast(@alignCast(context));
         self.calls += 1;
         if (self.mode == .fail_on_contact) return error.PlanContactedPeer;
+        if (self.mode == .abort_visit and self.calls == 4) return error.FixtureDispatchFailed;
+        if (self.mode == .unresolved and self.calls > 1) {
+            try testing.expectEqual(.GET, request.attempt.method);
+            return .{ .delay_ns = 0, .outcome = .{ .status = 404 } };
+        }
         try testing.expectEqual(.POST, request.attempt.method);
+        self.last_post_len = request.attempt.body.len;
+        @memcpy(self.last_post[0..self.last_post_len], request.attempt.body);
         try testing.expectEqualStrings("https://seat-simulator.example.test/operations", request.attempt.url);
+        if (self.mode == .unresolved) {
+            return .{ .delay_ns = 0, .outcome = .{ .failure = error.ConnectionResetByPeer } };
+        }
         var arena: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena.deinit();
         const input = try operation.parseInputJSON(arena.allocator(), request.attempt.body, .{
             .tenant = "seat-simulator",
             .now = 1_700_000_000,
         });
-        const details = self.calls == 1;
+        const details = self.calls != 2;
         try testing.expectEqualStrings(if (details) "get_event" else "check_seats", input.body.?.object.get("command").?.string);
         try testing.expectEqualStrings(first_event, input.body.?.object.get("event_id").?.string);
         if (self.mode == .unauthorized) return .{ .delay_ns = 0, .outcome = .{ .status = 401 } };
-        const id = if (self.mode == .wrong_event) second_event else first_event;
+        const id = if (self.mode == .wrong_event or (self.mode == .bad_visit and self.calls >= 3))
+            second_event
+        else
+            first_event;
         const result_json = if (self.mode == .unknown)
             "{\"type\":\"FAILURE\",\"payload\":{\"code\":\"event_unavailable\"}}"
         else if (details)
             try std.fmt.allocPrint(arena.allocator(), "{{\"type\":\"SUCCESS\",\"payload\":{{" ++
-                "\"event_id\":\"{s}\",\"state\":\"{s}\",\"timeout_seconds\":30,\"description\":\"Test\"," ++
+                "\"event_id\":\"{s}\",\"state\":\"{s}\",\"timeout_seconds\":30," ++
+                "\"description\":\"Authorization: Bearer " ++ sentinel_token ++ "\"," ++
                 "\"created_at\":0,\"sale_starts_at\":0,\"sale_ends_at\":1800000000,\"classes\":{{\"general\":100}}}}}}", .{
                 id, if (self.mode == .creating) "creating" else "ready",
             })
@@ -178,7 +540,18 @@ const SetupPeer = struct {
             .expires_at = input.expires_at,
             .hash = input.hash,
         });
-        return .{ .delay_ns = 0, .outcome = .{ .status = 200 }, .length = writer.buffered().len };
+        if (self.mode == .invalid_result) {
+            const kind = std.mem.indexOf(u8, writer.buffered(), "SUCCESS").?;
+            @memcpy(request.response[kind..][0..7], "INVALID");
+        }
+        return .{
+            .delay_ns = if ((self.mode == .cancel_visit or self.mode == .abort_visit) and self.calls == 3)
+                std.time.ns_per_s
+            else
+                0,
+            .outcome = .{ .status = 200 },
+            .length = writer.buffered().len,
+        };
     }
 };
 const reserve_and_confirm = [_][]const u8{
@@ -289,7 +662,7 @@ test "invalid preferences fail before running the visit" {
     for (cases) |case| {
         var buffer: [2048]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&buffer);
-        try testing.expectError(case.err, cli.run(testing.allocator, case.args, &writer));
+        try testing.expectError(case.err, run_test(case.args, &writer));
         try testing.expectEqual(0, writer.buffered().len);
     }
 }
@@ -580,7 +953,7 @@ test "invalid profiles fail before writing results" {
     for (cases) |case| {
         var buffer: [2048]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&buffer);
-        try testing.expectError(case.err, cli.run(testing.allocator, case.arguments, &writer));
+        try testing.expectError(case.err, run_test(case.arguments, &writer));
         try testing.expectEqual(0, writer.buffered().len);
     }
 }
@@ -722,7 +1095,7 @@ test "scripted faults respect Retry-After, attempt deadlines and route budgets" 
     try contains(gets, "operations=3 posts=3 gets=1");
     try contains(gets, "reason=get_budget unresolved=true");
     var writer: std.Io.Writer = .fixed(&buffer);
-    try testing.expectError(error.PreflightFailed, cli.run(testing.allocator, &(direct ++ .{
+    try testing.expectError(error.PreflightFailed, run_test(&(direct ++ .{
         "--attempt-timeout", "1ms", "--http-delay", "2ms", "--max-gets", "1",
     }), &writer));
     try contains(writer.buffered(), "preflight status=failed posts=1 gets=1 attempts=2 unresolved=1");
@@ -821,15 +1194,45 @@ test "invalid invocations fail before writing a visit outcome" {
     for (cases) |case| {
         var buffer: [2048]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&buffer);
-        try testing.expectError(case.err, cli.run(testing.allocator, case.arguments, &writer));
+        try testing.expectError(case.err, run_test(case.arguments, &writer));
         try testing.expectEqual(0, writer.buffered().len);
     }
 }
 
 fn output(arguments: []const []const u8, buffer: []u8) ![]const u8 {
     var writer: std.Io.Writer = .fixed(buffer);
-    try cli.run(testing.allocator, arguments, &writer);
-    return writer.buffered();
+    try run_test(arguments, &writer);
+    const result = writer.buffered();
+    const marker = "run_directory=";
+    const index = std.mem.indexOf(u8, result, marker) orelse return result;
+    const end = index + std.mem.indexOfScalar(u8, result[index..], '\n').? + 1;
+    @memmove(buffer[index .. result.len - (end - index)], buffer[end..result.len]);
+    return buffer[0 .. result.len - (end - index)];
+}
+
+fn run_test(arguments: []const []const u8, writer: *std.Io.Writer) !void {
+    try run_with_test_peer(arguments, writer, null);
+}
+
+fn run_with_test_peer(
+    arguments: []const []const u8,
+    writer: *std.Io.Writer,
+    peer: ?http.ReplyProvider,
+) !void {
+    const has_mode = arguments.len > 0 and !std.mem.startsWith(u8, arguments[0], "--");
+    if ((has_mode and !std.mem.eql(u8, arguments[0], "scripted")) or
+        (arguments.len > 0 and std.mem.eql(u8, arguments[arguments.len - 1], "--help")))
+        return cli.run_with_peer(testing.io, testing.allocator, arguments, writer, peer);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = path_buffer[0..try tmp.dir.realPath(testing.io, &path_buffer)];
+    const mode_count: usize = @intFromBool(has_mode);
+    const with_output = try std.mem.concat(testing.allocator, []const u8, &.{
+        arguments[0..mode_count], &.{ "--output-dir", path }, arguments[mode_count..],
+    });
+    defer testing.allocator.free(with_output);
+    try cli.run_with_peer(testing.io, testing.allocator, with_output, writer, peer);
 }
 
 fn contains(result: []const u8, expected: []const u8) !void {
@@ -864,7 +1267,7 @@ test "drain collects an in-flight Reserve without starting Confirm" {
 }
 
 test "a queued first POST is unsent even without a drain interval" {
-    var buffer: [1024]u8 = undefined;
+    var buffer: [2048]u8 = undefined;
     for ([_][]const u8{ "0s", "10s" }) |duration| {
         const result = try output(&.{
             "--warmup-phase", "1ns,0,1,1,1,1", "--phase", "1s,1,0,1,1,1", "--drain", duration,

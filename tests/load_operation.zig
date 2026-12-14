@@ -411,13 +411,20 @@ test "invalid Operation identity and Result envelopes stop without delivering a 
         .{ "\"payload\":7", "\"payload\":7,\"extra\":0" },
         .{ "\"state\":", "\"body\":{\"count\":2,\"message\":\"hello\"},\"state\":" },
     };
-    for (changes) |change| {
+    for (changes, 0..) |change, index| {
         const body = try std.mem.replaceOwned(u8, testing.allocator, success, change[0], change[1]);
         defer testing.allocator.free(body);
         var driver = try Driver.init(&defaults);
         defer driver.deinit();
         try driver.run(&.{reply(post, 200, body)}, &.{phase(100, &.{ full, full })});
-        try testing.expect(driver.terminal.?.stopped.reason == .invalid_view);
+        const terminal = driver.terminal.?.stopped;
+        if (index == 5 or index == 6) {
+            try testing.expect(terminal.reason == .invalid_result);
+            try testing.expect(driver.pending.acceptance_observed);
+            try testing.expect(!driver.pending.publication_uncertain);
+        } else {
+            try testing.expect(terminal.reason == .invalid_view);
+        }
         try testing.expect(driver.terminal.?.stopped.unresolved);
     }
 }

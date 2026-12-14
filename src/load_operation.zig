@@ -127,6 +127,7 @@ pub const PendingOperation = struct {
             authentication_failed,
             identity_conflict,
             invalid_view: anyerror,
+            invalid_result: anyerror,
             unexpected_status: u16,
             unsent,
             shutdown,
@@ -392,18 +393,17 @@ pub const PendingOperation = struct {
         body: []const u8,
         jitter: std.Random,
     ) error{OutOfMemory}!Decision {
-        const view = operation.parseOutputJSON(arena, body) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            self.record_dispatch(kind, response.dispatched);
-            if (kind != .query) self.publication_uncertain = true;
-            return self.stop(.{ .invalid_view = err });
-        };
         self.record_dispatch(kind, response.dispatched);
         if (kind != .query) self.publication_uncertain = true;
+        const observed = operation.parseOutputObservation(arena, body) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return self.stop(.{ .invalid_view = err });
+        };
+        const view = &observed.view;
         if (view.id != self.uuid or
             !std.mem.eql(u8, view.tenant, self.tenant) or
             !std.mem.eql(u8, view.name, self.name) or
-            !operation.verifyHash(&view, &self.expected_hash))
+            !operation.verifyHash(view, &self.expected_hash))
         {
             return self.stop(.{ .invalid_view = error.OperationIdentityMismatch });
         }
@@ -411,11 +411,15 @@ pub const PendingOperation = struct {
             const hash = operation.operationHash(view.tenant, view.name, echoed) catch |err| {
                 return self.stop(.{ .invalid_view = err });
             };
-            if (!operation.verifyHash(&view, &hash)) {
+            if (!operation.verifyHash(view, &hash)) {
                 return self.stop(.{ .invalid_view = error.OperationIdentityMismatch });
             }
         }
         self.acceptance_observed = true;
+        if (observed.invalid_result) |err| {
+            self.publication_uncertain = false;
+            return self.stop(.{ .invalid_result = err });
+        }
         if (kind != .query or view.state == .completed) self.publication_uncertain = false;
         switch (view.state) {
             .completed => |result| {

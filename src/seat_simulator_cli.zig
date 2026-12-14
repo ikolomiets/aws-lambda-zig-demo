@@ -1,5 +1,6 @@
 //! Host terminal entry point for offline Seat Reservation visits.
 const std = @import("std");
+const builtin = @import("builtin");
 const http = @import("load_http");
 const operation = @import("operation");
 const seat = @import("seat_reservation");
@@ -24,6 +25,7 @@ const default_classes = [_]seat.EventClass{.{
     .tb_account_id = 3,
 }};
 const tenant = "seat-simulator";
+const credential_ref = "scripted-owner";
 const submission_url = "https://seat-simulator.example.test/operations";
 const event_argument_count_max = 2 + 4 * seat.class_count_max + 3 + 4 + 3;
 const argument_count_max = 1 + 2 * std.enums.values(Option).len +
@@ -47,6 +49,7 @@ const usage =
     \\
     \\Simulate Seat Reservation visits with virtual time and shared inventory.
     \\  --plan                       Validate and print configured assumptions without requests.
+    \\  --output-dir PATH            Run-file parent (default current working directory).
     \\  --seed N                     Scripted seed (default 1)
     \\  --user-id-offset N           Synthetic user ID (default 0)
     \\  --start-unix N               Virtual start in UTC Unix seconds (default 1700000000)
@@ -130,6 +133,7 @@ const usage =
 
 const Settings = struct {
     plan: bool = false,
+    output_dir: []const u8 = RunFiles.default_parent,
     seed: u64 = 1,
     user_id_offset: u64 = 0,
     start_unix: operation.UnixSeconds = 1_700_000_000,
@@ -199,6 +203,7 @@ const Fixture = struct {
 
 const Option = enum {
     @"--plan",
+    @"--output-dir",
     @"--seed",
     @"--user-id-offset",
     @"--start-unix",
@@ -297,17 +302,18 @@ fn execute(init: std.process.Init, stdout: *Writer) !void {
         if (arguments.items.len == argument_count_max) return error.TooManyArguments;
         try arguments.append(init.gpa, argument);
     }
-    try run(init.gpa, arguments.items, stdout);
+    try run(init.io, init.gpa, arguments.items, stdout);
     try stdout.flush();
 }
 
 /// Run the CLI with arguments after the executable name.
-pub fn run(allocator: Allocator, arguments: []const []const u8, stdout: *Writer) !void {
-    try run_with_peer(allocator, arguments, stdout, null);
+pub fn run(io: std.Io, allocator: Allocator, arguments: []const []const u8, stdout: *Writer) !void {
+    try run_with_peer(io, allocator, arguments, stdout, null);
 }
 
 /// Optionally substitute the scripted request peer for composition tests.
 pub fn run_with_peer(
+    io: std.Io,
     allocator: Allocator,
     arguments: []const []const u8,
     stdout: *Writer,
@@ -340,7 +346,25 @@ pub fn run_with_peer(
     if (settings.plan) try write_plan(stdout, &settings, &profile, &setup, events);
     try warn_get_sweep(stdout, &settings, &profile, &setup);
     if (settings.plan) return;
-    try run_scripted(allocator, &settings, &profile, &setup, events, stdout, peer);
+    var files = try RunFiles.create(io, allocator, settings.output_dir);
+    defer files.deinit();
+    var snapshot: RunSettings = .{
+        .started_at_unix_ms = std.Io.Clock.real.now(io).toMilliseconds(),
+        .settings = &settings,
+        .profile = &profile,
+        .setup = &setup,
+        .events = events,
+    };
+    try files.write_settings(&snapshot);
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try files.dir.realPath(io, &path);
+    try stdout.writeAll("run_directory=");
+    try std.json.Stringify.value(path[0..path_len], .{}, stdout);
+    try stdout.writeByte('\n');
+    try stdout.flush();
+    const result = run_scripted(allocator, &snapshot, &files, stdout, peer);
+    try files.finish();
+    return result;
 }
 
 fn parse_settings(arena: Allocator, arguments: []const []const u8) !Settings {
@@ -419,6 +443,10 @@ fn apply_singleton(settings: *Settings, option: Option, value: []const u8) !void
     const visit_policy = &settings.visit_policy;
     const policy = &settings.operation_policy;
     switch (option) {
+        .@"--output-dir" => {
+            if (value.len == 0) return error.InvalidOutputDirectory;
+            settings.output_dir = value;
+        },
         .@"--seed" => settings.seed = try decimal(u64, value),
         .@"--drain" => settings.drain_ns = try duration_ns(value),
         .@"--drain-get-rate" => settings.drain_routes[1].rate.start = try decimal(u32, value),
@@ -864,22 +892,294 @@ fn write_plan_settings(stdout: *Writer, settings: *const Settings, events: []con
     }
 }
 
-fn run_scripted(
+/// Private settings snapshots and original submissions for a simulator run.
+const RunFiles = struct {
+    const Io = std.Io;
+    const Dir = Io.Dir;
+    const File = Io.File;
+
+    const default_parent = ".";
+    const directory_permissions: File.Permissions = .fromMode(0o700);
+    const file_permissions: File.Permissions = .fromMode(0o600);
+
+    io: Io,
     allocator: Allocator,
+    dir: Dir,
+    recovery: File,
+    recorded: std.AutoHashMapUnmanaged(u128, void) = .empty,
+    recovery_write_error: ?anyerror = null,
+
+    fn create(io: Io, allocator: Allocator, parent_path: []const u8) !RunFiles {
+        const parent = try Dir.cwd().createDirPathOpen(io, parent_path, .{
+            .permissions = directory_permissions,
+        });
+        defer parent.close(io);
+        const dir = try create_run_dir(io, parent);
+        errdefer dir.close(io);
+        const recovery = try dir.createFile(io, "recovery.jsonl", .{
+            .exclusive = true,
+            .permissions = file_permissions,
+        });
+        return .{ .io = io, .allocator = allocator, .dir = dir, .recovery = recovery };
+    }
+
+    fn create_run_dir(io: Io, parent: Dir) !Dir {
+        for (0..16) |_| {
+            var nonce: [16]u8 = undefined;
+            io.random(&nonce);
+            const hex = std.fmt.bytesToHex(nonce, .lower);
+            const name = "run-" ++ hex;
+            parent.createDir(io, name, directory_permissions) catch |err| switch (err) {
+                error.PathAlreadyExists => continue,
+                else => return err,
+            };
+            return parent.openDir(io, name, .{ .follow_symlinks = false });
+        }
+        return error.RunDirectoryCollision;
+    }
+
+    fn deinit(files: *RunFiles) void {
+        files.recorded.deinit(files.allocator);
+        files.recovery.close(files.io);
+        files.dir.close(files.io);
+    }
+
+    fn write_settings(files: *const RunFiles, snapshot: *const RunSettings) !void {
+        var output = try files.dir.createFileAtomic(files.io, "settings.json", .{
+            .permissions = file_permissions,
+            .replace = true,
+        });
+        defer output.deinit(files.io);
+        var buffer: [4096]u8 = undefined;
+        var writer = output.file.writerStreaming(files.io, &buffer);
+        std.json.Stringify.value(snapshot, .{ .whitespace = .indent_2 }, &writer.interface) catch
+            return writer.err orelse error.WriteFailed;
+        writer.interface.writeByte('\n') catch return writer.err orelse error.WriteFailed;
+        try writer.flush();
+        try output.file.sync(files.io);
+        try output.replace(files.io);
+    }
+
+    fn write_recovery(context: *anyopaque, record: *const Visit.RecoveryRecord) !void {
+        const files: *RunFiles = @ptrCast(@alignCast(context));
+        if (files.recorded.contains(record.uuid)) return;
+        if (files.recovery_write_error) |err| return err;
+        try files.recorded.ensureUnusedCapacity(files.allocator, 1);
+
+        const encoder = std.base64.standard.Encoder;
+        const encoded = try files.allocator.alloc(u8, encoder.calcSize(record.request.len));
+        defer files.allocator.free(encoded);
+        var uuid: [operation.uuid_string_size]u8 = undefined;
+        var line: Io.Writer.Allocating = .init(files.allocator);
+        defer line.deinit();
+        try std.json.Stringify.value(.{
+            .operation_id = operation.uuidToString(record.uuid, &uuid),
+            .original_input_base64 = encoder.encode(encoded, record.request),
+            .credential_ref = record.credential_ref,
+            .tenant = record.tenant,
+            .participant_id = record.participant_id,
+            .visit = record.visit_number,
+            .started_at_ns = record.started_at,
+            .first_post_at_ns = record.first_post_at,
+            .recorded_at_ns = record.recorded_at,
+            .disposition = @as([]const u8, if (record.reason == .invalid_result)
+                "invalid_result"
+            else
+                "delivery_unresolved"),
+            .reason = switch (record.reason) {
+                .invalid_result, .run_error => |err| @errorName(err),
+                .delivery => |reason| @tagName(reason),
+            },
+            .status = switch (record.reason) {
+                .delivery => |reason| switch (reason) {
+                    .rejected, .unexpected_status => |status| status,
+                    else => @as(?u16, null),
+                },
+                else => null,
+            },
+            .detail = if (record.reason == .delivery and record.reason.delivery == .invalid_view)
+                @errorName(record.reason.delivery.invalid_view)
+            else
+                null,
+        }, .{}, &line.writer);
+        try line.writer.writeByte('\n');
+        files.recovery.writeStreamingAll(files.io, line.written()) catch |err| {
+            // A short write may have left a partial final line. Preserve the preceding records.
+            files.recovery_write_error = err;
+            return err;
+        };
+        files.recorded.putAssumeCapacityNoClobber(record.uuid, {});
+        try files.recovery.sync(files.io);
+    }
+
+    fn finish(files: *const RunFiles) !void {
+        try files.recovery.sync(files.io);
+    }
+};
+
+const RunSettings = struct {
+    started_at_unix_ms: i64,
     settings: *const Settings,
     profile: *const Profile,
     setup: *const Setup,
     events: []const seat.Event,
+    observations: []const Preflight.Observation = &.{},
+    warmup: ?Warmup = null,
+
+    const Warmup = struct {
+        at_ns: http.Time,
+        totals: Totals,
+        inventory: []const [seat.class_count_max]u32,
+    };
+
+    pub fn jsonStringify(snapshot: *const RunSettings, json: *std.json.Stringify) !void {
+        const settings = snapshot.settings;
+        const profile = snapshot.profile;
+        try json.beginObject();
+        const controls = .{
+            .version = @as(u32, 3),
+            .mode = "scripted",
+            .started_at_unix_ms = snapshot.started_at_unix_ms,
+            .zig_version = builtin.zig_version_string,
+            .seed = settings.seed,
+            .participant_offset = settings.user_id_offset,
+            .start_unix = settings.start_unix,
+            .model = settings.model,
+            .capacity = settings.capacity,
+            .slots = settings.slots,
+            .max_pending = settings.pending_max orelse settings.capacity,
+            .max_unresolved = settings.unresolved_max,
+            .max_attempts = settings.attempts_max,
+            .http_delay_ns = settings.http_delay_ns,
+            .completion_delay_ns = settings.completion_delay_ns,
+            .phases = profile.phases,
+            .warmup_phase_count = profile.warmup_count,
+            .drain_index = profile.drain_index,
+            .operation_count_max = profile.operation_count_max,
+            .setup = snapshot.setup,
+            .visit_policy = &settings.visit_policy,
+            .operation_policy = &settings.operation_policy,
+            .faults = settings.faults.items,
+            .entry_weights = settings.preferences.entry_weights,
+            .party_weights = settings.preferences.parties,
+            .max_class_switches = settings.preferences.class_switches_max,
+        };
+        inline for (@typeInfo(@TypeOf(controls)).@"struct".field_names) |name| {
+            try json.objectField(name);
+            try json.write(@field(controls, name));
+        }
+        try json.objectField("class_weights");
+        try json.beginObject();
+        var weights = settings.preferences.classes.iterator();
+        while (weights.next()) |entry| {
+            try json.objectField(entry.key_ptr.*);
+            try json.write(entry.value_ptr.*);
+        }
+        try json.endObject();
+        try snapshot.write_inventory(json);
+        try json.endObject();
+    }
+
+    fn write_inventory(snapshot: *const RunSettings, json: *std.json.Stringify) !void {
+        try json.objectField("configured_events");
+        try json.beginArray();
+        for (snapshot.events, snapshot.settings.preferences.events) |*event, *weight| {
+            var uuid: [operation.uuid_string_size]u8 = undefined;
+            try json.write(.{
+                .event_id = operation.uuidToString(event.event_id, &uuid),
+                .weight = weight.weight,
+                .timeout_seconds = event.timeout_seconds,
+                .sale_window = event.sale_window,
+                .classes = inventory_classes(event.classes, null),
+            });
+        }
+        try json.endArray();
+        try json.objectField("starting_inventory");
+        try json.beginArray();
+        for (snapshot.observations) |*observation| {
+            var uuid: [operation.uuid_string_size]u8 = undefined;
+            var classes = inventory_classes(observation.classes[0..observation.class_count], null);
+            classes.observed = observation.observed_at_unix != null;
+            try json.write(.{
+                .event_id = operation.uuidToString(observation.event_id, &uuid),
+                .timeout_seconds = observation.timeout_seconds,
+                .sale_window = observation.sale_window,
+                .details_observed_at_unix = observation.details_observed_at_unix,
+                .observed_at_unix = observation.observed_at_unix,
+                .classes = classes,
+            });
+        }
+        try json.endArray();
+        try json.objectField("warmup");
+        const warmup = snapshot.warmup orelse return json.write(null);
+        try json.beginObject();
+        try json.objectField("at_ns");
+        try json.write(warmup.at_ns);
+        try json.objectField("totals");
+        try json.write(warmup.totals);
+        try json.objectField("inventory");
+        try json.beginArray();
+        for (snapshot.events, warmup.inventory) |*event, *available| {
+            var uuid: [operation.uuid_string_size]u8 = undefined;
+            try json.write(.{
+                .event_id = operation.uuidToString(event.event_id, &uuid),
+                .classes = inventory_classes(event.classes, available),
+            });
+        }
+        try json.endArray();
+        try json.endObject();
+    }
+};
+
+fn InventoryClasses(comptime Class: type) type {
+    return struct {
+        classes: []const Class,
+        available: ?*const [seat.class_count_max]u32,
+        observed: bool = true,
+
+        pub fn jsonStringify(inventory: @This(), json: *std.json.Stringify) !void {
+            try json.beginArray();
+            for (inventory.classes, 0..) |*class, index| {
+                const available: ?u32 = if (@hasField(Class, "available"))
+                    if (inventory.observed) class.available else null
+                else if (inventory.available) |counts|
+                    counts[index]
+                else
+                    null;
+                try json.write(.{
+                    .class = class.tag.slice(),
+                    .total = class.total,
+                    .available = available,
+                });
+            }
+            try json.endArray();
+        }
+    };
+}
+
+fn inventory_classes(
+    classes: anytype,
+    available: ?*const [seat.class_count_max]u32,
+) InventoryClasses(@typeInfo(@TypeOf(classes)).pointer.child) {
+    return .{ .classes = classes, .available = available };
+}
+
+fn run_scripted(
+    allocator: Allocator,
+    snapshot: *RunSettings,
+    files: *RunFiles,
     stdout: *Writer,
     peer_override: ?http.ReplyProvider,
 ) !void {
+    const settings = snapshot.settings;
+    const events = snapshot.events;
     assert(events.len > 0);
     var peer = try simulator.VirtualOperations.init(allocator, &.{
         .submission_url = submission_url,
         .tenant = tenant,
         .events = events,
         .epoch_seconds = settings.start_unix,
-        .operation_count_max = profile.operation_count_max,
+        .operation_count_max = snapshot.profile.operation_count_max,
         .reply_delay_ns = settings.http_delay_ns,
         .terminal_delay_ns = settings.completion_delay_ns,
         .faults = settings.faults.items,
@@ -896,22 +1196,33 @@ fn run_scripted(
         .unresolved_max = settings.unresolved_max,
         .attempts_max = settings.attempts_max,
     };
-    const credit = try run_preflight(allocator, settings, setup, events, &backend, &workload, stdout);
-    try run_profile(allocator, settings, profile, &peer, &backend, &workload, &credit, stdout);
+    var observations: [seat.events_count_max]Preflight.Observation = undefined;
+    const credit = try run_preflight(
+        allocator,
+        snapshot,
+        files,
+        observations[0..events.len],
+        &backend,
+        &workload,
+        stdout,
+    );
+    try run_profile(allocator, snapshot, files, &peer, &backend, &workload, &credit, stdout);
 }
 
 fn run_preflight(
     allocator: Allocator,
-    settings: *const Settings,
-    setup: *const Setup,
-    events: []const seat.Event,
+    snapshot: *RunSettings,
+    files: *RunFiles,
+    observations: []Preflight.Observation,
     backend: *http.Backend,
     workload: *Scheduler.Workload,
     stdout: *Writer,
 ) ![2]u128 {
-    const observations = try allocator.alloc(Preflight.Observation, events.len);
-    defer allocator.free(observations);
-    for (events, observations) |*event, *observation| observation.* = .{ .event_id = event.event_id };
+    const settings = snapshot.settings;
+    const setup = snapshot.setup;
+    for (snapshot.events, observations) |*event, *observation| {
+        observation.* = .{ .event_id = event.event_id };
+    }
     const phases = [_]Scheduler.Phase{
         .{ .duration_ns = setup.duration_ns, .demand = .{ .start = 1 }, .routes = &setup.routes },
         .{ .duration_ns = setup.settle_ns, .demand = .{ .start = 0 }, .routes = &setup.routes },
@@ -935,7 +1246,12 @@ fn run_preflight(
         .keep_backend_open_on_retirement = true,
     });
     defer scheduler.deinit();
-    try scheduler.run(&preflight);
+    const result = scheduler.run(&preflight);
+    try save_preflight_recovery(files, &preflight, &scheduler, backend.now(), result);
+    const details_count = preflight.checked + @intFromBool(!preflight.reading_details);
+    snapshot.observations = observations[0..details_count];
+    try files.write_settings(snapshot);
+    try result;
 
     const posts = scheduler.routes[0].stats.dispatched;
     const gets = scheduler.routes[1].stats.dispatched;
@@ -954,13 +1270,41 @@ fn run_preflight(
     return .{ scheduler.route_credit(0), scheduler.route_credit(1) };
 }
 
+fn save_preflight_recovery(
+    files: *RunFiles,
+    preflight: *Preflight,
+    scheduler: *const Scheduler,
+    now: http.Time,
+    result: anyerror!void,
+) !void {
+    if (preflight.needs_recovery()) {
+        const reason: Visit.RecoveryRecord.Reason = switch (preflight.failure.?) {
+            .stopped => |stop| .{ .delivery = stop.reason },
+            .invalid_result => |err| .{ .invalid_result = err },
+            else => unreachable,
+        };
+        const record = Visit.RecoveryRecord.init(&preflight.pending.?, credential_ref, now, reason, null);
+        try RunFiles.write_recovery(files, &record);
+    } else if (result) |_| {} else |err| {
+        const pending = if (preflight.pending) |*value| value else return;
+        const record = Visit.RecoveryRecord.interrupted(
+            pending,
+            credential_ref,
+            now,
+            scheduler.interrupted_post_at(0),
+            err,
+        ) orelse return;
+        try RunFiles.write_recovery(files, &record);
+    }
+}
+
 fn write_observation(stdout: *Writer, observation: *const Preflight.Observation) !void {
     var uuid_buffer: [operation.uuid_string_size]u8 = undefined;
     const id = operation.uuidToString(observation.event_id, &uuid_buffer);
     try stdout.print("initial_event event_id={s} state=ready timeout_seconds={d} sale_starts_at={d}" ++
         " sale_ends_at={d} observed_at_unix={d}\n", .{
-        id,                              observation.timeout_seconds,  observation.sale_window.starts_at,
-        observation.sale_window.ends_at, observation.observed_at_unix,
+        id,                              observation.timeout_seconds,    observation.sale_window.starts_at,
+        observation.sale_window.ends_at, observation.observed_at_unix.?,
     });
     for (observation.classes[0..observation.class_count]) |*class| {
         try stdout.print("initial_inventory event_id={s} class=", .{id});
@@ -994,22 +1338,12 @@ fn write_setup_failure(stdout: *Writer, preflight: *const Preflight) !void {
         else => {},
     }
     try stdout.writeByte('\n');
-    if (preflight.needs_recovery()) {
-        const pending = &preflight.pending.?;
-        var uuid_buffer: [operation.uuid_string_size]u8 = undefined;
-        const uuid = operation.uuidToString(pending.uuid, &uuid_buffer);
-        try stdout.print("preflight_recovery operation_id={s} tenant={s} credential_ref=scripted-owner" ++
-            " first_post_at_ns={d} disposition={s} request={s}\n", .{
-            uuid,                                                                        pending.tenant,           pending.first_post_at.?,
-            if (failure == .invalid_result) "invalid_result" else "delivery_unresolved", pending.original_request,
-        });
-    }
 }
 
 fn run_profile(
     allocator: Allocator,
-    settings: *const Settings,
-    profile: *const Profile,
+    snapshot: *RunSettings,
+    files: *RunFiles,
     peer: *VirtualOperations,
     backend: *http.Backend,
     workload: *Scheduler.Workload,
@@ -1017,17 +1351,14 @@ fn run_profile(
     stdout: *Writer,
 ) !void {
     const setup_attempts = workload.attempts;
-    var recovery_records: std.ArrayList(Visit.RecoveryRecord) = .empty;
-    defer {
-        for (recovery_records.items) |record| allocator.free(record.request);
-        recovery_records.deinit(allocator);
-    }
+    const settings = snapshot.settings;
+    const profile = snapshot.profile;
     const participants = try allocator.alloc(Participant, settings.capacity);
     defer allocator.free(participants);
     var initialized: usize = 0;
     defer for (participants[0..initialized]) |*participant| participant.visit.deinit();
     for (participants, 0..) |*participant, id| {
-        try init_participant(allocator, settings, id, participant, &recovery_records);
+        try init_participant(allocator, settings, id, participant, files);
         initialized += 1;
     }
     const inventory = try allocator.alloc([seat.class_count_max]u32, if (profile.warmup_count > 0)
@@ -1041,6 +1372,8 @@ fn run_profile(
         .warmup_count = profile.warmup_count,
         .warmup_inventory = inventory,
         .stdout = stdout,
+        .snapshot = snapshot,
+        .files = files,
     };
     var scheduler = try Scheduler.init(allocator, backend, &.{
         .capacity = settings.capacity,
@@ -1056,13 +1389,26 @@ fn run_profile(
             null,
     });
     defer scheduler.deinit();
-    try scheduler.run(&report);
+    scheduler.run(&report) catch |err| {
+        var recovery_error: ?anyerror = null;
+        for (participants, 0..) |*participant, id| {
+            participant.visit.recover_after_error(
+                backend.now(),
+                scheduler.interrupted_post_at(id),
+                err,
+            ) catch |save_error| {
+                recovery_error = save_error;
+            };
+        }
+        try report.persist_warmup();
+        return recovery_error orelse err;
+    };
     try report.write_warmup();
     const totals = report.totals(&scheduler);
     assert(totals.outcomes == totals.arrivals);
     try totals.since(&report.warmup).write(stdout, "active");
     assert(setup_attempts + totals.posts + totals.gets == workload.attempts);
-    assert(recovery_records.items.len == workload.unresolved);
+    assert(files.recorded.count() == workload.unresolved);
     try stdout.print("profile peak_participants={d} peak_slots={d} peak_pending={d}" ++
         " attempts={d} unresolved={d} stop_reason={s}\n", .{
         scheduler.stats.peak_active,
@@ -1079,7 +1425,7 @@ fn init_participant(
     settings: *const Settings,
     id: usize,
     participant: *Participant,
-    recovery_records: *std.ArrayList(Visit.RecoveryRecord),
+    files: *RunFiles,
 ) !void {
     // Keep the UUID generator in its final location and independent of decision streams.
     var user_seed: std.Random.SplitMix64 = .init(settings.user_id_offset + @as(u64, @intCast(id)));
@@ -1092,12 +1438,12 @@ fn init_participant(
         .uuid_random = participant.uuid_random.random(),
         .submission_url = submission_url,
         .tenant = tenant,
-        .credential_ref = "scripted-owner",
+        .credential_ref = credential_ref,
         .preferences = settings.preferences,
         .visit_policy = settings.visit_policy,
         .repeat_visits = true,
         .idle_between_visits = settings.model == .closed,
-        .recovery_records = recovery_records,
+        .recovery_sink = .{ .context = files, .write = RunFiles.write_recovery },
         .policy = settings.operation_policy,
     });
 }
@@ -1108,16 +1454,21 @@ const Report = struct {
     warmup_count: usize,
     warmup_inventory: [][seat.class_count_max]u32,
     stdout: *Writer,
+    snapshot: *const RunSettings,
+    files: *RunFiles,
     outcomes: u64 = 0,
     confirmed: u64 = 0,
     warmup: Totals = .{},
+    warmup_at_ns: http.Time = undefined,
     warmup_pending: bool = false,
     warmup_captured: bool = false,
+    warmup_persisted: bool = false,
 
     fn phase_changed(context: *anyopaque, scheduler: *const Scheduler) void {
         const self: *Report = @ptrCast(@alignCast(context));
         if (scheduler.phase_index < self.warmup_count or self.warmup_captured) return;
         self.warmup = self.totals(scheduler);
+        self.warmup_at_ns = scheduler.phase_start;
         self.warmup_captured = true;
         self.warmup_pending = true;
         const inventory = self.peer.inventory(scheduler.phase_start);
@@ -1129,6 +1480,7 @@ const Report = struct {
 
     fn write_warmup(self: *Report) !void {
         if (!self.warmup_pending) return;
+        try self.persist_warmup();
         try self.warmup.write(self.stdout, "warmup");
         for (self.peer.options.events, self.warmup_inventory) |*event, *available| {
             var uuid_buffer: [operation.uuid_string_size]u8 = undefined;
@@ -1142,8 +1494,19 @@ const Report = struct {
         self.warmup_pending = false;
     }
 
+    fn persist_warmup(self: *Report) !void {
+        if (!self.warmup_captured or self.warmup_persisted) return;
+        var snapshot = self.snapshot.*;
+        snapshot.warmup = .{
+            .at_ns = self.warmup_at_ns,
+            .totals = self.warmup,
+            .inventory = self.warmup_inventory,
+        };
+        try self.files.write_settings(&snapshot);
+        self.warmup_persisted = true;
+    }
+
     pub fn step(self: *Report, event: *const Scheduler.Event) !Scheduler.Action {
-        try self.write_warmup();
         const participant = &self.participants[event.id];
         const visit = &participant.visit;
         const had_outcome = event.kind != .arrival and visit.outcome != null;
@@ -1153,6 +1516,7 @@ const Report = struct {
             else => {},
         }
         const action = try visit.step(event);
+        try self.write_warmup();
         if (!had_outcome and visit.outcome != null) {
             self.outcomes += 1;
             self.confirmed += @intFromBool(visit.outcome.? == .confirmed);

@@ -715,6 +715,7 @@ pub const Scheduler = struct {
         route: usize = undefined,
         attempt: Attempt = undefined,
         timeout_from_dispatch_ns: ?u64 = null,
+        post_in_flight_at: ?Time = null,
     };
 
     // Both idle IDs and ready requests use the participant's own links.
@@ -1191,6 +1192,7 @@ pub const Scheduler = struct {
             flight.* = .{ .handle = accepted.handle, .id = id };
             s.dequeue(id);
             p.state = .running;
+            if (p.attempt.method == .POST) p.post_in_flight_at = accepted.dispatched;
             const route = &s.routes[p.route];
             route.credit -= token;
             route.stats.dispatched += 1;
@@ -1238,6 +1240,7 @@ pub const Scheduler = struct {
             assert(p.state == .running);
             assert(p.due <= result.dispatched);
             flight.handle = 0;
+            p.post_in_flight_at = null;
             s.stats.in_flight -= 1;
             const stats = &s.routes[p.route].stats;
             stats.completed += 1;
@@ -1305,6 +1308,11 @@ pub const Scheduler = struct {
 
     pub fn route_credit(s: *const Scheduler, index: usize) u128 {
         return s.routes[index].credit;
+    }
+
+    /// After an error, identify a POST whose completion was discarded during abort.
+    pub fn interrupted_post_at(s: *const Scheduler, id: usize) ?Time {
+        return s.participants[id].post_in_flight_at;
     }
 
     /// Drives scenario.step(*const Event) !Action serially. The backend is drained
