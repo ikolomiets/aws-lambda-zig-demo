@@ -47,7 +47,17 @@ pub const VirtualOperations = struct {
     listed_events: []const seat.Event,
     operations: std.AutoHashMapUnmanaged(u128, Record) = .empty,
     expiries: std.PriorityQueue(Expiry, void, Expiry.compare) = .empty,
-    reserve_reply_lost: bool = false,
+    faults: std.AutoHashMapUnmanaged(Fault, void),
+    fault_occurrences: std.EnumArray(Fault.Kind, u32) = .initFill(0),
+
+    pub const fault_count_max = 1024;
+
+    pub const Fault = struct {
+        kind: Kind,
+        occurrence: u32,
+
+        pub const Kind = enum { throttle_post, throttle_get, lose_reserve };
+    };
 
     pub const Options = struct {
         /// Borrow the URL, tenant, and immutable Event metadata for the peer's lifetime.
@@ -59,8 +69,8 @@ pub const VirtualOperations = struct {
         operation_count_max: u32,
         reply_delay_ns: u64 = 0,
         terminal_delay_ns: u64 = 0,
-        /// Lose the reply to the first successful Reserve after saving its hold and Result.
-        lose_first_reserve_reply: bool = false,
+        /// One-based dispatch selectors. Lost replies count only new holds.
+        faults: []const Fault = &.{},
     };
 
     pub fn init(allocator: std.mem.Allocator, options: *const Options) !VirtualOperations {
@@ -68,9 +78,16 @@ pub const VirtualOperations = struct {
         if (options.epoch_seconds < 0 or options.epoch_seconds > seat.timestamp_max)
             return error.InvalidVirtualEpoch;
         if (options.operation_count_max == 0) return error.EmptyOperationStore;
+        if (options.faults.len > fault_count_max) return error.TooManyFaults;
 
         var storage: std.heap.ArenaAllocator = .init(allocator);
         errdefer storage.deinit();
+        var faults: std.AutoHashMapUnmanaged(Fault, void) = .empty;
+        try faults.ensureTotalCapacity(storage.allocator(), @intCast(options.faults.len));
+        for (options.faults) |fault| {
+            if (fault.occurrence == 0) return error.InvalidFaultSelector;
+            if (faults.getOrPutAssumeCapacity(fault).found_existing) return error.DuplicateFault;
+        }
         const available = try storage.allocator().alloc([seat.class_count_max]u32, options.events.len);
         for (options.events, available, 0..) |*event, *counts, i| {
             try seat.validate_event(event);
@@ -87,6 +104,7 @@ pub const VirtualOperations = struct {
             .storage = storage,
             .available = available,
             .listed_events = listed_events[0..@min(listed_events.len, seat.events_count_max)],
+            .faults = faults,
         };
     }
 
@@ -114,6 +132,7 @@ pub const VirtualOperations = struct {
         switch (attempt.method) {
             .POST => {
                 if (!std.mem.eql(u8, url, attempt.url)) return self.status(404);
+                if (self.take_fault(.throttle_post)) return self.throttled();
                 return self.submit(arena, request, now);
             },
             .GET => {
@@ -121,6 +140,7 @@ pub const VirtualOperations = struct {
                 const path = attempt.url[url.len..];
                 if (path.len == 0 or path[0] != '/') return self.status(404);
                 const id = seat.canonical_uuid(path[1..]) catch return self.status(404);
+                if (self.take_fault(.throttle_get)) return self.throttled();
                 const saved = self.operations.getPtr(id) orelse return self.status(404);
                 return self.view(arena, request.response, now, id, saved);
             },
@@ -172,10 +192,7 @@ pub const VirtualOperations = struct {
             .visible_at = visible_at,
             .outcome = outcome,
         };
-        if (outcome == .reserve_seats and self.options.lose_first_reserve_reply and
-            !self.reserve_reply_lost)
-        {
-            self.reserve_reply_lost = true;
+        if (outcome == .reserve_seats and self.take_fault(.lose_reserve)) {
             return .{
                 .delay_ns = self.options.reply_delay_ns,
                 .outcome = .{ .failure = error.ConnectionResetByPeer },
@@ -375,6 +392,19 @@ pub const VirtualOperations = struct {
 
     fn status(self: *const VirtualOperations, code: u16) http.ProvidedReply {
         return .{ .delay_ns = self.options.reply_delay_ns, .outcome = .{ .status = code } };
+    }
+
+    fn throttled(self: *const VirtualOperations) http.ProvidedReply {
+        var reply = self.status(429);
+        reply.retry_after = "2";
+        return reply;
+    }
+
+    fn take_fault(self: *VirtualOperations, kind: Fault.Kind) bool {
+        if (self.faults.count() == 0) return false;
+        const occurrence = self.fault_occurrences.getPtr(kind);
+        occurrence.* +|= 1;
+        return self.faults.remove(.{ .kind = kind, .occurrence = occurrence.* });
     }
 };
 

@@ -1,4 +1,4 @@
-//! Host terminal entry point for one offline Seat Reservation visit.
+//! Host terminal entry point for offline Seat Reservation visits.
 const std = @import("std");
 const http = @import("load_http");
 const operation = @import("operation");
@@ -6,6 +6,8 @@ const seat = @import("seat_reservation");
 const simulator = @import("seat_simulator");
 const Preferences = simulator.Preferences;
 const VisitPolicy = simulator.VisitPolicy;
+const VirtualOperations = simulator.VirtualOperations;
+const Fault = VirtualOperations.Fault;
 
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
@@ -20,7 +22,8 @@ const default_classes = [_]seat.EventClass{.{
 const tenant = "seat-simulator";
 const submission_url = "https://seat-simulator.example.test/operations";
 const event_argument_count_max = 2 + 4 * seat.class_count_max + 3 + 4 + 3;
-const argument_count_max = 1 + 2 * 17 + seat.events_count_max * event_argument_count_max +
+const argument_count_max = 1 + 2 * std.enums.values(Option).len +
+    seat.events_count_max * event_argument_count_max + 2 * VirtualOperations.fault_count_max +
     3 * (Preferences.class_count_max + Preferences.party_count_max);
 const run_seconds = 60;
 const post_rate = 10;
@@ -62,6 +65,29 @@ const usage =
     \\  --idle-delay DELAY          Between visits, with a positive minimum (default 1s).
     \\  --expiry-delay DELAY        Extra wait after the full hold duration (default 1s).
     \\
+    \\Operation policy (per Operation)
+    \\  --admission-timeout DURATION    Time to dispatch the first POST (default 10s).
+    \\  --observation-timeout DURATION  Time from first POST dispatch (default 60s).
+    \\  --attempt-timeout DURATION      Time for one HTTP attempt (default 5s).
+    \\  --poll-interval DURATION        Time between healthy polls (default 1s).
+    \\  --poll-jitter DURATION          Maximum extra healthy poll delay (default 0ns).
+    \\  --backoff-initial DURATION      Initial retry backoff (default 2s).
+    \\  --backoff-max DURATION          Maximum retry backoff interval (default 10s).
+    \\  --max-posts N                   POST attempt budget (default 3).
+    \\  --max-gets N                    GET attempt budget (default 60).
+    \\  --reserve-recovery on|off       Allow one uncertain Reserve recovery POST (default on).
+    \\  --recovery-grace DURATION       Earliest recovery after ambiguous dispatch (default 3s).
+    \\
+    \\Scripted faults (repeatable, one-based per selector kind)
+    \\  --fault throttle-post:N     Return 429 on the Nth dispatched POST.
+    \\  --fault throttle-get:N      Return 429 on the Nth dispatched GET.
+    \\  --fault lose-reserve:N       Drop the reply after placing the Nth new Reserve hold.
+    \\
+    \\Reproduce a lost Reserve reply and its recovery POST with this command.
+    \\  seat-simulator scripted --fault lose-reserve:1 --completion-delay 6s \
+    \\    --entry-weights 0,1 --available-weights 1,0,0 --reserved-weights 1,0,0 \
+    \\    --browse-delay 0ns --confirm-delay 0ns --idle-delay 60s
+    \\
     \\Weights are unsigned integers. Zero excludes a choice.
     \\Class weights default to equal. With explicit weights, only specified tags are eligible.
     \\
@@ -81,8 +107,22 @@ const Settings = struct {
     completion_delay_ns: u64 = 0,
     fixtures: std.ArrayList(Fixture) = .empty,
     party_weights: std.ArrayList(Preferences.PartyWeight) = .empty,
+    faults: std.ArrayList(Fault) = .empty,
     preferences: Preferences = .{ .events = &.{} },
     visit_policy: VisitPolicy = .{},
+    operation_policy: @FieldType(simulator.Visit.Options, "policy") = .{
+        .routes = .{ .post = 0, .get = 1 },
+        .admission_timeout_ns = 10 * ns_per_s,
+        .observation_timeout_ns = 60 * ns_per_s,
+        .attempt_timeout_ns = 5 * ns_per_s,
+        .poll_interval_ns = ns_per_s,
+        .backoff_initial_ns = 2 * ns_per_s,
+        .backoff_max_ns = 10 * ns_per_s,
+        .post_count_max = 3,
+        .get_count_max = 60,
+        .recovery = .{ .grace_ns = 3 * ns_per_s },
+    },
+    reserve_recovery: bool = true,
 };
 
 const Fixture = struct {
@@ -118,6 +158,18 @@ const Option = enum {
     @"--confirm-delay",
     @"--idle-delay",
     @"--expiry-delay",
+    @"--admission-timeout",
+    @"--observation-timeout",
+    @"--attempt-timeout",
+    @"--poll-interval",
+    @"--poll-jitter",
+    @"--backoff-initial",
+    @"--backoff-max",
+    @"--max-posts",
+    @"--max-gets",
+    @"--reserve-recovery",
+    @"--recovery-grace",
+    @"--fault",
 
     fn value_count(option: Option) usize {
         return switch (option) {
@@ -214,6 +266,11 @@ fn parse_settings(arena: Allocator, arguments: []const []const u8) !Settings {
             .@"--class-weight", .@"--party-weight" => {
                 try apply_preference(arena, &settings, entry.option, entry.values);
             },
+            .@"--fault" => {
+                if (settings.faults.items.len == VirtualOperations.fault_count_max)
+                    return error.TooManyFaults;
+                try settings.faults.append(arena, try parse_fault(entry.values[0]));
+            },
             else => {
                 if (seen.contains(entry.option)) return error.DuplicateOption;
                 seen.insert(entry.option);
@@ -221,6 +278,8 @@ fn parse_settings(arena: Allocator, arguments: []const []const u8) !Settings {
             },
         }
     }
+    try settings.operation_policy.validate(.submit);
+    if (!settings.reserve_recovery) settings.operation_policy.recovery = null;
     if (settings.fixtures.items.len == 0) {
         try settings.fixtures.append(arena, .{ .id = default_event_id });
     }
@@ -241,6 +300,7 @@ fn parse_settings(arena: Allocator, arguments: []const []const u8) !Settings {
 
 fn apply_singleton(settings: *Settings, option: Option, value: []const u8) !void {
     const visit_policy = &settings.visit_policy;
+    const policy = &settings.operation_policy;
     switch (option) {
         .@"--seed" => settings.seed = try decimal(u64, value),
         .@"--user-id-offset" => settings.user_id_offset = try decimal(u64, value),
@@ -262,8 +322,36 @@ fn apply_singleton(settings: *Settings, option: Option, value: []const u8) !void
         .@"--confirm-delay" => visit_policy.confirm_delay = try parse_delay(value),
         .@"--idle-delay" => visit_policy.idle_delay = try parse_delay(value),
         .@"--expiry-delay" => visit_policy.expiry_delay = try parse_delay(value),
+        .@"--admission-timeout" => policy.admission_timeout_ns = try duration_ns(value),
+        .@"--observation-timeout" => policy.observation_timeout_ns = try duration_ns(value),
+        .@"--attempt-timeout" => policy.attempt_timeout_ns = try duration_ns(value),
+        .@"--poll-interval" => policy.poll_interval_ns = try duration_ns(value),
+        .@"--poll-jitter" => policy.poll_jitter_ns = try duration_ns(value),
+        .@"--backoff-initial" => policy.backoff_initial_ns = try duration_ns(value),
+        .@"--backoff-max" => policy.backoff_max_ns = try duration_ns(value),
+        .@"--max-posts" => policy.post_count_max = try decimal(u32, value),
+        .@"--max-gets" => policy.get_count_max = try decimal(u32, value),
+        .@"--reserve-recovery" => {
+            const recovery = std.meta.stringToEnum(enum { on, off }, value) orelse
+                return error.InvalidReserveRecovery;
+            settings.reserve_recovery = recovery == .on;
+        },
+        .@"--recovery-grace" => policy.recovery.?.grace_ns = try duration_ns(value),
         else => unreachable,
     }
+}
+
+fn parse_fault(value: []const u8) !Fault {
+    const kinds = std.StaticStringMap(Fault.Kind).initComptime(.{
+        .{ "throttle-post", .throttle_post },
+        .{ "throttle-get", .throttle_get },
+        .{ "lose-reserve", .lose_reserve },
+    });
+    const separator = std.mem.indexOfScalar(u8, value, ':') orelse return error.InvalidFaultSelector;
+    const kind = kinds.get(value[0..separator]) orelse return error.InvalidFaultSelector;
+    const occurrence = decimal(u32, value[separator + 1 ..]) catch return error.InvalidFaultSelector;
+    if (occurrence == 0) return error.InvalidFaultSelector;
+    return .{ .kind = kind, .occurrence = occurrence };
 }
 
 fn apply_preference(
@@ -455,18 +543,7 @@ fn run_scripted(
         .preferences = settings.preferences,
         .visit_policy = settings.visit_policy,
         .repeat_visits = true,
-        .policy = .{
-            .routes = .{ .post = 0, .get = 1 },
-            .admission_timeout_ns = 10 * ns_per_s,
-            .observation_timeout_ns = 60 * ns_per_s,
-            .attempt_timeout_ns = 5 * ns_per_s,
-            .poll_interval_ns = ns_per_s,
-            .backoff_initial_ns = 2 * ns_per_s,
-            .backoff_max_ns = 10 * ns_per_s,
-            .post_count_max = 3,
-            .get_count_max = 60,
-            .recovery = .{ .grace_ns = 3 * ns_per_s },
-        },
+        .policy = settings.operation_policy,
     });
     defer visit.deinit();
 
@@ -479,6 +556,7 @@ fn run_scripted(
         .operation_count_max = post_burst + post_rate * run_seconds,
         .reply_delay_ns = settings.http_delay_ns,
         .terminal_delay_ns = settings.completion_delay_ns,
+        .faults = settings.faults.items,
     });
     defer peer.deinit();
     var backend = try http.Backend.scripted_provider(allocator, 1, peer.reply_provider());

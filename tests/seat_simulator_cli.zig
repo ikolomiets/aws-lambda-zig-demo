@@ -265,7 +265,7 @@ test "scripted late confirmation reports the virtual peer's expiry Result" {
 }
 
 test "help lists the scripted interface" {
-    var buffer: [3072]u8 = undefined;
+    var buffer: [8192]u8 = undefined;
     const result = try output(&.{ "scripted", "--help" }, &buffer);
     for ([_][]const u8{
         "scripted",
@@ -294,8 +294,100 @@ test "help lists the scripted interface" {
         "--confirm-delay",
         "--idle-delay",
         "--expiry-delay",
+        "--admission-timeout",
+        "--observation-timeout",
+        "--attempt-timeout",
+        "--poll-interval",
+        "--poll-jitter",
+        "--backoff-initial",
+        "--backoff-max",
+        "--max-posts",
+        "--max-gets",
+        "--reserve-recovery",
+        "--recovery-grace",
+        "--fault throttle-post:N",
+        "--fault throttle-get:N",
+        "--fault lose-reserve:N",
+        "seat-simulator scripted --fault lose-reserve:1",
     }) |option| try contains(result, option);
     try testing.expect(std.mem.indexOf(u8, result, "live") == null);
+}
+
+test "scripted faults exercise query-only and POST recovery" {
+    const arguments = reserve_and_confirm ++ .{ "--entry-weights", "0,1", "--fault", "lose-reserve:1" };
+    var buffer: [512]u8 = undefined;
+    const immediate = try output(&arguments, &buffer);
+    try contains(immediate, "outcome=confirmed");
+    try contains(immediate, "operations=4 posts=4 gets=1");
+
+    const delayed = arguments ++ .{ "--completion-delay", "6s" };
+    try contains(try output(&delayed, &buffer), "operations=4 posts=5");
+    try contains(try output(&(delayed ++ .{ "--reserve-recovery", "off" }), &buffer), "operations=4 posts=4");
+    const spent = try output(&(delayed ++ .{ "--max-posts", "1" }), &buffer);
+    try contains(spent, "outcome=confirmed");
+    try contains(spent, "operations=4 posts=4");
+    const throttled = try output(&(delayed ++ .{ "--fault", "throttle-post:4" }), &buffer);
+    try contains(throttled, "outcome=confirmed");
+    try contains(throttled, "operations=4 posts=5");
+    const long_grace = try output(&(delayed ++ .{ "--recovery-grace", "7s" }), &buffer);
+    try contains(long_grace, "outcome=confirmed");
+    try contains(long_grace, "operations=4 posts=4");
+}
+
+test "scripted throttles retry both routes reproducibly without changing choices" {
+    const arguments = [_][]const u8{
+        "--entry-weights",     "0,1",
+        "--available-weights", "1,0,0",
+        "--reserved-weights",  "1,0,0",
+        "--party-weight",      "1",
+        "10",                  "--party-weight",
+        "2",                   "10",
+        "--browse-delay",      "100ms..400ms",
+        "--confirm-delay",     "100ms..400ms",
+        "--idle-delay",        "60s",
+        "--completion-delay",  "250ms",
+        "--poll-interval",     "500ms",
+        "--poll-jitter",       "100ms",
+    };
+    const faults = arguments ++ .{ "--fault", "throttle-get:1", "--fault", "throttle-post:1" };
+    var baseline_buffer: [512]u8 = undefined;
+    var fault_buffer: [512]u8 = undefined;
+    var repeat_buffer: [512]u8 = undefined;
+    const baseline = try output(&arguments, &baseline_buffer);
+    const fault = try output(&faults, &fault_buffer);
+    const repeat = try output(&faults, &repeat_buffer);
+    try testing.expectEqualStrings(fault, repeat);
+    try contains(baseline, "outcome=confirmed");
+    try contains(baseline, "operations=4 posts=4 gets=4");
+    try contains(fault, "operations=4 posts=5 gets=5");
+    var baseline_parts = std.mem.splitSequence(u8, baseline, " operations=4 posts=4 gets=4");
+    var fault_parts = std.mem.splitSequence(u8, fault, " operations=4 posts=5 gets=5");
+    try testing.expectEqualStrings(baseline_parts.first(), fault_parts.first());
+    try testing.expectEqualStrings(baseline_parts.rest(), fault_parts.rest());
+}
+
+test "scripted faults respect Retry-After, attempt deadlines and route budgets" {
+    const direct = reserve_and_confirm ++ .{ "--entry-weights", "0,1" };
+    const first_throttled = direct ++ .{ "--fault", "throttle-post:1" };
+    var buffer: [512]u8 = undefined;
+    const deadline = try output(&(first_throttled ++ .{
+        "--admission-timeout", "1s",  "--observation-timeout", "2s",
+        "--backoff-initial",   "1ms", "--backoff-max",         "1ms",
+    }), &buffer);
+    try contains(deadline, "operations=1 posts=1 gets=0");
+    try contains(deadline, "reason=observation_deadline unresolved=false");
+    const posts = try output(&(first_throttled ++ .{ "--max-posts", "1" }), &buffer);
+    try contains(posts, "reason=post_budget unresolved=false");
+    const gets = try output(&(direct ++ .{
+        "--fault", "lose-reserve:1", "--fault", "throttle-get:1", "--max-gets", "1",
+    }), &buffer);
+    try contains(gets, "operations=3 posts=3 gets=1");
+    try contains(gets, "reason=get_budget unresolved=true");
+    const attempt = try output(&(direct ++ .{
+        "--attempt-timeout", "1ms", "--http-delay", "2ms", "--max-gets", "1",
+    }), &buffer);
+    try contains(attempt, "operations=1 posts=1 gets=1");
+    try contains(attempt, "reason=get_budget unresolved=true");
 }
 
 test "invalid invocations fail before writing a visit outcome" {
@@ -327,6 +419,35 @@ test "invalid invocations fail before writing a visit outcome" {
         .{ .arguments = &.{ "--max-steps", "0" }, .err = error.InvalidVisitSteps },
         .{ .arguments = &.{ "--visit-timeout", "0ns" }, .err = error.InvalidVisitTimeout },
         .{ .arguments = &.{ "--max-refreshes", "0", "--max-refreshes", "1" }, .err = error.DuplicateOption },
+        .{ .arguments = &.{ "--admission-timeout", "0ns" }, .err = error.InvalidPolicy },
+        .{ .arguments = &.{ "--observation-timeout", "0ns" }, .err = error.InvalidPolicy },
+        .{ .arguments = &.{ "--attempt-timeout", "0ns" }, .err = error.InvalidPolicy },
+        .{ .arguments = &.{ "--poll-interval", "0ns" }, .err = error.InvalidPolicy },
+        .{ .arguments = &.{ "--poll-jitter", "1" }, .err = error.InvalidDuration },
+        .{ .arguments = &.{ "--backoff-initial", "0ns" }, .err = error.InvalidPolicy },
+        .{ .arguments = &.{ "--backoff-max", "1s" }, .err = error.InvalidPolicy },
+        .{ .arguments = &.{ "--max-posts", "0" }, .err = error.InvalidPolicy },
+        .{ .arguments = &.{ "--max-gets", "0" }, .err = error.InvalidPolicy },
+        .{ .arguments = &.{ "--max-gets", "4294967296" }, .err = error.InvalidNumber },
+        .{ .arguments = &.{ "--reserve-recovery", "true" }, .err = error.InvalidReserveRecovery },
+        .{
+            .arguments = &.{ "--reserve-recovery", "off", "--recovery-grace", "0ns" },
+            .err = error.InvalidPolicy,
+        },
+        .{
+            .arguments = &.{ "--poll-interval", "1s", "--poll-interval", "2s" },
+            .err = error.DuplicateOption,
+        },
+        .{ .arguments = &.{ "--fault", "unknown:1" }, .err = error.InvalidFaultSelector },
+        .{ .arguments = &.{ "--fault", "throttle-get" }, .err = error.InvalidFaultSelector },
+        .{ .arguments = &.{ "--fault", "throttle-post:0" }, .err = error.InvalidFaultSelector },
+        .{ .arguments = &.{ "--fault", "lose-reserve:1:2" }, .err = error.InvalidFaultSelector },
+        .{ .arguments = &.{ "--fault", "throttle-post:4294967296" }, .err = error.InvalidFaultSelector },
+        .{
+            .arguments = &.{ "--fault", "throttle-get:1", "--fault", "throttle-get:01" },
+            .err = error.DuplicateFault,
+        },
+        .{ .arguments = &.{ "live", "--fault", "throttle-post:1" }, .err = error.UnsupportedMode },
         .{
             .arguments = &.{ "--event-id", "00000000-0000-0000-0000-00000000000B" },
             .err = error.InvalidUUID,

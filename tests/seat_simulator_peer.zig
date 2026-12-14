@@ -471,6 +471,72 @@ test "accepted Reserve survives a lost response and replay at the Operation limi
     try testing.expect(try backend.next(backend.now()) == null);
 }
 
+test "fault ordinals count dispatches per route and only newly placed holds" {
+    const allocator = testing.allocator;
+    var scratch: std.heap.ArenaAllocator = .init(allocator);
+    defer scratch.deinit();
+    var peer = try Peer.init(allocator, &.{
+        .submission_url = url,
+        .tenant = tenant,
+        .events = &.{event},
+        .epoch_seconds = epoch,
+        .operation_count_max = 3,
+        .faults = &.{
+            .{ .kind = .lose_reserve, .occurrence = 2 },
+            .{ .kind = .throttle_get, .occurrence = 3 },
+            .{ .kind = .throttle_post, .occurrence = 1 },
+            .{ .kind = .lose_reserve, .occurrence = 1 },
+            .{ .kind = .throttle_get, .occurrence = 1 },
+        },
+    });
+    defer peer.deinit();
+    var backend = try http.Backend.scripted_provider(allocator, 1, peer.reply_provider());
+    defer {
+        backend.close();
+        backend.deinit();
+    }
+    const reserve: seat.Command = .{ .reserve_seats = .{
+        .event_id = event_id,
+        .class = premium,
+        .quantity = 2,
+    } };
+    try expect_throttle(&(try post(&backend, 1, reserve)));
+    try testing.expectEqual(4, peer.available[0][1]);
+    try testing.expectEqual(0, peer.operations.count());
+    try expect_throttle(&(try get(&backend, 1)));
+    try testing.expectEqual(404, (try get(&backend, 1)).completion.outcome.status);
+
+    const first_lost = try post(&backend, 1, reserve);
+    try testing.expectEqual(error.ConnectionResetByPeer, first_lost.completion.outcome.failure);
+    try testing.expectEqual(2, peer.available[0][1]);
+    const replay = try post(&backend, 1, reserve);
+    try testing.expectEqual(200, replay.completion.outcome.status);
+    try expect_throttle(&(try get(&backend, 1)));
+    const read = try get(&backend, 1);
+    try testing.expectEqualStrings(replay.body(), read.body());
+
+    var oversized = reserve;
+    oversized.reserve_seats.quantity = 3;
+    try expect_failure(scratch.allocator(), &(try post(&backend, 2, oversized)), .insufficient_seats);
+    try testing.expectEqual(2, peer.available[0][1]);
+    const second_lost = try post(&backend, 3, reserve);
+    try testing.expectEqual(error.ConnectionResetByPeer, second_lost.completion.outcome.failure);
+    try testing.expectEqual(0, peer.available[0][1]);
+    try testing.expectEqual(3, peer.operations.count());
+    const second_read = try get(&backend, 3);
+    const second_replay = try post(&backend, 3, reserve);
+    try testing.expectEqual(200, second_read.completion.outcome.status);
+    try testing.expectEqual(200, second_replay.completion.outcome.status);
+    try testing.expectEqualStrings(second_read.body(), second_replay.body());
+    try testing.expectEqual(0, peer.available[0][1]);
+}
+
+fn expect_throttle(response: *const Response) !void {
+    try testing.expectEqual(429, response.completion.outcome.status);
+    try testing.expectEqualStrings("2", response.completion.retry_after().?);
+    try testing.expectEqual(0, response.completion.length);
+}
+
 const ReserveRecoveryTrace = struct {
     peer: *Peer,
     visit: *const Visit,
@@ -481,6 +547,8 @@ const ReserveRecoveryTrace = struct {
     posts: u32 = 0,
     pending_gets: u32 = 0,
     terminal_gets: u32 = 0,
+    dispatches: [6]http.Time = undefined,
+    dispatches_len: usize = 0,
 
     fn provide(context: *anyopaque, request: *const http.Request, now: http.Time) !http.ProvidedReply {
         const self: *ReserveRecoveryTrace = @ptrCast(@alignCast(context));
@@ -488,6 +556,9 @@ const ReserveRecoveryTrace = struct {
         const reply = try provider.provide(provider.context, request, now);
         if (self.visit.command != .reserve_seats) return reply;
 
+        try testing.expect(self.dispatches_len < self.dispatches.len);
+        self.dispatches[self.dispatches_len] = now;
+        self.dispatches_len += 1;
         const pending = &self.visit.pending.?;
         try testing.expectEqualStrings(tenant, pending.tenant);
         try testing.expectEqualStrings("scripted-owner", self.visit.options.credential_ref);
@@ -525,6 +596,12 @@ const ReserveRecoveryTrace = struct {
 };
 
 test "Visit recovers a lost Reserve with one deduction, original expiry and one Result" {
+    const first = try run_reserve_recovery();
+    const second = try run_reserve_recovery();
+    try testing.expectEqual(first, second);
+}
+
+fn run_reserve_recovery() ![6]http.Time {
     const allocator = testing.allocator;
     var peer = try Peer.init(allocator, &.{
         .submission_url = url,
@@ -534,7 +611,7 @@ test "Visit recovers a lost Reserve with one deduction, original expiry and one 
         .operation_count_max = 3,
         .reply_delay_ns = 1,
         .terminal_delay_ns = 20,
-        .lose_first_reserve_reply = true,
+        .faults = &.{.{ .kind = .lose_reserve, .occurrence = 1 }},
     });
     defer peer.deinit();
     var random = std.Random.DefaultPrng.init(42);
@@ -598,6 +675,8 @@ test "Visit recovers a lost Reserve with one deduction, original expiry and one 
     try testing.expectEqual(trace.uuid, visit.command.confirm_seats.reservation_id);
     try testing.expectEqual(0, visit.unresolved.items.len);
     try expect_original_expiry(&peer, &trace);
+    try testing.expectEqual(trace.dispatches.len, trace.dispatches_len);
+    return trace.dispatches;
 }
 
 fn expect_original_expiry(peer: *Peer, trace: *const ReserveRecoveryTrace) !void {

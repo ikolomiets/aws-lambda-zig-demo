@@ -54,6 +54,19 @@ pub const PendingOperation = struct {
         get_count_max: u32,
         recovery: ?Recovery = null,
         clock: ?ClockAnchor = null,
+
+        pub fn validate(policy: *const Policy, start: Options.Start) error{InvalidPolicy}!void {
+            if (policy.admission_timeout_ns == 0 or policy.observation_timeout_ns == 0 or
+                policy.attempt_timeout_ns == 0 or policy.poll_interval_ns == 0 or
+                policy.backoff_initial_ns == 0 or policy.backoff_initial_ns > policy.backoff_max_ns or
+                policy.get_count_max == 0 or (start == .submit and policy.post_count_max == 0))
+            {
+                return error.InvalidPolicy;
+            }
+            if (policy.recovery) |recovery| {
+                if (recovery.grace_ns == 0) return error.InvalidPolicy;
+            }
+        }
     };
 
     pub const Recovery = struct {
@@ -87,7 +100,9 @@ pub const PendingOperation = struct {
         started_at: Time,
         policy: Policy,
         /// Observe an earlier uncertain submission whose original dispatch time is unknown.
-        start: enum { submit, observe } = .submit,
+        start: Start = .submit,
+
+        pub const Start = enum { submit, observe };
     };
 
     pub const Decision = union(enum) {
@@ -118,16 +133,7 @@ pub const PendingOperation = struct {
 
     pub fn init(allocator: std.mem.Allocator, options: *const Options) !PendingOperation {
         const policy = &options.policy;
-        if (policy.admission_timeout_ns == 0 or policy.observation_timeout_ns == 0 or
-            policy.attempt_timeout_ns == 0 or policy.poll_interval_ns == 0 or
-            policy.backoff_initial_ns == 0 or policy.backoff_initial_ns > policy.backoff_max_ns or
-            policy.get_count_max == 0 or (options.start == .submit and policy.post_count_max == 0))
-        {
-            return error.InvalidPolicy;
-        }
-        if (policy.recovery) |recovery| {
-            if (recovery.grace_ns == 0) return error.InvalidPolicy;
-        }
+        try policy.validate(options.start);
         const uri = std.Uri.parse(options.submission_url) catch return error.InvalidSubmissionUrl;
         if (uri.host == null or uri.user != null or uri.password != null or
             uri.query != null or uri.fragment != null or uri.path.isEmpty() or

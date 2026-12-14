@@ -586,6 +586,22 @@ test "successive closed visits clear the hold and keep independent random stream
     const jitter = streams.jitter.random();
     for (0..perturbed.jitter_draws) |_| _ = jitter.int(u64);
     try testing.expectEqual(jitter.int(u64), perturbed.jitter_next);
+
+    const throttled_script = comptime [_]http.Reply{.{
+        .expected = get_event.attempt(.POST),
+        .outcome = .{ .status = 429 },
+        .delay_ns = 1,
+    }} ++ script;
+    fixture.extra_jitter = false;
+    const throttled = try run_fixture(&throttled_script, second_check + 5, &fixture);
+    const retry_at = throttled.dispatch_times[1];
+    try testing.expect(retry_at >= 2 and retry_at <= 3);
+    for (baseline.dispatch_times[0..script.len], throttled.dispatch_times[1..throttled_script.len]) |before, after| {
+        try testing.expectEqual(before, after - retry_at);
+    }
+    try testing.expectEqual(baseline.outcomes, throttled.outcomes);
+    try testing.expectEqual(baseline.action_next, throttled.action_next);
+    try testing.expectEqual(baseline.think_next, throttled.think_next);
 }
 
 test "an availability observation below the party size ends the visit before Reserve" {

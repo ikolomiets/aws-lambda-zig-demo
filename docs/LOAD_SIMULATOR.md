@@ -22,7 +22,7 @@ runs repeated configurable Visits offline with one Eventgoer.
 | [Scheduler](#running-a-profile) | Drive open or closed workloads with timers, per-route rates and bursts, and [timed load profiles](#dynamic-load). |
 | [Operations API lifecycle](#operations-api-lifecycle) | Submit, validate and poll an Operation at a fixed interval with optional jitter. Back off on transient failures and support bounded recovery after an uncertain POST. |
 | [Seat Reservation Visit](../src/seat_simulator.zig) | Choose an allowlisted Seat Event, Party Size and Seat Class, then decide whether to refresh Seat Availability, reserve seats, confirm a Seat Reservation or leave. Use exact-request scripts or shared virtual inventory, with [query-first Reserve recovery](#reservation-specific-recovery-deadline). |
-| [Seat simulator CLI](#run-settings-and-shutdown) | Run a fixed closed population of one with configurable Event discovery, Eventgoer decisions, inventory and timing. |
+| [Seat simulator CLI](#run-settings-and-shutdown) | Run a fixed closed population of one with configurable Eventgoer decisions, inventory, Operation policy and deterministic [scripted faults](#reproduce-a-lost-reserve-reply). |
 | [Timings and counters](#built-in-timings-and-counters) | Track admission delay, HTTP latency, queue depth, slot use, completions and failures. |
 | [Tests](#validation) | Exercise scripted Operation lifecycles and loopback HTTP and HTTPS. A virtual-time test drives 10,000 participants through seven slots with one GET each. |
 
@@ -32,7 +32,7 @@ The following work extends the scripted visits to a measurable workload.
 
 | Order | Component | Work remaining |
 |---|---|---|
-| 1 | [Seat Reservation scenario](#proposed-seat-reservation-scenario) | Expose scripted fault controls through the CLI and manage live credentials. |
+| 1 | [Seat Reservation scenario](#proposed-seat-reservation-scenario) | Manage live credentials. |
 | 2 | [Workload controls](#size-the-workload-first) | Limit pending and unresolved Operations and enforce a total request budget that includes retries, polls and drain. |
 | 3 | [Statistical reporting](#proposed-experiment-report) | Produce per-Eventgoer summaries, histograms, percentiles, confirmation rates and business outcomes by command and Visit. |
 | 4 | [Simulator CLI](#run-settings-and-shutdown) | Validate settings, run scripted or live workloads, drain on interruption and write reports and recovery records. |
@@ -1117,6 +1117,59 @@ unsigned 64-bit integers. Zero excludes a choice, and each configured group's
 sum must fit in 64 bits. The available and reserved decision weights may all
 be zero to leave at that step. A delay takes one duration or an inclusive
 `MIN..MAX` range, such as `200ms..1s`. Use a unit on each endpoint.
+
+#### Operation policy
+
+Every Visit uses the same [deadlines and retry policy](#deadlines-and-retries).
+Each new Operation starts with its own POST and GET allowances. Durations use
+the same unit suffixes as the fixture delays.
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `--admission-timeout` | `10s` | Time from Operation start to first POST dispatch. |
+| `--observation-timeout` | `60s` | Time from first POST dispatch to observe the Result, including all retries. |
+| `--attempt-timeout` | `5s` | Time for one HTTP attempt within its Operation deadline. |
+| `--poll-interval` | `1s` | Delay after a healthy pending observation. |
+| `--poll-jitter` | `0ns` | Maximum extra delay after a healthy pending observation. |
+| `--backoff-initial` and `--backoff-max` | `2s` and `10s` | Bounds for exponential retry backoff. `Retry-After` can extend the wait. |
+| `--max-posts` and `--max-gets` | `3` and `60` | Dispatched attempts per route, including retries and recovery. |
+| `--reserve-recovery on\|off` | `on` | Allow one recovery POST after an uncertain Reserve. GET polling continues within its own limits with recovery disabled or the POST allowance spent. |
+| `--recovery-grace` | `3s` | Minimum age of an ambiguous Reserve dispatch before a recovery POST is eligible. |
+
+Timeouts, poll interval, backoff durations, recovery grace and attempt allowances
+must be positive. The maximum backoff must be at least the initial backoff.
+Recovery also requires qualifying observations and respects the
+[Reserve cutoff](#reservation-specific-recovery-deadline).
+
+#### Reproduce a lost Reserve reply
+
+Use repeatable `--fault KIND:N` with scripted execution. Supply up to 1,024
+distinct selectors. `N` is a positive 32-bit occurrence number. Each kind has
+its own counter across the run. Selector argument order does not affect dispatch.
+
+- `throttle-post:N` and `throttle-get:N` count dispatches on their respective
+  routes, including retries and recovery. The selected attempt returns `429`
+  with `Retry-After: 2` before applying the request.
+- `lose-reserve:N` counts newly placed holds. The peer saves the hold and its
+  Operation before dropping the original reply. Replays and failed Reserves
+  do not advance this counter.
+
+The following run loses the first Reserve reply and delays terminal Results
+long enough for a recovery POST. The Visit confirms with `operations=4 posts=5`.
+
+```sh
+zig-out/bin/seat-simulator scripted --fault lose-reserve:1 --completion-delay 6s \
+  --entry-weights 0,1 --available-weights 1,0,0 --reserved-weights 1,0,0 \
+  --browse-delay 0ns --confirm-delay 0ns --idle-delay 60s
+```
+
+Use `--completion-delay 0ns` to see the Result on the first GET after the
+lost reply. With `6s` of delay, add `--fault throttle-post:4` to throttle the
+recovery POST and continue polling. Repeating a run with the same settings
+and seed reproduces its output. Faults and retry jitter leave the Eventgoer's
+random streams for decisions and think times independent.
+
+#### Visit output
 
 `--help` lists available options. The CLI writes one plain-text outcome line
 per numbered Visit with the entry path, any chosen Seat Event, Seat Class and
