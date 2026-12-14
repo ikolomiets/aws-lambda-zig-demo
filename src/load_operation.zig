@@ -63,8 +63,19 @@ pub const PendingOperation = struct {
         domain_window_ns: ?u64 = null,
     };
 
-    /// A wall-clock and monotonic sample from the same instant for HTTP-date Retry-After values.
-    pub const ClockAnchor = struct { unix_ns: i96, monotonic: Time };
+    /// A wall-clock and monotonic sample from the same instant.
+    pub const ClockAnchor = struct {
+        unix_ns: i96,
+        monotonic: Time,
+
+        pub fn monotonic_at(anchor: ClockAnchor, unix_ns: i96) Time {
+            return anchor.monotonic +| (unix_ns -| anchor.unix_ns);
+        }
+
+        pub fn unix_at(anchor: ClockAnchor, monotonic: Time) i96 {
+            return anchor.unix_ns +| (monotonic -| anchor.monotonic);
+        }
+    };
 
     pub const Options = struct {
         /// Borrow the URL and headers, including their bytes, until deinit.
@@ -483,7 +494,7 @@ fn retry_after_deadline(
     if (decimal(text)) |seconds| return finished +| (@as(Time, seconds) * ns_per_s);
     const anchor = clock orelse return null;
     const unix_seconds = http_date_seconds(text) orelse return null;
-    return anchor.monotonic +| ((@as(Time, unix_seconds) * ns_per_s) -| anchor.unix_ns);
+    return anchor.monotonic_at(@as(Time, unix_seconds) * ns_per_s);
 }
 
 fn decimal(text: []const u8) ?u64 {

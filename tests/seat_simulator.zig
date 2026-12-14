@@ -4,6 +4,7 @@ const seat = @import("seat_reservation");
 const simulator = @import("seat_simulator");
 const Visit = simulator.Visit;
 const testing = std.testing;
+const ns_per_s = std.time.ns_per_s;
 const reserve_and_confirm: simulator.VisitPolicy = .{
     .available_weights = .{ 1, 0, 0 },
     .reserved_weights = .{ 1, 0, 0 },
@@ -92,6 +93,11 @@ const immediate = [_]http.Reply{
     reserve_seats.success(.POST, reserved),
     confirm_seats.success(.POST, confirmed),
 };
+const lost_reserve: http.Reply = .{
+    .expected = reserve_seats.attempt(.POST),
+    .outcome = .{ .status = 503 },
+    .delay_ns = 1,
+};
 
 const Exchange = struct {
     id: []const u8,
@@ -160,9 +166,11 @@ const Observation = struct {
     outcome: Visit.Outcome,
     reservation: ?u128,
     operations: u32,
+    unresolved_count: usize,
+    late_reserve_success: bool,
     contentions: u32,
     switches: u32,
-    dispatch_times: [8]http.Time,
+    dispatch_times: [12]http.Time,
     poll_waits: u32,
     shutdowns: u32,
     starts: [2]http.Time,
@@ -177,7 +185,7 @@ const Observation = struct {
 const Driver = struct {
     visit: *Visit,
     scheduler: *const http.Scheduler,
-    dispatch_times: [8]http.Time = @splat(0),
+    dispatch_times: [12]http.Time = @splat(0),
     attempts: usize = 0,
     poll_waits: u32 = 0,
     shutdowns: u32 = 0,
@@ -266,6 +274,16 @@ const Fixture = struct {
     visits: usize = 1,
     extra_jitter: bool = false,
     post_rate: u32 = std.time.ns_per_s,
+    clock: @FieldType(Visit.Options, "clock") = .{
+        .unix_ns = 1_700_000_000 * ns_per_s,
+        .monotonic = 0,
+    },
+    expected_recovery: ?struct {
+        uuid: []const u8,
+        request: []const u8,
+        dispatch_index: usize,
+        reason: Visit.RecoveryRecord.Reason,
+    } = null,
     policy: @FieldType(Visit.Options, "policy") = .{
         .routes = .{ .post = 0, .get = 1 },
         .admission_timeout_ns = 20,
@@ -284,11 +302,12 @@ fn run_fixture(script: []const http.Reply, duration_ns: u64, fixture: *const Fix
     var uuid_bytes: UuidBytes = .{};
     var visit = try Visit.init(allocator, &.{
         .seed = 42,
-        .epoch_seconds = 1_700_000_000,
+        .clock = fixture.clock,
         .uuid_random = .init(&uuid_bytes, UuidBytes.fill),
         .submission_url = url,
         .headers = headers,
         .tenant = "tenant-a",
+        .credential_ref = "scripted-owner",
         .preferences = fixture.preferences,
         .visit_policy = fixture.visit_policy,
         .repeat_visits = fixture.visits > 1,
@@ -322,6 +341,17 @@ fn run_fixture(script: []const http.Reply, duration_ns: u64, fixture: *const Fix
     try testing.expectEqual(fixture.visits, driver.dispositions);
     try testing.expect(visit.pending == null);
     if (fixture.visits == 1) try testing.expectEqual(visit.operations_finished, uuid_bytes.next - 1);
+    if (fixture.expected_recovery) |expected| {
+        try testing.expectEqual(1, visit.unresolved.items.len);
+        const record = &visit.unresolved.items[0];
+        try testing.expectEqual(try seat.canonical_uuid(expected.uuid), record.uuid);
+        try testing.expectEqualStrings("scripted-owner", record.credential_ref);
+        try testing.expectEqualStrings("tenant-a", record.tenant);
+        try testing.expectEqualStrings(expected.request, record.request);
+        try testing.expectEqual(driver.dispatch_times[expected.dispatch_index], record.first_post_at);
+        try testing.expectEqual(expected.reason, record.reason);
+        try testing.expectEqual(1, record.visit_number);
+    }
     return .{
         .outcome = visit.outcome.?,
         .reservation = if (visit.command == .confirm_seats)
@@ -329,6 +359,8 @@ fn run_fixture(script: []const http.Reply, duration_ns: u64, fixture: *const Fix
         else
             null,
         .operations = visit.operations_finished,
+        .unresolved_count = visit.unresolved.items.len,
+        .late_reserve_success = visit.late_reserve_success,
         .contentions = visit.contentions,
         .switches = visit.class_switches,
         .dispatch_times = driver.dispatch_times,
@@ -460,6 +492,7 @@ test "queued Reserve expires at the sale cutoff before the next POST token" {
         get_event.success(.POST, short_sale), immediate[1],
     }, 2 * std.time.ns_per_s, &fixture);
     try testing.expectEqual(.outside_sale_window, observed.outcome);
+    try testing.expectEqual(0, observed.unresolved_count);
     try testing.expectEqual(std.time.ns_per_s, observed.ends[0]);
     try testing.expectEqualSlices(http.Time, &.{ 0, std.time.ns_per_s / 2 }, observed.dispatch_times[0..2]);
 }
@@ -824,6 +857,130 @@ test "an uncertain Reserve queries its original UUID and stops unresolved at the
     try testing.expectEqual(3, observed.operations);
     try testing.expectEqual(0, observed.contentions);
     try testing.expectEqual(0, observed.switches);
+}
+
+test "a missing Reserve before acceptance can recover the original submission" {
+    const missing: http.Reply = .{
+        .expected = reserve_seats.attempt(.GET),
+        .outcome = .{ .status = 404 },
+        .delay_ns = 1,
+    };
+    var fixture: Fixture = .{};
+    fixture.policy.recovery = .{ .grace_ns = 2 };
+    const observed = try run_fixture(&.{
+        immediate[0], immediate[1], lost_reserve, missing, missing, immediate[2], immediate[3],
+    }, 100, &fixture);
+    try testing.expectEqual(try seat.canonical_uuid(confirmation_id), observed.outcome.confirmed);
+    try testing.expectEqual(4, observed.operations);
+}
+
+test "a queued recovery drops at the exclusive sale cutoff from the paired clock" {
+    const cutoff = ns_per_s / 2;
+    var fixture: Fixture = .{
+        .post_rate = 6,
+        .clock = .{
+            .unix_ns = 1_700_000_000 * ns_per_s + 3 * ns_per_s / 4,
+            .monotonic = ns_per_s / 4,
+        },
+    };
+    fixture.visit_policy.reserved_weights = .{ 0, 1, 0 };
+    fixture.policy.admission_timeout_ns = ns_per_s;
+    fixture.policy.observation_timeout_ns = ns_per_s;
+    fixture.policy.attempt_timeout_ns = ns_per_s;
+    fixture.policy.recovery = .{ .grace_ns = 2 };
+    const pending = reserve_seats.reply(.GET, submitted);
+    const observed = try run_fixture(&.{
+        get_event.success(.POST, short_sale),  immediate[1], lost_reserve, pending, pending,
+        reserve_seats.success(.GET, reserved),
+    }, 2 * ns_per_s, &fixture);
+    try testing.expect(observed.dispatch_times[4] < cutoff);
+    try testing.expectEqual(cutoff, observed.dispatch_times[5]);
+    try testing.expectEqual(.abandoned, observed.outcome);
+    try testing.expectEqual(3, observed.operations);
+}
+
+test "an acknowledged Reserve and a lost Confirm stay query-only" {
+    const lost: http.Reply = .{
+        .expected = confirm_seats.attempt(.POST),
+        .outcome = .{ .status = 503 },
+        .delay_ns = 1,
+    };
+    var fixture: Fixture = .{};
+    fixture.policy.recovery = .{ .grace_ns = 2 };
+    const observed = try run_fixture(&.{
+        immediate[0],                           immediate[1],                         reserve_seats.reply(.POST, submitted),
+        reserve_seats.reply(.GET, submitted),   reserve_seats.reply(.GET, submitted), reserve_seats.success(.GET, reserved),
+        lost,                                   confirm_seats.reply(.GET, submitted), confirm_seats.reply(.GET, submitted),
+        confirm_seats.success(.GET, confirmed),
+    }, 100, &fixture);
+    try testing.expectEqual(try seat.canonical_uuid(confirmation_id), observed.outcome.confirmed);
+    try testing.expectEqual(4, observed.operations);
+    try testing.expectEqual(0, observed.unresolved_count);
+}
+
+test "a Reserve success observed after the hold window leaves usability to Confirm" {
+    var fixture: Fixture = .{};
+    fixture.policy.observation_timeout_ns = 60 * ns_per_s;
+    fixture.policy.poll_interval_ns = 15 * ns_per_s;
+    fixture.policy.get_count_max = 4;
+    fixture.policy.recovery = .{ .grace_ns = 30 * ns_per_s };
+    const pending = reserve_seats.reply(.GET, submitted);
+    const reserve_script = [_]http.Reply{
+        immediate[0],                          immediate[1], lost_reserve, pending, pending, pending,
+        reserve_seats.success(.GET, reserved),
+    };
+    for ([_]http.Reply{ immediate[3], confirm_seats.failure("reservation_expired") }) |confirm| {
+        const script = reserve_script ++ [_]http.Reply{confirm};
+        const observed = try run_fixture(&script, 61 * ns_per_s, &fixture);
+        try testing.expect(observed.late_reserve_success);
+        try testing.expectEqual(4, observed.operations);
+        try testing.expectEqual(0, observed.unresolved_count);
+        if (std.mem.eql(u8, confirm.body, immediate[3].body)) {
+            try testing.expectEqual(try seat.canonical_uuid(confirmation_id), observed.outcome.confirmed);
+        } else {
+            try testing.expectEqual(.reservation_expired, observed.outcome.operation_failed);
+        }
+    }
+    fixture.visit_policy.reserved_weights = .{ 0, 1, 0 };
+    const observed = try run_fixture(&reserve_script, 61 * ns_per_s, &fixture);
+    try testing.expect(observed.late_reserve_success);
+    try testing.expectEqual(.left, observed.outcome);
+}
+
+test "Visit retains the original submission for unresolved delivery and invalid Results" {
+    const rejected: http.Reply = .{
+        .expected = reserve_seats.attempt(.POST),
+        .outcome = .{ .status = 400 },
+        .delay_ns = 1,
+    };
+    const pending = reserve_seats.reply(.GET, submitted);
+    const invalid = reserve_seats.success(.POST, premium_reserved);
+    const cases = [_]struct { tail: []const http.Reply, reason: Visit.RecoveryRecord.Reason }{
+        .{ .tail = &.{ lost_reserve, pending }, .reason = .{ .delivery = .get_budget } },
+        .{ .tail = &.{invalid}, .reason = .{ .invalid_result = error.MismatchedClass } },
+        .{ .tail = &.{rejected}, .reason = .{ .delivery = .{ .rejected = 400 } } },
+    };
+    for (cases, 0..) |case, index| {
+        var script: [4]http.Reply = undefined;
+        @memcpy(script[0..2], immediate[0..2]);
+        @memcpy(script[2..][0..case.tail.len], case.tail);
+        var fixture: Fixture = .{ .post_rate = 2 };
+        fixture.policy.admission_timeout_ns = ns_per_s;
+        fixture.policy.get_count_max = 1;
+        if (index < 2) fixture.expected_recovery = .{
+            .uuid = reserve_seats.id,
+            .request = reserve_seats.attempt(.POST).body,
+            .dispatch_index = 2,
+            .reason = case.reason,
+        };
+        const observed = try run_fixture(script[0 .. 2 + case.tail.len], 2 * ns_per_s, &fixture);
+        try testing.expectEqual(ns_per_s, observed.dispatch_times[2]);
+        if (index == 2) {
+            try testing.expectEqual(0, observed.unresolved_count);
+            try testing.expect(!observed.outcome.operation_stopped.unresolved);
+            try testing.expectEqual(case.reason.delivery, observed.outcome.operation_stopped.reason);
+        }
+    }
 }
 
 test "a final completion at shutdown records one confirmation" {

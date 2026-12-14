@@ -257,6 +257,51 @@ test "recovery uses the earliest observation retention or scenario deadline" {
     }
 }
 
+test "a qualifying GET finishing at each recovery cutoff cannot republish" {
+    const first_post_at = 10 * second;
+    for ([_]enum { observation, retention, hold, sale }{
+        .observation, .retention, .hold, .sale,
+    }) |limit| {
+        const window: u64 = if (limit == .retention) 86_400 * second else 8 * second;
+        const cutoff = first_post_at + window;
+        var options = defaults;
+        options.policy.admission_timeout_ns = 2 * first_post_at;
+        options.policy.observation_timeout_ns = if (limit == .observation) window else 3 * window;
+        options.policy.attempt_timeout_ns = 2 * second;
+        options.policy.backoff_initial_ns = 1;
+        options.policy.poll_interval_ns = window - 3 * second - 1;
+        options.policy.recovery = .{
+            .grace_ns = second,
+            .domain_window_ns = if (limit == .hold) window else null,
+            .domain_deadline = if (limit == .sale) cutoff else null,
+        };
+        var driver = try Driver.init(&options);
+        defer driver.deinit();
+        var script = [_]http.Reply{
+            reply(post, 503, "uncertain"), reply(get, 404, "missing"),
+            reply(get, 200, submitted),    reply(get, 200, success),
+        };
+        for (&script) |*entry| entry.delay_ns = second;
+        const observation = limit == .observation;
+        try driver.run(script[0..if (observation) 3 else 4], &.{
+            phase(first_post_at, &.{ off, full }),
+            phase(3 * window, &.{ full, full }),
+        });
+        try testing.expectEqual(first_post_at, driver.pending.first_post_at.?);
+        try testing.expectEqual(cutoff, driver.pending.recovery_post_deadline.?);
+        try testing.expectEqual(cutoff - second, driver.trace[2]);
+        try testing.expectEqual(1, driver.pending.post_count);
+        try testing.expect(!driver.pending.recovery_post_sent);
+        if (observation) {
+            try testing.expectEqual(cutoff, driver.terminal_time);
+            try testing.expectEqual(.observation_deadline, driver.terminal.?.stopped.reason);
+        } else {
+            try testing.expectEqual(cutoff + options.policy.poll_interval_ns, driver.trace[3]);
+            try testing.expectEqual(7, driver.terminal.?.success);
+        }
+    }
+}
+
 test "missing after acceptance is unresolved and resuming stays query-only" {
     var options = defaults;
     options.policy.recovery = .{ .grace_ns = 1 };

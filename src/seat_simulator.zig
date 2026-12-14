@@ -6,6 +6,7 @@ const operation = @import("operation");
 const seat = @import("seat_reservation");
 const assert = std.debug.assert;
 const Scheduler = http.Scheduler;
+const ns_per_s = std.time.ns_per_s;
 
 pub const VirtualOperations = @import("seat_simulator_peer.zig").VirtualOperations;
 
@@ -123,10 +124,14 @@ pub const Visit = struct {
     contentions: u32 = 0,
     refreshes: u32 = 0,
     operations_finished: u32 = 0,
+    late_reserve_success: bool = false,
+    /// Owns recovery records across Visits until deinit.
+    unresolved: std.ArrayList(RecoveryRecord) = .empty,
     outcome: ?Outcome = null,
 
     const EventTiming = struct {
         hold_ns: u64,
+        reserve_end: http.Time,
         sale_end: http.Time,
     };
 
@@ -147,19 +152,35 @@ pub const Visit = struct {
         number: u32 = 1,
         seed: u64,
         user_id_offset: u64 = 0,
-        /// Unix time at the scheduler's time zero.
-        epoch_seconds: operation.UnixSeconds,
+        clock: PendingOperation.ClockAnchor,
         /// Borrow the UUID generator's backing state for the visit.
         uuid_random: std.Random,
-        /// Borrow the URL, headers and tenant, including their bytes, for the visit.
+        /// Borrow the URL, headers, tenant and non-secret credential reference until deinit.
         submission_url: []const u8,
         headers: []const std.http.Header = &.{},
         tenant: []const u8,
+        credential_ref: []const u8,
         /// Borrow the preference slices and class map for the visit.
         preferences: Preferences,
         visit_policy: VisitPolicy = .{},
         repeat_visits: bool = false,
+        /// Recovery is opt-in and applies only to Reserve. The Visit adds the Event cutoffs.
         policy: PendingOperation.Policy,
+    };
+
+    pub const RecoveryRecord = struct {
+        uuid: u128,
+        tenant: []const u8,
+        credential_ref: []const u8,
+        request: []const u8,
+        first_post_at: http.Time,
+        visit_number: u32,
+        reason: Reason,
+
+        pub const Reason = union(enum) {
+            delivery: PendingOperation.Stop.Reason,
+            invalid_result: anyerror,
+        };
     };
 
     pub const Outcome = union(enum) {
@@ -181,10 +202,11 @@ pub const Visit = struct {
 
     pub fn init(allocator: std.mem.Allocator, options: *const Options) !Visit {
         assert(options.number > 0);
-        if (options.policy.recovery != null) return error.InvalidVisitPolicy;
-        if (options.epoch_seconds < 0 or options.epoch_seconds > seat.timestamp_max) {
-            return error.InvalidVirtualEpoch;
+        if (options.policy.recovery) |recovery| {
+            if (recovery.grace_ns == 0) return error.InvalidVisitPolicy;
         }
+        const unix_seconds = @divFloor(options.clock.unix_ns, ns_per_s);
+        if (unix_seconds < 0 or unix_seconds > seat.timestamp_max) return error.InvalidClockAnchor;
         try options.preferences.validate();
         try options.visit_policy.validate();
         const user_id = try std.math.add(u64, options.user_id_offset, @intCast(options.id));
@@ -205,6 +227,9 @@ pub const Visit = struct {
     /// If the run aborts, the scheduler drains any borrowed request bytes before returning.
     pub fn deinit(self: *Visit) void {
         if (self.pending) |*pending| pending.deinit();
+        const allocator = self.arena.child_allocator;
+        for (self.unresolved.items) |record| allocator.free(record.request);
+        self.unresolved.deinit(allocator);
         self.arena.deinit();
         self.* = undefined;
     }
@@ -257,24 +282,54 @@ pub const Visit = struct {
                 action.request.deadline = @min(action.request.deadline, cutoff);
                 return action;
             }
+            // PendingOperation applies the sale cutoff to recovery before proposing a POST.
+            assert(!self.pending.?.publication_uncertain);
+            assert(!self.pending.?.acceptance_observed);
         }
+        return self.finish_operation(&decision, event.now);
+    }
 
+    fn finish_operation(
+        self: *Visit,
+        decision: *const PendingOperation.Decision,
+        now: http.Time,
+    ) !Scheduler.Action {
         // Completion, queue expiry and shutdown return the attempt bytes before this callback.
-        self.pending.?.deinit();
-        self.pending = null;
         self.operations_finished += 1;
         assert(self.operations_finished <= self.options.visit_policy.steps_max);
-        const next: Next = switch (decision) {
+        const next: Next = switch (decision.*) {
             .action => .{ .end = .outside_sale_window },
-            .stopped => |stopped| .{ .end = .{ .operation_stopped = stopped } },
-            .result => |*result| self.accept_result(result, event.now) catch |err|
-                return self.finish(.{ .invalid_result = err }, event.now),
+            .stopped => |stopped| next: {
+                if (stopped.unresolved) try self.retain_unresolved(.{ .delivery = stopped.reason });
+                break :next .{ .end = .{ .operation_stopped = stopped } };
+            },
+            .result => |*result| self.accept_result(result, now) catch |err| next: {
+                try self.retain_unresolved(.{ .invalid_result = err });
+                break :next .{ .end = .{ .invalid_result = err } };
+            },
         };
-        if (next == .end) return self.finish(next.end, event.now);
+        self.pending.?.deinit();
+        self.pending = null;
+        if (next == .end) return self.finish(next.end, now);
 
         // A completion at shutdown must not start another Operation.
         self.phase = .ready;
-        return .{ .wake_at = @min(event.now + next.wait_ns, self.visit_deadline()) };
+        return .{ .wake_at = @min(now + next.wait_ns, self.visit_deadline()) };
+    }
+
+    fn retain_unresolved(self: *Visit, reason: RecoveryRecord.Reason) !void {
+        const pending = &self.pending.?;
+        const allocator = self.arena.child_allocator;
+        try self.unresolved.ensureUnusedCapacity(allocator, 1);
+        self.unresolved.appendAssumeCapacity(.{
+            .uuid = pending.uuid,
+            .tenant = self.options.tenant,
+            .credential_ref = self.options.credential_ref,
+            .request = try allocator.dupe(u8, pending.original_request),
+            .first_post_at = pending.first_post_at.?,
+            .visit_number = self.number,
+            .reason = reason,
+        });
     }
 
     fn begin(self: *Visit, now: http.Time) !void {
@@ -296,6 +351,7 @@ pub const Visit = struct {
         self.contentions = 0;
         self.refreshes = 0;
         self.operations_finished = 0;
+        self.late_reserve_success = false;
         self.outcome = null;
         if (self.choose(&self.options.preferences.entry_weights).? == 1) {
             self.entry = .direct;
@@ -316,7 +372,7 @@ pub const Visit = struct {
 
     fn sale_cutoff(self: *const Visit) ?http.Time {
         return switch (self.command) {
-            .reserve_seats => self.timing.?.sale_end - self.timing.?.hold_ns,
+            .reserve_seats => self.timing.?.reserve_end,
             .confirm_seats => self.timing.?.sale_end,
             else => null,
         };
@@ -335,13 +391,25 @@ pub const Visit = struct {
             .name = "SeatReservation",
             .body = self.command,
         }, .{});
+        var policy = self.options.policy;
+        policy.clock = self.options.clock;
+        if (self.command == .reserve_seats) {
+            if (policy.recovery) |*recovery| {
+                const cutoff = self.sale_cutoff().?;
+                const hold_ns = self.timing.?.hold_ns;
+                recovery.domain_deadline = @min(recovery.domain_deadline orelse cutoff, cutoff);
+                recovery.domain_window_ns = @min(recovery.domain_window_ns orelse hold_ns, hold_ns);
+            }
+        } else {
+            policy.recovery = null;
+        }
         return PendingOperation.init(self.arena.child_allocator, &.{
             .submission_url = self.options.submission_url,
             .headers = self.options.headers,
             .tenant = self.options.tenant,
             .request = request,
             .started_at = now,
-            .policy = self.options.policy,
+            .policy = policy,
         });
     }
 
@@ -356,7 +424,7 @@ pub const Visit = struct {
             return .{ .end = .{ .operation_failed = failure } };
         }
         assert(now >= 0);
-        const now_seconds = self.options.epoch_seconds + @divFloor(now, std.time.ns_per_s);
+        const now_seconds = @divFloor(self.options.clock.unix_at(now), ns_per_s);
         const payload = &result.success;
         switch (self.command) {
             .get_events => {
@@ -386,6 +454,9 @@ pub const Visit = struct {
                 if (quantity != reserve.quantity) return error.MismatchedQuantity;
                 const reservation_id = try uuid_field(payload, "reservation_id");
                 try seat.validate_native_id(reservation_id);
+                const first_post_at = self.pending.?.first_post_at.?;
+                // A Result can establish creation even after the original hold window elapses.
+                self.late_reserve_success = now >= first_post_at +| self.timing.?.hold_ns;
                 // The numeric UUID survives reuse of the callback arena and response buffer.
                 self.command = .{ .confirm_seats = .{
                     .event_id = reserve.event_id,
@@ -414,16 +485,18 @@ pub const Visit = struct {
     ) !Next {
         if (try seat.validate_get_event_payload(payload) != event_id) return error.MismatchedEvent;
         if (!event_ready(payload)) return .{ .end = .event_not_ready };
-        const now_seconds = self.options.epoch_seconds + @divFloor(now, std.time.ns_per_s);
+        const now_seconds = @divFloor(self.options.clock.unix_at(now), ns_per_s);
         if (!reservations_open(payload, now_seconds)) return .{ .end = .outside_sale_window };
         if (self.visit_limit(now)) |limit| return .{ .end = limit };
-        const end = payload.object.get("sale_ends_at").?.integer;
+        const end_unix_ns = @as(i96, @intCast(payload.object.get("sale_ends_at").?.integer)) *
+            ns_per_s;
         const hold_ns: u64 = @as(u64, @intCast(payload.object.get("timeout_seconds").?.integer)) *
-            std.time.ns_per_s;
+            ns_per_s;
+        const clock = self.options.clock;
         self.timing = .{
             .hold_ns = hold_ns,
-            .sale_end = (@as(http.Time, @intCast(end)) - self.options.epoch_seconds) *
-                std.time.ns_per_s,
+            .reserve_end = clock.monotonic_at(end_unix_ns - hold_ns),
+            .sale_end = clock.monotonic_at(end_unix_ns),
         };
 
         const parties = self.options.preferences.parties;
@@ -449,7 +522,7 @@ pub const Visit = struct {
         const visit_policy = &self.options.visit_policy;
         const timing = self.timing.?;
         var weights = visit_policy.available_weights;
-        if (now >= timing.sale_end - timing.hold_ns) weights[0] = 0;
+        if (now >= timing.reserve_end) weights[0] = 0;
         if (self.refreshes == visit_policy.refreshes_max) weights[1] = 0;
         switch (self.choose(&weights) orelse return .{ .end = .left }) {
             0 => {
@@ -483,7 +556,7 @@ pub const Visit = struct {
         const think = self.streams.think.random();
         return switch (self.choose(&weights) orelse return .{ .end = .left }) {
             0 => .{ .wait_ns = visit_policy.confirm_delay.sample(think) },
-            1 => .{ .end = .abandoned },
+            1 => .{ .end = if (self.late_reserve_success) .left else .abandoned },
             2 => .{
                 .wait_ns = @as(http.Time, timing.hold_ns) + visit_policy.expiry_delay.sample(think),
             },

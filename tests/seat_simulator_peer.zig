@@ -59,10 +59,11 @@ test "two visits see the last seat and only one can reserve and confirm it" {
         visit.* = try Visit.init(allocator, &.{
             .id = id,
             .seed = 42,
-            .epoch_seconds = epoch,
+            .clock = .{ .unix_ns = epoch * ns_per_s, .monotonic = 0 },
             .uuid_random = random.random(),
             .submission_url = url,
             .tenant = tenant,
+            .credential_ref = "scripted-owner",
             .preferences = .{
                 .events = &.{.{ .event_id = event_id }},
                 .classes = weights,
@@ -468,6 +469,161 @@ test "accepted Reserve survives a lost response and replay at the Operation limi
     try testing.expectEqual(error.Canceled, completion.outcome.failure);
     try testing.expectEqual(0, completion.length);
     try testing.expect(try backend.next(backend.now()) == null);
+}
+
+const ReserveRecoveryTrace = struct {
+    peer: *Peer,
+    visit: *const Visit,
+    first_dispatch: http.Time = undefined,
+    input: [1024]u8 = undefined,
+    input_len: usize = 0,
+    uuid: u128 = undefined,
+    posts: u32 = 0,
+    pending_gets: u32 = 0,
+    terminal_gets: u32 = 0,
+
+    fn provide(context: *anyopaque, request: *const http.Request, now: http.Time) !http.ProvidedReply {
+        const self: *ReserveRecoveryTrace = @ptrCast(@alignCast(context));
+        const provider = self.peer.reply_provider();
+        const reply = try provider.provide(provider.context, request, now);
+        if (self.visit.command != .reserve_seats) return reply;
+
+        const pending = &self.visit.pending.?;
+        try testing.expectEqualStrings(tenant, pending.tenant);
+        try testing.expectEqualStrings("scripted-owner", self.visit.options.credential_ref);
+        try testing.expectEqualStrings("Bearer fixture", request.attempt.headers[0].value);
+        try testing.expectEqual(2, self.peer.available[0][1]);
+        if (request.attempt.method == .POST) {
+            self.posts += 1;
+            if (self.posts == 1) {
+                try testing.expectEqual(error.ConnectionResetByPeer, reply.outcome.failure);
+                self.first_dispatch = now;
+                self.uuid = pending.uuid;
+                self.input_len = request.attempt.body.len;
+                @memcpy(self.input[0..self.input_len], request.attempt.body);
+            } else {
+                try testing.expectEqual(2, self.posts);
+                try testing.expectEqual(3, self.pending_gets);
+                try testing.expectEqual(self.uuid, pending.uuid);
+                try testing.expectEqual(self.first_dispatch, pending.first_post_at.?);
+                try testing.expect(now >= self.first_dispatch + 12);
+                try testing.expectEqualStrings(self.input[0..self.input_len], request.attempt.body);
+                try testing.expectEqual(200, reply.outcome.status);
+                try testing.expect(std.mem.find(u8, request.response[0..reply.length], "SUBMITTED") != null);
+            }
+        } else {
+            try testing.expectEqual(200, reply.outcome.status);
+            if (std.mem.find(u8, request.response[0..reply.length], "SUBMITTED") != null) {
+                self.pending_gets += 1;
+            } else {
+                try testing.expectEqual(2, self.posts);
+                self.terminal_gets += 1;
+            }
+        }
+        return reply;
+    }
+};
+
+test "Visit recovers a lost Reserve with one deduction, original expiry and one Result" {
+    const allocator = testing.allocator;
+    var peer = try Peer.init(allocator, &.{
+        .submission_url = url,
+        .tenant = tenant,
+        .events = &.{event},
+        .epoch_seconds = epoch,
+        .operation_count_max = 3,
+        .reply_delay_ns = 1,
+        .terminal_delay_ns = 20,
+        .lose_first_reserve_reply = true,
+    });
+    defer peer.deinit();
+    var random = std.Random.DefaultPrng.init(42);
+    var visit = try Visit.init(allocator, &.{
+        .seed = 42,
+        .clock = .{ .unix_ns = epoch * ns_per_s, .monotonic = 0 },
+        .uuid_random = random.random(),
+        .submission_url = url,
+        .headers = &.{.{ .name = "Authorization", .value = "Bearer fixture" }},
+        .tenant = tenant,
+        .credential_ref = "scripted-owner",
+        .preferences = .{
+            .events = &.{.{ .event_id = event_id }},
+            .entry_weights = .{ 0, 1 },
+            .parties = &.{.{ .quantity = 2, .weight = 1 }},
+        },
+        .visit_policy = .{
+            .available_weights = .{ 1, 0, 0 },
+            .reserved_weights = .{ 0, 1, 0 },
+            .browse_delay = .fixed(0),
+        },
+        .policy = .{
+            .routes = .{ .post = 0, .get = 1 },
+            .admission_timeout_ns = 20,
+            .observation_timeout_ns = 40,
+            .attempt_timeout_ns = 10,
+            .poll_interval_ns = 5,
+            .backoff_initial_ns = 2,
+            .backoff_max_ns = 2,
+            .post_count_max = 3,
+            .get_count_max = 10,
+            .recovery = .{ .grace_ns = 12 },
+        },
+    });
+    defer visit.deinit();
+    var trace: ReserveRecoveryTrace = .{ .peer = &peer, .visit = &visit };
+    var backend = try http.Backend.scripted_provider(allocator, 1, .{
+        .context = &trace,
+        .provide = ReserveRecoveryTrace.provide,
+    });
+    defer backend.deinit();
+    const budget: http.Scheduler.Budget = .{ .rate = .{ .start = ns_per_s }, .burst = 1 };
+    var scheduler = try http.Scheduler.init(allocator, &backend, &.{
+        .capacity = 1,
+        .response_bytes = 1024,
+        .model = .closed,
+        .phases = &.{.{
+            .duration_ns = 100,
+            .demand = .{ .start = 1 },
+            .routes = &.{ budget, budget },
+        }},
+    });
+    defer scheduler.deinit();
+    try scheduler.run(&visit);
+
+    try testing.expectEqual(.abandoned, visit.outcome.?);
+    try testing.expectEqual(3, visit.operations_finished);
+    try testing.expectEqual(3, peer.operations.count());
+    try testing.expectEqual(2, trace.posts);
+    try testing.expectEqual(1, trace.terminal_gets);
+    try testing.expectEqual(trace.uuid, visit.command.confirm_seats.reservation_id);
+    try testing.expectEqual(0, visit.unresolved.items.len);
+    try expect_original_expiry(&peer, &trace);
+}
+
+fn expect_original_expiry(peer: *Peer, trace: *const ReserveRecoveryTrace) !void {
+    const provider = peer.reply_provider();
+    var uuid_buffer: [operation.uuid_string_size]u8 = undefined;
+    var url_buffer: [url.len + 1 + operation.uuid_string_size]u8 = undefined;
+    const query_url = try std.fmt.bufPrint(&url_buffer, "{s}/{s}", .{
+        url, operation.uuidToString(trace.uuid, &uuid_buffer),
+    });
+    var before: [1024]u8 = undefined;
+    var after: [1024]u8 = undefined;
+    const attempt: http.Attempt = .{ .method = .GET, .url = query_url };
+    const expiry = trace.first_dispatch + event.timeout_seconds * ns_per_s;
+    const held = try provider.provide(provider.context, &.{
+        .attempt = attempt,
+        .response = &before,
+    }, expiry - 1);
+    try testing.expectEqual(200, held.outcome.status);
+    try testing.expectEqual(2, peer.available[0][1]);
+    const expired = try provider.provide(provider.context, &.{
+        .attempt = attempt,
+        .response = &after,
+    }, expiry);
+    try testing.expectEqual(200, expired.outcome.status);
+    try testing.expectEqual(4, peer.available[0][1]);
+    try testing.expectEqualStrings(before[0..held.length], after[0..expired.length]);
 }
 
 test "dispatch provider owns distinct response writes and preserves slot and deadline behavior" {

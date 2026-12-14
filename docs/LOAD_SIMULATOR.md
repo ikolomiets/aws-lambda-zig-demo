@@ -21,7 +21,7 @@ runs repeated configurable Visits offline with one Eventgoer.
 | [Random streams](#deterministic-random-behavior) | Reproduce participant choices, think times and jitter independently from a seed. |
 | [Scheduler](#running-a-profile) | Drive open or closed workloads with timers, per-route rates and bursts, and [timed load profiles](#dynamic-load). |
 | [Operations API lifecycle](#operations-api-lifecycle) | Submit, validate and poll an Operation at a fixed interval with optional jitter. Back off on transient failures and support bounded recovery after an uncertain POST. |
-| [Seat Reservation Visit](../src/seat_simulator.zig) | Choose an allowlisted Seat Event, Party Size and Seat Class, then decide whether to refresh Seat Availability, reserve seats, confirm a Seat Reservation or leave. Use exact-request scripts or shared virtual inventory. |
+| [Seat Reservation Visit](../src/seat_simulator.zig) | Choose an allowlisted Seat Event, Party Size and Seat Class, then decide whether to refresh Seat Availability, reserve seats, confirm a Seat Reservation or leave. Use exact-request scripts or shared virtual inventory, with [query-first Reserve recovery](#reservation-specific-recovery-deadline). |
 | [Seat simulator CLI](#run-settings-and-shutdown) | Run a fixed closed population of one with configurable Event discovery, Eventgoer decisions, inventory and timing. |
 | [Timings and counters](#built-in-timings-and-counters) | Track admission delay, HTTP latency, queue depth, slot use, completions and failures. |
 | [Tests](#validation) | Exercise scripted Operation lifecycles and loopback HTTP and HTTPS. A virtual-time test drives 10,000 participants through seven slots with one GET each. |
@@ -32,13 +32,12 @@ The following work extends the scripted visits to a measurable workload.
 
 | Order | Component | Work remaining |
 |---|---|---|
-| 1 | [Reservation recovery policy](#reservation-specific-recovery-deadline) | Supply the existing recovery mechanism with the hold duration and the Seat Sale Window cutoff. |
-| 2 | [Seat Reservation scenario](#proposed-seat-reservation-scenario) | Add scripted fault controls and manage live credentials. |
-| 3 | [Workload controls](#size-the-workload-first) | Limit pending and unresolved Operations and enforce a total request budget that includes retries, polls and drain. |
-| 4 | [Statistical reporting](#proposed-experiment-report) | Produce per-Eventgoer summaries, histograms, percentiles, confirmation rates and business outcomes by command and Visit. |
-| 5 | [Simulator CLI](#run-settings-and-shutdown) | Validate settings, run scripted or live workloads, drain on interruption and write reports and recovery records. |
-| 6 | [Progressive polling](#compare-two-policies) | Vary the delay after healthy pending responses and compare query traffic, observation latency and confirmation rates against fixed polling. |
-| 7 | [Integration and benchmarking](#proposed-experiments) | Exercise complete visits at scale, calibrate against local HTTPS and measure live capacity for a stated host, request mix and rate. |
+| 1 | [Seat Reservation scenario](#proposed-seat-reservation-scenario) | Expose scripted fault controls through the CLI and manage live credentials. |
+| 2 | [Workload controls](#size-the-workload-first) | Limit pending and unresolved Operations and enforce a total request budget that includes retries, polls and drain. |
+| 3 | [Statistical reporting](#proposed-experiment-report) | Produce per-Eventgoer summaries, histograms, percentiles, confirmation rates and business outcomes by command and Visit. |
+| 4 | [Simulator CLI](#run-settings-and-shutdown) | Validate settings, run scripted or live workloads, drain on interruption and write reports and recovery records. |
+| 5 | [Progressive polling](#compare-two-policies) | Vary the delay after healthy pending responses and compare query traffic, observation latency and confirmation rates against fixed polling. |
+| 6 | [Integration and benchmarking](#proposed-experiments) | Exercise complete visits at scale, calibrate against local HTTPS and measure live capacity for a stated host, request mix and rate. |
 
 [Adaptive load control](#applying-the-profile) remains an optional experiment.
 
@@ -824,6 +823,10 @@ visibility delay are independent. Each reply shows the Operation state at its
 dispatch time, so an in-flight `SUBMITTED` reply can arrive after the Result
 becomes visible. Matching submissions and queries keep the original identity
 and terminal Result. A conflicting submission receives HTTP `409`.
+The scripted peer can drop the reply to its first successful Reserve after
+saving the hold. A terminal visibility delay lets GET observe `SUBMITTED`
+through the recovery grace period. A matching POST returns the saved view
+without deducting seats again or extending the hold.
 
 The peer keeps one compact record per accepted Operation up to its configured
 limit. Availability records store one count per Seat Class. HTTP response
@@ -896,17 +899,22 @@ holds temporarily reduce Seat Availability.
 
 ### Reservation-specific recovery deadline
 
-For an uncertain `reserve_seats` submission, allow one recovery POST.
-Keep recovery query-only for other commands unless the scenario explicitly
-permits republication. Preserve a protected recovery record with the UUID,
-original input and credential reference for each unresolved Operation.
+The Visit allows one recovery POST for an uncertain `reserve_seats` submission
+when recovery is enabled. The scripted CLI uses a three-second grace period.
+Acknowledged submissions and ambiguous delivery of other commands use GET only.
+The Visit retains an in-memory recovery record for unresolved delivery and
+invalid command Results before releasing the Operation. Records carry the UUID,
+exact serialized input, tenant, non-secret credential reference, first dispatch
+time, Visit number and reason. Unsent and definitively rejected submissions
+produce no recovery record.
 
 Read the timeout and sale end from
 [Event details](SEAT_RESERVATION.md#event-details-workflow). Set
 `Recovery.domain_window_ns` to the timeout in nanoseconds. Set
-`Recovery.domain_deadline` to the sale end minus that timeout, converted
-from UTC to the backend's monotonic clock. The client computes the cutoff
-once at first dispatch, using the same time units throughout.
+`Recovery.domain_deadline` to the exclusive sale end minus that timeout. The
+Visit converts UTC to backend time with a paired wall-clock and monotonic
+sample. The client computes the final cutoff once. The duration and retention
+windows begin at the actual first POST dispatch, after any admission delay.
 
 ```text
 recovery_post_deadline = min(
@@ -931,9 +939,11 @@ recovery_post_deadline = min(
 For example, suppose the timeout is 30 seconds, the observation budget is
 60 seconds and the sale and retention cutoffs are later. At 30 seconds after
 first dispatch, drop any queued recovery POST. Continue bounded GET polling
-until 60 seconds. If a successful Result arrives at 45 seconds, record a late
-success. Only a confirmation outcome can establish whether the hold was
-still usable at confirmation time.
+until 60 seconds. If a successful Result arrives at 45 seconds, the Visit
+records a late Reserve success. The CLI reports `late_reserve_success=true` for
+that Visit. A Confirm submitted within the Seat Sale Window supplies the Result
+that establishes whether confirmation succeeded. An Eventgoer who elects to
+stop after a late success records `left` because the hold may have expired.
 
 The [reservation Result](seat-reservations.md#check-availability-and-reserve)
 contains no expiry timestamp. Count extra POSTs as traffic and the
@@ -1245,7 +1255,7 @@ root with the pinned packages provisioned in `zig-pkg`.
 |---|---|
 | `zig build test-load-operation --system zig-pkg` | [Scripted lifecycle tests](../tests/load_operation.zig) cover identity checks, admission, polling, throttling and recovery limits. |
 | `zig build build-seat-simulator --system zig-pkg` | Install the host executable at `zig-out/bin/seat-simulator`. |
-| `zig build test-seat-simulator --system zig-pkg` | [Exact-request tests](../tests/seat_simulator.zig) cover discovery, fresh refreshes, class switches, timed decisions, repeat visits, limits, Result validation, polling and shutdown. [Virtual peer tests](../tests/seat_simulator_peer.zig) cover listing limits, concurrent visits, contention, expiry and replay. [CLI tests](../tests/seat_simulator_cli.zig) cover deterministic runs, fixture configuration and visit policy options. |
+| `zig build test-seat-simulator --system zig-pkg` | [Exact-request tests](../tests/seat_simulator.zig) cover discovery, fresh refreshes, class switches, timed decisions, repeat visits, limits, Result validation, Reserve recovery and shutdown. [Virtual peer tests](../tests/seat_simulator_peer.zig) cover listing limits, concurrent visits, contention, expiry and replay after a lost Reserve reply. [CLI tests](../tests/seat_simulator_cli.zig) cover deterministic runs, fixture configuration and Visit Policy options. |
 | `zig build test --system zig-pkg` | The aggregate offline suite includes the scripted suites and the [backend and scheduler tests](../tests/load_http.zig), including rate ramps, missed arrivals, deadlines and shutdown. |
 | `zig build test-runtime --system zig-pkg` | The [runtime suite](agents/local-checks.md#runtime-integration-checks) includes [loopback HTTP and HTTPS tests](../tests/load_http_runtime.zig) for connection reuse, verification, address failover, refresh, framing and cancellation. It needs loopback socket access and OpenSSL 3 or 4. |
 

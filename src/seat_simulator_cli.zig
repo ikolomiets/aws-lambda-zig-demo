@@ -447,10 +447,11 @@ fn run_scripted(
     var visit = try simulator.Visit.init(allocator, &.{
         .seed = settings.seed,
         .user_id_offset = settings.user_id_offset,
-        .epoch_seconds = settings.start_unix,
+        .clock = .{ .unix_ns = @as(i96, settings.start_unix) * ns_per_s, .monotonic = 0 },
         .uuid_random = uuid_random.random(),
         .submission_url = submission_url,
         .tenant = tenant,
+        .credential_ref = "scripted-owner",
         .preferences = settings.preferences,
         .visit_policy = settings.visit_policy,
         .repeat_visits = true,
@@ -464,6 +465,7 @@ fn run_scripted(
             .backoff_max_ns = 10 * ns_per_s,
             .post_count_max = 3,
             .get_count_max = 60,
+            .recovery = .{ .grace_ns = 3 * ns_per_s },
         },
     });
     defer visit.deinit();
@@ -554,6 +556,7 @@ fn write_outcome(
         visit.contentions,
     });
     try std.json.Stringify.value(visit.quantity, .{}, stdout);
+    if (visit.late_reserve_success) try stdout.writeAll(" late_reserve_success=true");
     switch (outcome) {
         .confirmed => |id| try stdout.print(" confirmation_id={s}", .{
             operation.uuidToString(id, &uuid_buffer),

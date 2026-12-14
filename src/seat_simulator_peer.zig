@@ -47,6 +47,7 @@ pub const VirtualOperations = struct {
     listed_events: []const seat.Event,
     operations: std.AutoHashMapUnmanaged(u128, Record) = .empty,
     expiries: std.PriorityQueue(Expiry, void, Expiry.compare) = .empty,
+    reserve_reply_lost: bool = false,
 
     pub const Options = struct {
         /// Borrow the URL, tenant, and immutable Event metadata for the peer's lifetime.
@@ -58,6 +59,8 @@ pub const VirtualOperations = struct {
         operation_count_max: u32,
         reply_delay_ns: u64 = 0,
         terminal_delay_ns: u64 = 0,
+        /// Lose the reply to the first successful Reserve after saving its hold and Result.
+        lose_first_reserve_reply: bool = false,
     };
 
     pub fn init(allocator: std.mem.Allocator, options: *const Options) !VirtualOperations {
@@ -169,6 +172,15 @@ pub const VirtualOperations = struct {
             .visible_at = visible_at,
             .outcome = outcome,
         };
+        if (outcome == .reserve_seats and self.options.lose_first_reserve_reply and
+            !self.reserve_reply_lost)
+        {
+            self.reserve_reply_lost = true;
+            return .{
+                .delay_ns = self.options.reply_delay_ns,
+                .outcome = .{ .failure = error.ConnectionResetByPeer },
+            };
+        }
         return self.view(arena, request.response, now, input.id, saved.value_ptr);
     }
 
