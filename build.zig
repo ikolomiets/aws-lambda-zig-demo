@@ -1222,7 +1222,7 @@ pub fn build(b: *std.Build) void {
     });
     const runtime_test_step = b.step(
         "test-runtime",
-        "Run loopback Lambda and PASETO CLI integration tests",
+        "Run loopback Lambda, PASETO CLI and load HTTP integration tests",
     );
     const login_http_tests = b.addTest(.{ .root_module = b.createModule(.{
         .target = b.graph.host,
@@ -1292,6 +1292,49 @@ pub fn build(b: *std.Build) void {
     http_test_step.dependOn(&run_bearer_auth_tests.step);
     http_test_step.dependOn(&run_authentication_tests.step);
     const test_step = b.step("test", "Run offline Zig unit and integration tests");
+    const load_http = b.createModule(.{
+        .target = b.graph.host,
+        .optimize = .safe,
+        .root_source_file = b.path("src/load_http.zig"),
+    });
+    for ([_]bool{ false, true }) |runtime| {
+        const source = if (runtime) "tests/load_http_runtime.zig" else "tests/load_http.zig";
+        const suite = b.addTest(.{ .root_module = b.createModule(.{
+            .target = b.graph.host,
+            .optimize = .safe,
+            .root_source_file = b.path(source),
+            .imports = &.{.{ .name = "load_http", .module = load_http }},
+        }) });
+        const run = b.addRunArtifact(suite);
+        run.has_side_effects = runtime;
+        const step = if (runtime) runtime_test_step else test_step;
+        step.dependOn(&run.step);
+    }
+    const load_operation = b.createModule(.{
+        .target = b.graph.host,
+        .optimize = .safe,
+        .root_source_file = b.path("src/load_operation.zig"),
+        .imports = &.{
+            .{ .name = "load_http", .module = load_http },
+            .{ .name = "operation", .module = host_operation },
+        },
+    });
+    const load_operation_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .target = b.graph.host,
+        .optimize = .safe,
+        .root_source_file = b.path("tests/load_operation.zig"),
+        .imports = &.{
+            .{ .name = "load_http", .module = load_http },
+            .{ .name = "load_operation", .module = load_operation },
+        },
+    }) });
+    const run_load_operation_tests = b.addRunArtifact(load_operation_tests);
+    const load_operation_test_step = b.step(
+        "test-load-operation",
+        "Run scripted Operation lifecycles",
+    );
+    load_operation_test_step.dependOn(&run_load_operation_tests.step);
+    test_step.dependOn(load_operation_test_step);
     test_step.dependOn(&run_log_tests.step);
     test_step.dependOn(&run_seat_metrics_tests.step);
     test_step.dependOn(&run_seat_reservation_tests.step);

@@ -882,6 +882,16 @@ and response bodies, query strings, and client IP addresses are excluded. See
 - `docs/`: the SAM deployment guide, ADRs, and the Zig style reference.
 - `AGENTS.md`: repository guidance for coding agents.
 
+## Load simulator HTTP foundation
+
+The [HTTP load simulator guide](docs/LOAD_SIMULATOR.md) covers the host-side
+Zig modules for scripted and live HTTP,
+[running a load profile](docs/LOAD_SIMULATOR.md#running-a-profile)
+and [tracking Operations](docs/LOAD_SIMULATOR.md#operations-api-lifecycle).
+It also describes the proposed Seat Reservation scenario and how to compare
+polling policies. The 10,000-participant test uses virtual time. There is
+no simulator CLI yet.
+
 ## Development and Validation
 
 Run checks directly during development. See [local checks](docs/agents/local-checks.md)
@@ -921,7 +931,8 @@ Run the offline Zig suite and all Lambda runtime integration cases together:
 zig build check --summary all
 ```
 
-`check` requires loopback socket access for the fake Runtime API on `127.0.0.1`.
+`check` requires loopback socket access and OpenSSL 3 or 4 on `PATH` for
+the [local HTTPS fixture](tests/load_http_runtime.zig).
 External effects are mocked; no AWS credentials or live TigerBeetle replica are
 required. Run only the runtime cases with `zig build test-runtime --summary all`.
 Formatting remains separate from the Zig `check` target; `./check.sh` includes it.

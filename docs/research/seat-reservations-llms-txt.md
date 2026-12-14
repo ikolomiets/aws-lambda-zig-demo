@@ -41,9 +41,13 @@ index and a workflow guide alongside the OpenAPI schema.
 - HTTP semantics discourage automatic retry of non-idempotent requests without
   an application-specific way to recover. For Electrit, query the original UUID
   after uncertainty and preserve the original request if a retry is needed. A
-  matching retry can republish a pending Operation and leave another temporary
-  hold. Availability is an observation, and latency can consume the hold before
-  `reserve_seats` returns a terminal Result.
+  matching retry can republish a pending Operation. While that Operation is
+  retained, Reserve reuses its pending transfer ID and preserves the hold's
+  quantity and expiry. Stop automatic retries at the
+  [24-hour retention limit](../SEAT_RESERVATION.md#guarantees-and-limits).
+  After deletion, the same UUID can lead to another hold.
+  Availability is an observation, and the hold can expire before the
+  client observes a successful Result.
   [HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.2.2) ·
   [Electrit retry behavior](../API_GATEWAY.md#error-responses-and-retry-behavior) ·
   [Reservation contract](../SEAT_RESERVATION.md#reservation-workflow)

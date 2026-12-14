@@ -112,10 +112,20 @@ the Event ID. Completion with `SUCCESS` means the Event is ready.
 
 If a POST times out, returns `503`, or loses its response, query the original
 Operation UUID first. Use any terminal Result you find. If you get `SUBMITTED`,
-allow time for processing and poll with backoff. If the query returns `404` or
-the Operation stays `SUBMITTED` after an uncertain POST, retry the POST only as
-needed with the same UUID, tenant, name, and original Body, preserving object key
-order. A matching retry can republish work and leave an extra temporary hold.
+allow time for processing and poll with backoff.
+
+Operations have a 24-hour retention period from their last update. Within that
+window, if the query returns `404` or the Operation stays `SUBMITTED` after an
+uncertain POST, retry only as needed with the same UUID, tenant, name, and
+original Body, preserving object key order. A matching retry can republish
+work. While the original Operation is retained, `reserve_seats` reuses its
+pending transfer ID. An existing hold keeps its original quantity and expiry.
+
+If the retention window has passed or you cannot tell whether it has, stop
+automatic retries and investigate the original outcome. After deletion, a POST
+with the same UUID can create a new Operation with a different pending transfer
+ID and place another hold.
+
 An HTTP `409` means the UUID conflicts with earlier work. Stop and check the
 original request before submitting again. After `429`, honor `Retry-After` when
 present and back off with jitter otherwise. Renew rejected or expired

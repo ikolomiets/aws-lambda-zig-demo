@@ -70,6 +70,11 @@ staged content. Hooks are optional and bypassable; CI runs the full gate.
 Use an ARM64 macOS or ARM64 glibc Linux host, Zig **0.17.x** (minimum **0.17.0**;
 validated with **0.17.1**), Bash (tested with **3.2 and 5.3**), `jq`, `find`,
 and Git. Validation tooling and the privacy scanner use shell scripts.
+The runtime suite requires the `openssl` executable from OpenSSL 3 or 4
+on `PATH`. On macOS, check `openssl version` to distinguish it from LibreSSL.
+The load HTTP fixture generates a temporary certificate and private key,
+starts a loopback HTTPS server and removes the files on teardown. Trust
+changes apply only to the test client.
 The official TigerBeetle 0.18.0 package provides the macOS ARM64 archive and the Linux ARM64
 archive for glibc 2.27 or newer.
 
@@ -108,7 +113,8 @@ deployment checks below have additional prerequisites and distinct evidence scop
 | `zig build check` | Combined offline and runtime Zig suites through the existing `test` and `test-runtime` runners; requires loopback socket permission, with no AWS credentials or live replica. Formatting remains separate. |
 | `zig build test` | Full offline Zig suite; excludes socket-based runtime tests, the live replica, and separate ABI checks |
 | `zig build test-http` | Intake and Query through application-owned HTTP types and the shared AWS payload 2.0 adapter with persistence and publication mocked. GitHub authentication covers direct exchange, device sign-in, and browser sign-in with simulated provider, secrets, and storage. |
-| `zig build test-runtime` | Loopback integration across all seven handlers, the Pending Sign-in AWS adapter, and the PASETO CLI's Operations HTTP client. Uses simulated services and requires loopback socket permission. |
+| `zig build test-load-operation` | Scripted Operations API submission, polling, recovery and terminal outcomes through the generic load scheduler. |
+| `zig build test-runtime` | Loopback integration across all seven handlers, the Pending Sign-in AWS adapter, the PASETO CLI's Operations HTTP client and the load simulator HTTP backend. Requires loopback socket permission and OpenSSL. |
 | `zig build test-paseto-cli` | Compile the host PASETO executable and run deterministic CLI tests, including stdin expiry and GitHub device sign-in with simulated Operations responses. Use `zig build build-paseto` to install the executable. |
 | `zig build build-events test-seat-reservation test-seat-persistence test-events-cli` | Host Events build and deterministic seat/domain/persistence/tooling tests |
 | `zig build build-ledger-counter test-ledger-counter test-ledger-counter-cli` | Host counter build and deterministic global allocation/tooling tests |
