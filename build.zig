@@ -1348,7 +1348,7 @@ pub fn build(b: *std.Build) void {
     });
     const seat_simulator_test_step = b.step(
         "test-seat-simulator",
-        "Run scripted Seat Reservation visits",
+        "Run scripted Seat Reservation visits and CLI tests",
     );
     for ([_][]const u8{ "tests/seat_simulator.zig", "tests/seat_simulator_peer.zig" }) |source| {
         const suite = b.addTest(.{ .root_module = b.createModule(.{
@@ -1365,6 +1365,33 @@ pub fn build(b: *std.Build) void {
         const run = b.addRunArtifact(suite);
         seat_simulator_test_step.dependOn(&run.step);
     }
+    const seat_simulator_cli = b.createModule(.{
+        .target = b.graph.host,
+        .optimize = optimize,
+        .root_source_file = b.path("src/seat_simulator_cli.zig"),
+        .imports = &.{
+            .{ .name = "load_http", .module = load_http },
+            .{ .name = "operation", .module = host_operation },
+            .{ .name = "seat_reservation", .module = host_seat_reservation },
+            .{ .name = "seat_simulator", .module = seat_simulator },
+        },
+    });
+    const seat_simulator_exe = b.addExecutable(.{
+        .name = "seat-simulator",
+        .root_module = seat_simulator_cli,
+    });
+    const install_seat_simulator = b.addInstallArtifact(seat_simulator_exe, .{});
+    b.getInstallStep().dependOn(&install_seat_simulator.step);
+    b.step("build-seat-simulator", "Build the host Seat Reservation simulator")
+        .dependOn(&install_seat_simulator.step);
+    const seat_simulator_cli_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .target = b.graph.host,
+        .optimize = .safe,
+        .root_source_file = b.path("tests/seat_simulator_cli.zig"),
+        .imports = &.{.{ .name = "seat_simulator_cli", .module = seat_simulator_cli }},
+    }) });
+    const run_seat_simulator_cli_tests = b.addRunArtifact(seat_simulator_cli_tests);
+    seat_simulator_test_step.dependOn(&run_seat_simulator_cli_tests.step);
     test_step.dependOn(seat_simulator_test_step);
     test_step.dependOn(&run_log_tests.step);
     test_step.dependOn(&run_seat_metrics_tests.step);

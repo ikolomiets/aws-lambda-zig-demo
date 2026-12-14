@@ -201,7 +201,8 @@ zig build package --release -Darch=arm
 
 The build also installs the host-native `paseto` utility and the local command
 implementations invoked by `persistence.sh`, `queue.sh`, `events.sh`, and
-`ledger-counter.sh`. The utilities can also be built separately with
+`ledger-counter.sh`, along with the [offline Seat Reservation simulator](LOAD_SIMULATOR.md#run-settings-and-shutdown).
+The Events and Ledger Counter utilities can also be built separately with
 `zig build build-events` and `zig build build-ledger-counter`.
 Each Lambda zip
 contains only its handler's root-level `bootstrap`.

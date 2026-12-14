@@ -10,8 +10,8 @@ thousands of participants can share a small connection pool.
 The [HTTP module](../src/load_http.zig) and
 [`PendingOperation`](../src/load_operation.zig) drive
 [concurrent Seat Reservation visits](#proposed-seat-reservation-scenario)
-against shared virtual inventory in the offline tests. Statistical reports and
-the simulator CLI remain to be built.
+against shared virtual inventory. The [host CLI](#run-settings-and-shutdown)
+runs one configurable visit offline.
 
 ### What is implemented today
 
@@ -22,19 +22,20 @@ the simulator CLI remain to be built.
 | [Scheduler](#running-a-profile) | Drive open or closed workloads with timers, per-route rates and bursts, and [timed load profiles](#dynamic-load). |
 | [Operations API lifecycle](#operations-api-lifecycle) | Submit, validate and poll an Operation at a fixed interval with optional jitter. Back off on transient failures and support bounded recovery after an uncertain POST. |
 | [Seat Reservation visit](../src/seat_simulator.zig) | Run fixed parties through Event details, availability, Reserve and Confirm using exact-request scripts or shared virtual inventory. |
+| [Seat simulator CLI](#run-settings-and-shutdown) | Run one synthetic purchase with configurable Events, inventory, timing and deterministic Operation UUIDs. |
 | [Timings and counters](#built-in-timings-and-counters) | Track admission delay, HTTP latency, queue depth, slot use, completions and failures. |
 | [Tests](#validation) | Exercise scripted Operation lifecycles and loopback HTTP and HTTPS. A virtual-time test drives 10,000 participants through seven slots with one GET each. |
 
 ### Remaining work
 
-**Next milestone.** Run a configurable offline simulation from the terminal.
+**Next milestone.** Add Event and Seat Class selection to scripted visits.
 
 The following order builds from that first visit to a measurable workload.
 
 | Order | Component | Work remaining |
 |---|---|---|
 | 1 | [Eventgoer state machine](#shopping-decisions) | Add configurable browsing, seat selection, think times and decisions to reserve, confirm or leave. |
-| 2 | [Seat Reservation scenario](#proposed-seat-reservation-scenario) | Configure the virtual peer for CLI workloads and manage live credentials. |
+| 2 | [Seat Reservation scenario](#proposed-seat-reservation-scenario) | Add scripted fault controls and manage live credentials. |
 | 3 | [Reservation recovery policy](#reservation-specific-recovery-deadline) | Supply the existing recovery mechanism with the hold duration and the Seat Sale Window cutoff. |
 | 4 | [Workload controls](#size-the-workload-first) | Limit pending and unresolved Operations and enforce a total request budget that includes retries, polls and drain. |
 | 5 | [Statistical reporting](#proposed-experiment-report) | Produce per-user summaries, histograms, percentiles, conversion rates and business outcomes by command and visit. |
@@ -1043,8 +1044,54 @@ delay specifically for Reserve. Keep policy selection explicit in the report.
 
 ### Run settings and shutdown
 
-For a future CLI, default to offline planning and scripted execution.
-Require an explicit test origin and credentials for live runs. Save a
+Build and run the host CLI from the repository root with the pinned packages
+provisioned in `zig-pkg`.
+
+```sh
+zig build build-seat-simulator --system zig-pkg
+zig-out/bin/seat-simulator
+```
+
+Omitting the mode is equivalent to `scripted`. Each run visits one ready
+Seat Event for one seat using one virtual HTTP slot and a 60-second virtual
+run limit. This mode needs no credentials or network connection.
+`--seed` and `--user-id-offset` default to `1` and `0` and produce
+reproducible Operation UUIDs using a separate generator from the visit's
+decision and timing streams.
+
+This fixture visits a custom Seat Event with a two-seat class, a 30-second
+hold, and a delay before terminal Results become visible.
+
+```sh
+EVENT_ID=00000000-0000-0000-0000-00000000000a
+zig-out/bin/seat-simulator scripted \
+  --seed 42 --user-id-offset 10 \
+  --event-id "$EVENT_ID" \
+  --inventory "$EVENT_ID" 'Balcony, row A' 2 \
+  --hold-seconds "$EVENT_ID" 30 \
+  --sale-window "$EVENT_ID" 1700000000 1700000600 \
+  --start-unix 1700000010 --http-delay 20ms --completion-delay 250ms
+```
+
+Declare Events with repeatable `--event-id` options. Without
+an explicit Event, the CLI declares `00000000-0000-0000-0000-000000000001`.
+Fixture options refer to one of those IDs and can appear before its
+declaration. Each Event starts with 100 seats in `general` unless it has
+explicit `--inventory` entries. Each entry provides the class tag as a single
+argument and a positive 32-bit seat count. The visit chooses the first Event
+and the first class tag in byte order. Holds use positive 32-bit seconds and
+default to 30 seconds. The default sale window spans Unix seconds 0 through
+`9007199254740991`, with an exclusive end. The virtual clock starts at
+`1700000000` by default. The two delays default to zero and take whole numbers
+with an `ns`, `us`, `ms` or `s` suffix.
+
+`--help` lists available options. The CLI writes one plain-text outcome line
+to stdout with the Event, class, Operation and HTTP attempt counts, and any
+confirmation UUID or failure detail. A completed simulation exits zero,
+including business outcomes such as `outside_sale_window`. Invalid
+invocations write a diagnostic to stderr and exit nonzero.
+
+Future live runs require an explicit test origin and credentials. Save a
 redacted copy of versioned settings with the run seed, process identifier,
 compiler and source revision. Validate weights, fixture access, deadlines,
 rates, bursts, slot count and total attempt ceiling before starting.
@@ -1161,8 +1208,9 @@ root with the pinned packages provisioned in `zig-pkg`.
 | Command | Evidence |
 |---|---|
 | `zig build test-load-operation --system zig-pkg` | [Scripted lifecycle tests](../tests/load_operation.zig) cover identity checks, admission, polling, throttling and recovery limits. |
-| `zig build test-seat-simulator --system zig-pkg` | [Exact-request tests](../tests/seat_simulator.zig) cover the four commands, Results, polling and shutdown. [Virtual peer tests](../tests/seat_simulator_peer.zig) cover concurrent visits, contention, expiry, replay and response ownership. |
-| `zig build test --system zig-pkg` | The aggregate offline suite includes both scripted suites and the [backend and scheduler tests](../tests/load_http.zig), including rate ramps, missed arrivals, deadlines and shutdown. |
+| `zig build build-seat-simulator --system zig-pkg` | Install the host executable at `zig-out/bin/seat-simulator`. |
+| `zig build test-seat-simulator --system zig-pkg` | [Exact-request tests](../tests/seat_simulator.zig) cover the four commands, Results, polling and shutdown. [Virtual peer tests](../tests/seat_simulator_peer.zig) cover concurrent visits, contention, expiry, replay and response ownership. [CLI tests](../tests/seat_simulator_cli.zig) cover deterministic runs, fixture configuration and validation. |
+| `zig build test --system zig-pkg` | The aggregate offline suite includes the scripted suites and the [backend and scheduler tests](../tests/load_http.zig), including rate ramps, missed arrivals, deadlines and shutdown. |
 | `zig build test-runtime --system zig-pkg` | The [runtime suite](agents/local-checks.md#runtime-integration-checks) includes [loopback HTTP and HTTPS tests](../tests/load_http_runtime.zig) for connection reuse, verification, address failover, refresh, framing and cancellation. It needs loopback socket access and OpenSSL 3 or 4. |
 
 The [10,000-participant case](../tests/load_http.zig#L471-L510) issues one

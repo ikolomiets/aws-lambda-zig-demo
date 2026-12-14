@@ -882,15 +882,12 @@ and response bodies, query strings, and client IP addresses are excluded. See
 - `docs/`: the SAM deployment guide, ADRs, and the Zig style reference.
 - `AGENTS.md`: repository guidance for coding agents.
 
-## Load simulator HTTP foundation
+## Seat Reservation simulator
 
-The [HTTP load simulator guide](docs/LOAD_SIMULATOR.md) covers the host-side
-Zig modules for scripted and live HTTP,
-[running a load profile](docs/LOAD_SIMULATOR.md#running-a-profile)
-and [tracking Operations](docs/LOAD_SIMULATOR.md#operations-api-lifecycle).
-It describes the [scripted Seat Reservation visit](docs/LOAD_SIMULATOR.md#proposed-seat-reservation-scenario)
-and how to compare polling policies. The 10,000-participant scheduler test
-uses virtual time. The simulator CLI is planned.
+The host-native `seat-simulator` CLI runs one scripted Seat Reservation visit
+offline. Build it with `zig build build-seat-simulator --system zig-pkg` and
+run `zig-out/bin/seat-simulator`. The [simulator guide](docs/LOAD_SIMULATOR.md#run-settings-and-shutdown)
+shows how to configure fixture inventory, sale windows and Operation delays.
 
 ## Development and Validation
 
