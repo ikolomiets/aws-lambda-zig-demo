@@ -33,6 +33,7 @@ const Record = struct {
 
 const Outcome = union(enum) {
     failure: seat.FailureCode,
+    get_events,
     get_event: usize,
     check_seats: struct { event_index: usize, available: []const u32 },
     reserve_seats: Hold,
@@ -43,6 +44,7 @@ pub const VirtualOperations = struct {
     options: Options,
     storage: std.heap.ArenaAllocator,
     available: [][seat.class_count_max]u32,
+    listed_events: []const seat.Event,
     operations: std.AutoHashMapUnmanaged(u128, Record) = .empty,
     expiries: std.PriorityQueue(Expiry, void, Expiry.compare) = .empty,
 
@@ -75,7 +77,14 @@ pub const VirtualOperations = struct {
             }
             for (event.classes, 0..) |*class, j| counts[j] = class.total;
         }
-        return .{ .options = options.*, .storage = storage, .available = available };
+        const listed_events = try storage.allocator().dupe(seat.Event, options.events);
+        std.mem.sort(seat.Event, listed_events, {}, event_newer);
+        return .{
+            .options = options.*,
+            .storage = storage,
+            .available = available,
+            .listed_events = listed_events[0..@min(listed_events.len, seat.events_count_max)],
+        };
     }
 
     pub fn deinit(self: *VirtualOperations) void {
@@ -170,6 +179,7 @@ pub const VirtualOperations = struct {
         now: http.Time,
         now_seconds: operation.UnixSeconds,
     ) !Outcome {
+        if (command.* == .get_events) return .get_events;
         const event_id = seat.command_event_id(command) orelse
             return .{ .failure = .invalid_request };
         const index = for (self.options.events, 0..) |*event, i| {
@@ -318,6 +328,7 @@ pub const VirtualOperations = struct {
         const events = self.options.events;
         return switch (outcome.*) {
             .failure => |code| .{ .failure = code },
+            .get_events => .{ .success = .{ .get_events = self.listed_events } },
             .get_event => |index| .{ .success = .{ .get_event = &events[index] } },
             .check_seats => |*check| payload: {
                 const event = &events[check.event_index];
@@ -354,3 +365,8 @@ pub const VirtualOperations = struct {
         return .{ .delay_ns = self.options.reply_delay_ns, .outcome = .{ .status = code } };
     }
 };
+
+fn event_newer(_: void, left: seat.Event, right: seat.Event) bool {
+    if (left.ledger != right.ledger) return left.ledger > right.ledger;
+    return left.event_id > right.event_id;
+}

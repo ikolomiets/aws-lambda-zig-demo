@@ -21,20 +21,20 @@ runs one configurable visit offline.
 | [Random streams](#deterministic-random-behavior) | Reproduce participant choices, think times and jitter independently from a seed. |
 | [Scheduler](#running-a-profile) | Drive open or closed workloads with timers, per-route rates and bursts, and [timed load profiles](#dynamic-load). |
 | [Operations API lifecycle](#operations-api-lifecycle) | Submit, validate and poll an Operation at a fixed interval with optional jitter. Back off on transient failures and support bounded recovery after an uncertain POST. |
-| [Seat Reservation visit](../src/seat_simulator.zig) | Run fixed parties through Event details, availability, Reserve and Confirm using exact-request scripts or shared virtual inventory. |
-| [Seat simulator CLI](#run-settings-and-shutdown) | Run one synthetic purchase with configurable Events, inventory, timing and deterministic Operation UUIDs. |
+| [Seat Reservation visit](../src/seat_simulator.zig) | Select an allowlisted Event and a weighted party size and Seat Class, then check, reserve and confirm seats using exact-request scripts or shared virtual inventory. |
+| [Seat simulator CLI](#run-settings-and-shutdown) | Run one scripted visit with configurable Event discovery, eventgoer preferences, inventory and timing. |
 | [Timings and counters](#built-in-timings-and-counters) | Track admission delay, HTTP latency, queue depth, slot use, completions and failures. |
 | [Tests](#validation) | Exercise scripted Operation lifecycles and loopback HTTP and HTTPS. A virtual-time test drives 10,000 participants through seven slots with one GET each. |
 
 ### Remaining work
 
-**Next milestone.** Add Event and Seat Class selection to scripted visits.
+**Next milestone.** Add think times, abandonment and repeat visits.
 
 The following order builds from that first visit to a measurable workload.
 
 | Order | Component | Work remaining |
 |---|---|---|
-| 1 | [Eventgoer state machine](#shopping-decisions) | Add configurable browsing, seat selection, think times and decisions to reserve, confirm or leave. |
+| 1 | [Eventgoer state machine](#eventgoer-decisions) | Add think times, repeat visits and configurable decisions to reserve, confirm or leave. |
 | 2 | [Seat Reservation scenario](#proposed-seat-reservation-scenario) | Add scripted fault controls and manage live credentials. |
 | 3 | [Reservation recovery policy](#reservation-specific-recovery-deadline) | Supply the existing recovery mechanism with the hold duration and the Seat Sale Window cutoff. |
 | 4 | [Workload controls](#size-the-workload-first) | Limit pending and unresolved Operations and enforce a total request budget that includes retries, polls and drain. |
@@ -794,20 +794,26 @@ scenario can set tighter limits.
 
 An eventgoer decides **what to do next**. `PendingOperation` decides **how
 to learn the Result**. The scheduler decides **when each can advance**.
-The [scripted visit tests](../tests/seat_simulator.zig) run `get_event`,
-`check_seats`, `reserve_seats` and `confirm_seats` through one virtual HTTP
-slot. Each command gets a fresh Operation UUID. A pending Operation polls
-its existing UUID after releasing the slot. The scenario checks current
-Results against the selected Event, its class totals and the party size.
-It saves the validated reservation UUID and confirms the full hold.
-Insufficient inventory, invalid Results, failure Results and unresolved
-delivery stop the visit. The [Seat Reservation reference](SEAT_RESERVATION.md#commands)
-owns command and Result shapes.
+An eventgoer enters through `get_events` or opens an allowlisted Event directly.
+Discovery selects only from the single bounded list of returned, ready,
+allowlisted Events whose reservation windows are open. Both paths read current
+details with `get_event` before choosing a party size and a class that can fit it.
+`check_seats` validates availability against every observed class total.
+On insufficient availability or a definitive `insufficient_seats` Reserve Result,
+the eventgoer can switch to an untried eligible class with enough observed stock
+and check it again. The party size stays fixed. Invalid Results and unresolved
+Operations end the visit immediately.
+
+Each command gets a fresh Operation UUID. A pending Operation polls its existing
+UUID after releasing the virtual HTTP slot. On a validated Reserve Result the
+eventgoer confirms the full hold. See the [scripted visit tests](../tests/seat_simulator.zig)
+and the [Seat Reservation command shapes](SEAT_RESERVATION.md#commands).
 
 ### Virtual inventory
 
-The [virtual Operations peer](../src/seat_simulator_peer.zig) serves the four
-visit commands from configured Seat Events for one Operation Tenant. Requests
+The [virtual Operations peer](../src/seat_simulator_peer.zig) serves discovery,
+details, availability, Reserve and Confirm for one Operation Tenant. Its listing
+uses the [public ordering and Result limits](SEAT_RESERVATION.md#event-listing-workflow). Requests
 sharing a dispatch time execute in acceptance order. Availability is captured
 at dispatch. Reserve deducts the full quantity from its Seat Class or records
 `insufficient_seats`. At the hold deadline the peer restores abandoned
@@ -846,7 +852,7 @@ inventory, reservation timeout and sale window. Use UTC for sale eligibility
 and monotonic time for elapsed durations. Reserve closes one hold duration
 before sale end. Confirmation closes at sale end.
 
-### Shopping decisions
+### Eventgoer decisions
 
 Index one record per participant ID. Retain a credential reference, observed
 Seat Classes and the original typed command alongside the fields in this
@@ -876,14 +882,15 @@ streams across visits. Use distinct user IDs across processes. Track the
 visit number for replay. Allow one active Operation per eventgoer. Thinking
 and idle delays use scheduler timers.
 
-The following weights are synthetic. Draw once per decision, renormalize
-over eligible choices and end the visit if none remain. Bound visits by
-steps and duration.
+Draw once per decision, renormalize over eligible choices and end the visit
+if none remain. The entry and alternate-class rows describe the scripted visit.
+The timing, refresh, abandonment and repeat-visit choices are planned. The
+weights in those rows are synthetic examples.
 
 | When | Eligible next decisions |
 | --- | --- |
 | Enter | 40% list with `get_events` and select an eligible test Event, 60% open a known Event. Read details with `get_event`. |
-| Ready Event | Think 1–5 s, then `check_seats`. Filter for the intended class and quantity. Leave if no eligible choice remains. |
+| Ready Event | Choose a party size and a Seat Class that fits, then `check_seats`. Planned think time is 1–5 s. |
 | Seats appear available | 65% `reserve_seats`, 20% think and refresh, 15% leave. Limit refreshes to two. Availability can change before Reserve executes. |
 | Insufficient seats | Try a different eligible class once or leave. Record contention. |
 | Reserved | Keep the Event and `reservation_id`. 75% think 2–15 s then `confirm_seats` for the entire hold. 15% leave. 10% deliberately wait beyond the configured hold duration before trying to confirm. |
@@ -1020,7 +1027,7 @@ For both, stagger starts unless modeling a synchronized sale opening. Hold
 [transient retry settings](#deadlines-and-retries) constant. Example limits
 are 10 s for initial admission, 5 s per attempt, 60 s for observation, up to
 60 GETs and a backoff starting at 2 s and capped at 10 s. Set the POST
-budget to allow the intended retries. Keep shopping choices and think times
+budget to allow the intended retries. Keep eventgoer choices and think times
 independent of jitter.
 
 [Query](../src/query_lambda.zig) caches views for one second per process.
@@ -1052,9 +1059,10 @@ zig build build-seat-simulator --system zig-pkg
 zig-out/bin/seat-simulator
 ```
 
-Omitting the mode is equivalent to `scripted`. Each run visits one ready
-Seat Event for one seat using one virtual HTTP slot and a 60-second virtual
-run limit. This mode needs no credentials or network connection.
+Omitting the mode is equivalent to `scripted`. Each run starts one eventgoer
+with one virtual HTTP slot and a 60-second virtual run limit. The default
+fixture has one ready Seat Event, and the default party size is one.
+This mode needs no credentials or network connection.
 `--seed` and `--user-id-offset` default to `1` and `0` and produce
 reproducible Operation UUIDs using a separate generator from the visit's
 decision and timing streams.
@@ -1068,6 +1076,8 @@ zig-out/bin/seat-simulator scripted \
   --seed 42 --user-id-offset 10 \
   --event-id "$EVENT_ID" \
   --inventory "$EVENT_ID" 'Balcony, row A' 2 \
+  --entry-weights 1,0 --party-weight 2 1 \
+  --class-weight 'Balcony, row A' 1 \
   --hold-seconds "$EVENT_ID" 30 \
   --sale-window "$EVENT_ID" 1700000000 1700000600 \
   --start-unix 1700000010 --http-delay 20ms --completion-delay 250ms
@@ -1078,17 +1088,30 @@ an explicit Event, the CLI declares `00000000-0000-0000-0000-000000000001`.
 Fixture options refer to one of those IDs and can appear before its
 declaration. Each Event starts with 100 seats in `general` unless it has
 explicit `--inventory` entries. Each entry provides the class tag as a single
-argument and a positive 32-bit seat count. The visit chooses the first Event
-and the first class tag in byte order. Holds use positive 32-bit seconds and
+argument and a positive 32-bit seat count. Holds use positive 32-bit seconds and
 default to 30 seconds. The default sale window spans Unix seconds 0 through
 `9007199254740991`, with an exclusive end. The virtual clock starts at
 `1700000000` by default. The two delays default to zero and take whole numbers
 with an `ns`, `us`, `ms` or `s` suffix.
 
+| Option | Selection rule |
+| --- | --- |
+| `--entry-weights LIST,DIRECT` | Set the relative weights for listing and direct entry. The default is `40,60`. |
+| `--event-weight UUID WEIGHT` | Override a declared Event's weight on either path. Each declared Event defaults to weight `1`. |
+| `--class-weight TAG WEIGHT` | Set a weight for the full, case-sensitive class tag. With explicit class weights only the supplied tags are candidates. Otherwise all observed classes start with equal weights. |
+| `--party-weight QUANTITY WEIGHT` | Supply a weighted choice for a positive 32-bit party size. With no entries the only choice is one seat. |
+| `--max-class-switches N` | Allow up to `N` alternate class choices after insufficient stock. The default is `1`, with `0` disabling switches and `30` as the maximum. |
+
+Event, class and party weights are repeatable with distinct keys. Weights are
+unsigned 64-bit integers. Zero excludes a choice, and each configured group's
+sum must fit in 64 bits and be positive. A visit can end when filtering leaves
+no weighted option.
+
 `--help` lists available options. The CLI writes one plain-text outcome line
-to stdout with the Event, class, Operation and HTTP attempt counts, and any
-confirmation UUID or failure detail. A completed simulation exits zero,
-including business outcomes such as `outside_sale_window`. Invalid
+to stdout with the entry path, any chosen Event, class and party size, the
+Operation and HTTP attempt counts, and the number of insufficient-stock
+observations or definitive Reserve rejections. A completed simulation exits
+zero, including business outcomes such as `outside_sale_window`. Invalid
 invocations write a diagnostic to stderr and exit nonzero.
 
 Future live runs require an explicit test origin and credentials. Save a
@@ -1209,7 +1232,7 @@ root with the pinned packages provisioned in `zig-pkg`.
 |---|---|
 | `zig build test-load-operation --system zig-pkg` | [Scripted lifecycle tests](../tests/load_operation.zig) cover identity checks, admission, polling, throttling and recovery limits. |
 | `zig build build-seat-simulator --system zig-pkg` | Install the host executable at `zig-out/bin/seat-simulator`. |
-| `zig build test-seat-simulator --system zig-pkg` | [Exact-request tests](../tests/seat_simulator.zig) cover the four commands, Results, polling and shutdown. [Virtual peer tests](../tests/seat_simulator_peer.zig) cover concurrent visits, contention, expiry, replay and response ownership. [CLI tests](../tests/seat_simulator_cli.zig) cover deterministic runs, fixture configuration and validation. |
+| `zig build test-seat-simulator --system zig-pkg` | [Exact-request tests](../tests/seat_simulator.zig) cover discovery, class switches, Result validation, polling and shutdown. [Virtual peer tests](../tests/seat_simulator_peer.zig) cover listing limits, concurrent visits, contention, expiry and replay. [CLI tests](../tests/seat_simulator_cli.zig) cover deterministic runs, fixture configuration and preference validation. |
 | `zig build test --system zig-pkg` | The aggregate offline suite includes the scripted suites and the [backend and scheduler tests](../tests/load_http.zig), including rate ramps, missed arrivals, deadlines and shutdown. |
 | `zig build test-runtime --system zig-pkg` | The [runtime suite](agents/local-checks.md#runtime-integration-checks) includes [loopback HTTP and HTTPS tests](../tests/load_http_runtime.zig) for connection reuse, verification, address failover, refresh, framing and cancellation. It needs loopback socket access and OpenSSL 3 or 4. |
 

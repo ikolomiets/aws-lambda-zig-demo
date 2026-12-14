@@ -1,7 +1,8 @@
 const std = @import("std");
 const http = @import("load_http");
 const seat = @import("seat_reservation");
-const Visit = @import("seat_simulator").Visit;
+const simulator = @import("seat_simulator");
+const Visit = simulator.Visit;
 const testing = std.testing;
 
 const url = "https://example.test/operations";
@@ -10,10 +11,22 @@ const headers: []const std.http.Header = &.{
     .{ .name = "Content-Type", .value = "application/json" },
 };
 const event_id = "20000000-0000-4000-8000-000000000001";
+const allowed_events = [_]simulator.Preferences.EventWeight{.{
+    .event_id = seat.canonical_uuid(event_id) catch unreachable,
+}};
 const reservation_id = "30000000-0000-4000-8000-000000000001";
 const confirmation_id = "40000000-0000-4000-8000-000000000001";
 const event_field = "\"event_id\":\"" ++ event_id ++ "\"";
+const foreign_event_id = "20000000-0000-4000-8000-000000000002";
+const unready_event_id = "20000000-0000-4000-8000-000000000003";
+const closed_event_id = "20000000-0000-4000-8000-000000000004";
+const disabled_event_id = "20000000-0000-4000-8000-000000000005";
 
+const get_events: Exchange = .{
+    .id = "01010101-0101-4101-8101-010101010101",
+    .body = "{\"command\":\"get_events\"}",
+    .hash = "d28da9bd69a691c3ed00363129c4cb3e71e87c10c4a3c42a7de3c6dce5c29803",
+};
 const get_event: Exchange = .{
     .id = "01010101-0101-4101-8101-010101010101",
     .body = "{\"command\":\"get_event\"," ++ event_field ++ "}",
@@ -36,13 +49,25 @@ const confirm_seats: Exchange = .{
         ",\"reservation_id\":\"" ++ reservation_id ++ "\"}",
     .hash = "c55c06c6078bcd12a46d459a331448b91795de4f971c615f2196574e8c070edc",
 };
+const reserve_premium: Exchange = .{
+    .id = "04040404-0404-4404-8404-040404040404",
+    .body = "{\"command\":\"reserve_seats\"," ++ event_field ++
+        ",\"class\":\"premium\",\"quantity\":2}",
+    .hash = "3f19a21b32d00625b73d3cda845a93cbbcecaced7ef40d3c657504fdeb7a7eac",
+};
 
 const details = "{" ++ event_field ++ ",\"state\":\"ready\",\"timeout_seconds\":30," ++
     "\"description\":\"A show\",\"created_at\":1700000000,\"sale_starts_at\":1700000000," ++
     "\"sale_ends_at\":1700001000,\"classes\":{\"general\":8,\"premium\":3}}";
 const availability = "{" ++ event_field ++ ",\"classes\":" ++
     "{\"premium\":{\"total\":3,\"available\":0},\"general\":{\"total\":8,\"available\":2}}}";
+const both_available = "{" ++ event_field ++ ",\"classes\":" ++
+    "{\"premium\":{\"total\":3,\"available\":3},\"general\":{\"total\":8,\"available\":2}}}";
+const premium_available = "{" ++ event_field ++ ",\"classes\":" ++
+    "{\"premium\":{\"total\":3,\"available\":2},\"general\":{\"total\":8,\"available\":1}}}";
 const reserved = "{" ++ event_field ++ ",\"class\":\"general\",\"quantity\":2," ++
+    "\"reservation_id\":\"" ++ reservation_id ++ "\"}";
+const premium_reserved = "{" ++ event_field ++ ",\"class\":\"premium\",\"quantity\":2," ++
     "\"reservation_id\":\"" ++ reservation_id ++ "\"}";
 const confirmed = "{" ++ event_field ++ ",\"confirmation_id\":\"" ++ confirmation_id ++ "\"}";
 const submitted = "\"state\":\"SUBMITTED\"";
@@ -57,6 +82,10 @@ const Exchange = struct {
     id: []const u8,
     body: []const u8,
     hash: []const u8,
+
+    fn at(comptime self: Exchange, comptime id: []const u8) Exchange {
+        return .{ .id = id, .body = self.body, .hash = self.hash };
+    }
 
     fn attempt(comptime self: Exchange, comptime method: std.http.Method) http.Attempt {
         return switch (method) {
@@ -96,6 +125,11 @@ const Exchange = struct {
         return self.reply(method, "\"state\":\"COMPLETED\"," ++
             "\"result\":{\"type\":\"SUCCESS\",\"payload\":" ++ payload ++ "}");
     }
+
+    fn failure(comptime self: Exchange, comptime code: []const u8) http.Reply {
+        return self.reply(.POST, "\"state\":\"COMPLETED\"," ++
+            "\"result\":{\"type\":\"FAILURE\",\"payload\":{\"code\":\"" ++ code ++ "\"}}");
+    }
 };
 
 const UuidBytes = struct {
@@ -111,6 +145,8 @@ const Observation = struct {
     outcome: Visit.Outcome,
     reservation: ?u128,
     operations: u32,
+    contentions: u32,
+    switches: u32,
     dispatch_times: [8]http.Time,
     poll_waits: u32,
     shutdowns: u32,
@@ -151,17 +187,42 @@ const Driver = struct {
 };
 
 fn run(script: []const http.Reply, duration_ns: u64) !Observation {
+    return run_with_preferences(script, duration_ns, .{
+        .events = &allowed_events,
+        .entry_weights = .{ 0, 1 },
+        .parties = &.{.{ .quantity = 2, .weight = 1 }},
+        .class_switches_max = 0,
+    });
+}
+
+fn run_with_alternate(script: []const http.Reply) !Observation {
+    var weights: std.StringHashMapUnmanaged(u64) = .empty;
+    defer weights.deinit(testing.allocator);
+    try weights.put(testing.allocator, "general", std.math.maxInt(u64) - 1);
+    try weights.put(testing.allocator, "premium", 1);
+    return run_with_preferences(script, 100, .{
+        .events = &allowed_events,
+        .entry_weights = .{ 0, 1 },
+        .parties = &.{.{ .quantity = 2, .weight = 1 }},
+        .classes = weights,
+    });
+}
+
+fn run_with_preferences(
+    script: []const http.Reply,
+    duration_ns: u64,
+    preferences: simulator.Preferences,
+) !Observation {
     const allocator = testing.allocator;
     var uuid_bytes: UuidBytes = .{};
     var visit = try Visit.init(allocator, &.{
         .seed = 42,
+        .epoch_seconds = 1_700_000_000,
         .uuid_random = .init(&uuid_bytes, UuidBytes.fill),
         .submission_url = url,
         .headers = headers,
         .tenant = "tenant-a",
-        .event_id = try seat.canonical_uuid(event_id),
-        .class = try seat.Tag.init("general"),
-        .quantity = 2,
+        .preferences = preferences,
         .policy = .{
             .routes = .{ .post = 0, .get = 1 },
             .admission_timeout_ns = 20,
@@ -183,7 +244,7 @@ fn run(script: []const http.Reply, duration_ns: u64) !Observation {
     const budget: http.Scheduler.Budget = .{ .rate = .{ .start = std.time.ns_per_s }, .burst = 1 };
     var scheduler = try http.Scheduler.init(allocator, &backend, &.{
         .capacity = 1,
-        .response_bytes = 1024,
+        .response_bytes = 4096,
         .model = .closed,
         .phases = &.{.{
             .duration_ns = duration_ns,
@@ -208,6 +269,8 @@ fn run(script: []const http.Reply, duration_ns: u64) !Observation {
         else
             null,
         .operations = visit.operations_finished,
+        .contentions = visit.contentions,
+        .switches = visit.class_switches,
         .dispatch_times = driver.dispatch_times,
         .poll_waits = driver.poll_waits,
         .shutdowns = driver.shutdowns,
@@ -257,6 +320,119 @@ test "an availability observation below the party size ends the visit before Res
     try testing.expectEqual(.insufficient_seats, observed.outcome);
     try testing.expectEqual(null, observed.reservation);
     try testing.expectEqual(2, observed.operations);
+    try testing.expectEqual(1, observed.contentions);
+    try testing.expectEqual(0, observed.switches);
+}
+
+test "Check contention chooses an alternate class and checks it with a fresh Operation" {
+    const observed = try run_with_alternate(&.{
+        immediate[0],
+        check_seats.success(.POST, premium_available),
+        (comptime check_seats.at(reserve_seats.id)).success(.POST, premium_available),
+        reserve_premium.success(.POST, premium_reserved),
+        (comptime confirm_seats.at("05050505-0505-4505-8505-050505050505")).success(.POST, confirmed),
+    });
+    try testing.expectEqual(.confirmed, std.meta.activeTag(observed.outcome));
+    try testing.expectEqual(1, observed.contentions);
+    try testing.expectEqual(1, observed.switches);
+    try testing.expectEqual(5, observed.operations);
+}
+
+test "definitive Reserve contention uses the same party size in an alternate class" {
+    const observed = try run_with_alternate(&.{
+        immediate[0],
+        check_seats.success(.POST, both_available),
+        reserve_seats.failure("insufficient_seats"),
+        (comptime check_seats.at(confirm_seats.id)).success(.POST, premium_available),
+        (comptime reserve_premium.at("05050505-0505-4505-8505-050505050505")).success(.POST, premium_reserved),
+        (comptime confirm_seats.at("06060606-0606-4606-8606-060606060606")).success(.POST, confirmed),
+    });
+    try testing.expectEqual(.confirmed, std.meta.activeTag(observed.outcome));
+    try testing.expectEqual(1, observed.contentions);
+    try testing.expectEqual(1, observed.switches);
+    try testing.expectEqual(6, observed.operations);
+}
+
+test "oversized party leaves before checking seats" {
+    const observed = try run_with_preferences(immediate[0..1], 100, .{
+        .events = &allowed_events,
+        .entry_weights = .{ 0, 1 },
+        .parties = &.{.{ .quantity = 9, .weight = 1 }},
+    });
+    try testing.expectEqual(.class_unavailable, observed.outcome);
+    try testing.expectEqual(0, observed.contentions);
+    try testing.expectEqual(1, observed.operations);
+}
+
+test "listing intersects the allowlist with ready Events in the reservation window" {
+    const unready = comptime listed_event(unready_event_id, "creating", 1700000000, 1700001000);
+    const closed = comptime listed_event(closed_event_id, "ready", 1700000000, 1700000030);
+    const disabled = comptime listed_event(disabled_event_id, "ready", 1700000000, 1700001000);
+    const foreign = comptime listed_event(foreign_event_id, "ready", 1700000000, 1700001000);
+    const other_entries = unready ++ "," ++ closed ++ "," ++ disabled ++ "," ++ foreign;
+    const preferences: simulator.Preferences = .{
+        .entry_weights = .{ 1, 0 },
+        .events = &.{
+            allowed_events[0],
+            .{ .event_id = try seat.canonical_uuid(unready_event_id), .weight = 50 },
+            .{ .event_id = try seat.canonical_uuid(closed_event_id), .weight = 50 },
+            .{ .event_id = try seat.canonical_uuid(disabled_event_id), .weight = 0 },
+        },
+    };
+    const left = try run_with_preferences(&.{
+        get_events.success(.POST, "{\"events\":[" ++ other_entries ++ "," ++ details ++ "]}"),
+        (comptime get_event.at(check_seats.id)).success(.POST, listed_event(event_id, "failed", 1700000000, 1700001000)),
+    }, 100, preferences);
+    try testing.expectEqual(.event_not_ready, left.outcome);
+    try testing.expectEqual(2, left.operations);
+
+    const omitted = try run_with_preferences(&.{
+        get_events.success(.POST, "{\"events\":[" ++ other_entries ++ "]}"),
+    }, 100, preferences);
+    try testing.expectEqual(.event_unavailable, omitted.outcome);
+    try testing.expectEqual(1, omitted.operations);
+
+    const empty = try run_with_preferences(&.{get_events.success(.POST, "{\"events\":[]}")}, 100, preferences);
+    try testing.expectEqual(.event_unavailable, empty.outcome);
+    try testing.expectEqual(1, empty.operations);
+}
+
+test "listing rejects missing sale metadata and unexpected continuation fields" {
+    const invalid = [_]http.Reply{
+        get_events.success(.POST, "{\"events\":[{" ++ event_field ++
+            ",\"state\":\"ready\",\"timeout_seconds\":30,\"classes\":{\"general\":8}}]}"),
+        get_events.success(.POST, "{\"events\":[" ++ details ++ "],\"next\":\"cursor\"}"),
+    };
+    for (invalid) |reply| {
+        const observed = try run_with_preferences(&.{reply}, 100, .{
+            .entry_weights = .{ 1, 0 },
+            .events = &allowed_events,
+        });
+        try testing.expectEqual(Visit.Outcome{ .invalid_result = error.InvalidFields }, observed.outcome);
+        try testing.expectEqual(1, observed.operations);
+        try testing.expectEqual(0, observed.contentions);
+    }
+}
+
+test "an invalid Reserve Result ends the visit without attempting an eligible alternate" {
+    const observed = try run_with_alternate(&.{
+        immediate[0],
+        check_seats.success(.POST, both_available),
+        reserve_seats.success(.POST, premium_reserved),
+    });
+    try testing.expectEqual(Visit.Outcome{ .invalid_result = error.MismatchedClass }, observed.outcome);
+    try testing.expectEqual(3, observed.operations);
+    try testing.expectEqual(0, observed.contentions);
+    try testing.expectEqual(0, observed.switches);
+}
+
+fn listed_event(comptime id: []const u8, comptime state: []const u8, comptime starts: u64, comptime ends: u64) []const u8 {
+    return std.fmt.comptimePrint(
+        "{{\"event_id\":\"{s}\",\"state\":\"{s}\",\"timeout_seconds\":30," ++
+            "\"description\":\"A show\",\"created_at\":1700000000,\"sale_starts_at\":{d}," ++
+            "\"sale_ends_at\":{d},\"classes\":{{\"general\":8}}}}",
+        .{ id, state, starts, ends },
+    );
 }
 
 test "Get Event must return current details for the selected ready Event" {
@@ -366,13 +542,16 @@ test "Confirm must identify a valid posting transfer distinct from the hold" {
 }
 
 test "a Reserve failure Result ends the visit without a hold" {
-    const failure = reserve_seats.reply(.POST, "\"state\":\"COMPLETED\"," ++
-        "\"result\":{\"type\":\"FAILURE\",\"payload\":{\"code\":\"insufficient_seats\"}}");
-    const observed = try run(&.{ immediate[0], immediate[1], failure }, 100);
+    const observed = try run(&.{
+        immediate[0],
+        check_seats.success(.POST, both_available),
+        reserve_seats.failure("insufficient_seats"),
+    }, 100);
     try testing.expectEqual(
-        Visit.Outcome{ .operation_failed = .insufficient_seats },
+        Visit.Outcome.insufficient_seats,
         observed.outcome,
     );
+    try testing.expectEqual(1, observed.contentions);
     try testing.expectEqual(null, observed.reservation);
     try testing.expectEqual(3, observed.operations);
 }
@@ -388,14 +567,18 @@ test "an uncertain Reserve queries its original UUID and stops unresolved at the
         .outcome = .{ .status = 404 },
         .delay_ns = 1,
     };
-    const script = [_]http.Reply{ immediate[0], immediate[1], lost, missing, missing, missing };
-    const observed = try run(&script, 100);
+    const script = [_]http.Reply{
+        immediate[0], check_seats.success(.POST, both_available), lost, missing, missing, missing,
+    };
+    const observed = try run_with_alternate(&script);
     try testing.expectEqual(
         Visit.Outcome{ .operation_stopped = .{ .unresolved = true, .reason = .get_budget } },
         observed.outcome,
     );
     try testing.expectEqual(null, observed.reservation);
     try testing.expectEqual(3, observed.operations);
+    try testing.expectEqual(0, observed.contentions);
+    try testing.expectEqual(0, observed.switches);
 }
 
 test "a final completion at shutdown records one confirmation" {

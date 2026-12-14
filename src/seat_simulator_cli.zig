@@ -4,6 +4,7 @@ const http = @import("load_http");
 const operation = @import("operation");
 const seat = @import("seat_reservation");
 const simulator = @import("seat_simulator");
+const Preferences = simulator.Preferences;
 
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
@@ -17,8 +18,9 @@ const default_classes = [_]seat.EventClass{.{
 }};
 const tenant = "seat-simulator";
 const submission_url = "https://seat-simulator.example.test/operations";
-const event_argument_count_max = 2 + 4 * seat.class_count_max + 3 + 4;
-const argument_count_max = 1 + 2 * 5 + seat.events_count_max * event_argument_count_max;
+const event_argument_count_max = 2 + 4 * seat.class_count_max + 3 + 4 + 3;
+const argument_count_max = 1 + 2 * 7 + seat.events_count_max * event_argument_count_max +
+    3 * (Preferences.class_count_max + Preferences.party_count_max);
 const usage =
     \\Usage
     \\  seat-simulator [scripted] [options]
@@ -32,16 +34,25 @@ const usage =
     \\  --completion-delay DURATION  Delay each terminal Operation Result (default 0ns)
     \\
     \\Repeatable fixture options
-    \\  --event-id UUID              Declare a Seat Event. The first declared Event is visited.
+    \\  --event-id UUID              Declare and allow a Seat Event.
     \\  --inventory UUID TAG COUNT   Set one Seat Class and its capacity. Quote tags with spaces.
     \\  --hold-seconds UUID N        Set the hold duration in seconds once per Event.
     \\  --sale-window UUID START END Set the sale window in UTC Unix seconds once per Event.
+    \\
+    \\Eventgoer preferences
+    \\  --entry-weights LIST,DIRECT  Set entry weights (default 40,60).
+    \\  --event-weight UUID WEIGHT   Override an Event weight (repeatable, default 1 per Event).
+    \\  --class-weight TAG WEIGHT    Set class weights (repeatable, quote the full tag).
+    \\  --party-weight SIZE WEIGHT   Set party weights (repeatable, default size 1).
+    \\  --max-class-switches N       Limit alternate class choices (default 1, maximum 30).
+    \\
+    \\Weights are unsigned integers. Zero excludes a choice.
+    \\Class weights default to equal. With explicit weights, only specified tags are eligible.
     \\
     \\Use lowercase UUIDs and durations with ns, us, ms or s units.
     \\Without --event-id, the Event ID is 00000000-0000-0000-0000-000000000001.
     \\Each Event defaults to 100 general seats, a 30-second hold and the widest sale window.
     \\Inventory entries replace the default inventory for their Event.
-    \\The visit chooses the first class tag in byte order.
     \\
 ;
 
@@ -52,6 +63,8 @@ const Settings = struct {
     http_delay_ns: u64 = 0,
     completion_delay_ns: u64 = 0,
     fixtures: std.ArrayList(Fixture) = .empty,
+    party_weights: std.ArrayList(Preferences.PartyWeight) = .empty,
+    preferences: Preferences = .{ .events = &.{} },
 };
 
 const Fixture = struct {
@@ -59,6 +72,7 @@ const Fixture = struct {
     classes: std.ArrayList(seat.EventClass) = .empty,
     hold_seconds: ?u32 = null,
     sale_window: ?seat.SaleWindow = null,
+    weight: ?u64 = null,
 };
 
 const Option = enum {
@@ -71,10 +85,15 @@ const Option = enum {
     @"--inventory",
     @"--hold-seconds",
     @"--sale-window",
+    @"--event-weight",
+    @"--class-weight",
+    @"--party-weight",
+    @"--entry-weights",
+    @"--max-class-switches",
 
     fn value_count(option: Option) usize {
         return switch (option) {
-            .@"--hold-seconds" => 2,
+            .@"--hold-seconds", .@"--event-weight", .@"--class-weight", .@"--party-weight" => 2,
             .@"--inventory", .@"--sale-window" => 3,
             else => 1,
         };
@@ -138,6 +157,14 @@ pub fn run(allocator: Allocator, arguments: []const []const u8, stdout: *Writer)
     defer arena.deinit();
     var settings = try parse_settings(arena.allocator(), options);
     const events = try prepare_events(arena.allocator(), &settings);
+    const event_weights = try arena.allocator().alloc(Preferences.EventWeight, events.len);
+    for (settings.fixtures.items, event_weights) |*fixture, *weight| {
+        weight.* = .{ .event_id = fixture.id, .weight = fixture.weight orelse 1 };
+    }
+    settings.preferences.events = event_weights;
+    if (settings.party_weights.items.len > 0) {
+        settings.preferences.parties = settings.party_weights.items;
+    }
     try run_visit(allocator, &settings, events, stdout);
 }
 
@@ -156,7 +183,10 @@ fn parse_settings(arena: Allocator, arguments: []const []const u8) !Settings {
                 if (find_fixture(settings.fixtures.items, id) != null) return error.DuplicateEvent;
                 try settings.fixtures.append(arena, .{ .id = id });
             },
-            .@"--inventory", .@"--hold-seconds", .@"--sale-window" => {},
+            .@"--inventory", .@"--hold-seconds", .@"--sale-window", .@"--event-weight" => {},
+            .@"--class-weight", .@"--party-weight" => {
+                try apply_preference(arena, &settings, entry.option, entry.values);
+            },
             else => {
                 if (seen.contains(entry.option)) return error.DuplicateOption;
                 seen.insert(entry.option);
@@ -166,6 +196,12 @@ fn parse_settings(arena: Allocator, arguments: []const []const u8) !Settings {
                     .@"--start-unix" => settings.start_unix = try unix_seconds(value),
                     .@"--http-delay" => settings.http_delay_ns = try duration_ns(value),
                     .@"--completion-delay" => settings.completion_delay_ns = try duration_ns(value),
+                    .@"--entry-weights" => {
+                        settings.preferences.entry_weights = try parse_entry_weights(value);
+                    },
+                    .@"--max-class-switches" => {
+                        settings.preferences.class_switches_max = try decimal(u32, value);
+                    },
                     else => unreachable,
                 }
             },
@@ -178,7 +214,7 @@ fn parse_settings(arena: Allocator, arguments: []const []const u8) !Settings {
     // Resolve fixture options after declarations so their argument order can vary.
     iterator = .{ .remaining = arguments };
     while (try iterator.next()) |entry| switch (entry.option) {
-        .@"--inventory", .@"--hold-seconds", .@"--sale-window" => {
+        .@"--inventory", .@"--hold-seconds", .@"--sale-window", .@"--event-weight" => {
             const id = try seat.canonical_uuid(entry.values[0]);
             const fixture = find_fixture(settings.fixtures.items, id) orelse
                 return error.UnknownFixtureEvent;
@@ -187,6 +223,43 @@ fn parse_settings(arena: Allocator, arguments: []const []const u8) !Settings {
         else => {},
     };
     return settings;
+}
+
+fn apply_preference(
+    arena: Allocator,
+    settings: *Settings,
+    option: Option,
+    values: []const []const u8,
+) !void {
+    assert(values.len == 2);
+    const weight = try decimal(u64, values[1]);
+    switch (option) {
+        .@"--class-weight" => {
+            const weights = &settings.preferences.classes;
+            if (weights.count() == Preferences.class_count_max) {
+                return error.TooManyClassWeights;
+            }
+            _ = try seat.Tag.init(values[0]);
+            const entry = try weights.getOrPut(arena, values[0]);
+            if (entry.found_existing) return error.DuplicateClassWeight;
+            entry.value_ptr.* = weight;
+        },
+        .@"--party-weight" => {
+            if (settings.party_weights.items.len == Preferences.party_count_max) {
+                return error.TooManyPartyWeights;
+            }
+            const quantity = try decimal(u32, values[0]);
+            try settings.party_weights.append(arena, .{ .quantity = quantity, .weight = weight });
+        },
+        else => unreachable,
+    }
+}
+
+fn parse_entry_weights(value: []const u8) ![2]u64 {
+    const comma = std.mem.findScalar(u8, value, ',') orelse return error.InvalidEntryWeights;
+    const list = decimal(u64, value[0..comma]) catch return error.InvalidEntryWeights;
+    const direct = decimal(u64, value[comma + 1 ..]) catch return error.InvalidEntryWeights;
+    return .{ list, direct };
 }
 
 fn find_fixture(fixtures: []Fixture, id: u128) ?*Fixture {
@@ -235,6 +308,10 @@ fn apply_fixture_option(
             };
             try window.validate();
             fixture.sale_window = window;
+        },
+        .@"--event-weight" => {
+            if (fixture.weight != null) return error.DuplicateEventWeight;
+            fixture.weight = try decimal(u64, values[0]);
         },
         else => unreachable,
     }
@@ -309,29 +386,17 @@ fn run_visit(
     stdout: *Writer,
 ) !void {
     assert(events.len > 0);
-    var peer = try simulator.VirtualOperations.init(allocator, &.{
-        .submission_url = submission_url,
-        .tenant = tenant,
-        .events = events,
-        .epoch_seconds = settings.start_unix,
-        .operation_count_max = 4,
-        .reply_delay_ns = settings.http_delay_ns,
-        .terminal_delay_ns = settings.completion_delay_ns,
-    });
-    defer peer.deinit();
-
-    // Derive UUIDs from their own generator so polling and shopping cannot consume them.
+    // Operation UUIDs use a generator independent of the eventgoer's decisions and polling.
     var user_seed: std.Random.SplitMix64 = .init(settings.user_id_offset);
     var uuid_random: std.Random.Xoshiro256 = .init(settings.seed ^ user_seed.next());
-    const event = &events[0];
     var visit = try simulator.Visit.init(allocator, &.{
         .seed = settings.seed,
+        .user_id_offset = settings.user_id_offset,
+        .epoch_seconds = settings.start_unix,
         .uuid_random = uuid_random.random(),
         .submission_url = submission_url,
         .tenant = tenant,
-        .event_id = event.event_id,
-        .class = event.classes[0].tag,
-        .quantity = 1,
+        .preferences = settings.preferences,
         .policy = .{
             .routes = .{ .post = 0, .get = 1 },
             .admission_timeout_ns = 10 * ns_per_s,
@@ -345,6 +410,17 @@ fn run_visit(
         },
     });
     defer visit.deinit();
+
+    var peer = try simulator.VirtualOperations.init(allocator, &.{
+        .submission_url = submission_url,
+        .tenant = tenant,
+        .events = events,
+        .epoch_seconds = settings.start_unix,
+        .operation_count_max = simulator.Visit.operation_count_max(settings.preferences.class_switches_max),
+        .reply_delay_ns = settings.http_delay_ns,
+        .terminal_delay_ns = settings.completion_delay_ns,
+    });
+    defer peer.deinit();
     var backend = try http.Backend.scripted_provider(allocator, 1, peer.reply_provider());
     defer {
         backend.close();
@@ -381,15 +457,20 @@ fn write_outcome(
     try stdout.print("outcome={s} user_id={d} event_id={s} class=", .{
         @tagName(outcome),
         user_id,
-        operation.uuidToString(visit.options.event_id, &uuid_buffer),
+        if (visit.event_id) |id| operation.uuidToString(id, &uuid_buffer) else "null",
     });
-    try std.json.Stringify.value(visit.options.class.slice(), .{}, stdout);
+    try std.json.Stringify.value(visit.selected_class(), .{}, stdout);
     const routes = visit.options.policy.routes;
     try stdout.print(" operations={d} posts={d} gets={d}", .{
         visit.operations_finished,
         scheduler.routes[routes.post].stats.dispatched,
         scheduler.routes[routes.get].stats.dispatched,
     });
+    try stdout.print(" entry={s} contentions={d} quantity=", .{
+        @tagName(visit.entry),
+        visit.contentions,
+    });
+    try std.json.Stringify.value(visit.quantity, .{}, stdout);
     switch (outcome) {
         .confirmed => |id| try stdout.print(" confirmation_id={s}", .{
             operation.uuidToString(id, &uuid_buffer),

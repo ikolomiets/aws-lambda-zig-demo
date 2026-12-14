@@ -50,18 +50,24 @@ test "two visits see the last seat and only one can reserve and confirm it" {
     }
     var random = std.Random.DefaultPrng.init(42);
     var visits: [2]Visit = undefined;
+    var weights: std.StringHashMapUnmanaged(u64) = .empty;
+    defer weights.deinit(allocator);
+    try weights.put(allocator, "general", 1);
     var initialized: usize = 0;
     defer for (visits[0..initialized]) |*visit| visit.deinit();
     for (&visits, 0..) |*visit, id| {
         visit.* = try Visit.init(allocator, &.{
             .id = id,
             .seed = 42,
+            .epoch_seconds = epoch,
             .uuid_random = random.random(),
             .submission_url = url,
             .tenant = tenant,
-            .event_id = event_id,
-            .class = general,
-            .quantity = 1,
+            .preferences = .{
+                .events = &.{.{ .event_id = event_id }},
+                .classes = weights,
+                .entry_weights = .{ 0, 1 },
+            },
             .policy = .{
                 .routes = .{ .post = 0, .get = 1 },
                 .admission_timeout_ns = 20,
@@ -99,10 +105,86 @@ test "two visits see the last seat and only one can reserve and confirm it" {
     try scheduler.run(&driver);
 
     try testing.expectEqual(Visit.Outcome.confirmed, std.meta.activeTag(visits[0].outcome.?));
-    try testing.expectEqualDeep(Visit.Outcome{ .operation_failed = .insufficient_seats }, visits[1].outcome.?);
+    try testing.expectEqual(.insufficient_seats, visits[1].outcome.?);
+    try testing.expectEqual(1, visits[1].contentions);
     try testing.expectEqual(4, visits[0].operations_finished);
     try testing.expectEqual(3, visits[1].operations_finished);
     try testing.expectEqual(2, scheduler.stats.peak_in_flight);
+}
+
+test "Get Events preserves ledger and UUID order within both listing bounds and replays" {
+    try expect_listing(false);
+    try expect_listing(true);
+}
+
+fn expect_listing(large: bool) !void {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const events = try allocator.alloc(seat.Event, seat.events_count_max + 1);
+    const escaped_description: [seat.description_size_max]u8 = @splat('\\');
+    for (events, 1..) |*fixture, id| {
+        fixture.* = event;
+        fixture.event_id = id;
+        if (large) fixture.description = &escaped_description;
+    }
+    events[0].ledger = 3;
+    events[0].state = .creating;
+    events[1].ledger = 2;
+    events[1].state = .failed;
+
+    var peer = try Peer.init(testing.allocator, &.{
+        .submission_url = url,
+        .tenant = tenant,
+        .events = events,
+        .epoch_seconds = epoch,
+        .operation_count_max = 1,
+    });
+    defer peer.deinit();
+    var backend = try http.Backend.scripted_provider(testing.allocator, 1, peer.reply_provider());
+    defer {
+        backend.close();
+        backend.deinit();
+    }
+
+    const id = "01010101-0101-4101-8101-010101010101";
+    const request = "{\"id\":\"" ++ id ++ "\",\"name\":\"SeatReservation\",\"body\":{\"command\":\"get_events\"}}";
+    const response = try allocator.alloc(u8, operation.output_size_max);
+    const deadline = 10 * ns_per_s;
+    const admission = try backend.trySubmit(.{
+        .attempt = .{ .method = .POST, .url = url, .body = request },
+        .response = response,
+    }, deadline);
+    const completion = (try backend.next(deadline)).?;
+    try testing.expectEqual(admission.accepted, completion.handle);
+    try testing.expectEqual(200, completion.outcome.status);
+    const original = try allocator.dupe(u8, response[0..completion.length]);
+    const view = try operation.parseOutputJSON(allocator, original);
+    const payload = &view.state.completed.success;
+    try seat.validate_get_events_payload(payload);
+    const entries = payload.object.get("events").?.array.items;
+    if (large) {
+        try testing.expect(entries.len > 2 and entries.len < seat.events_count_max);
+    } else {
+        try testing.expectEqual(seat.events_count_max, entries.len);
+    }
+    try testing.expectEqualStrings("creating", entries[0].object.get("state").?.string);
+    try testing.expectEqualStrings("failed", entries[1].object.get("state").?.string);
+    for (entries, 0..) |*entry, index| {
+        const expected_id: u128 = if (index < 2) index + 1 else events.len + 2 - index;
+        try testing.expectEqual(expected_id, try seat.validate_get_event_payload(entry));
+        try testing.expectEqual(epoch, entry.object.get("sale_starts_at").?.integer);
+        try testing.expectEqual(epoch + 100, entry.object.get("sale_ends_at").?.integer);
+    }
+
+    const replay = try backend.trySubmit(.{
+        .attempt = .{ .method = .GET, .url = url ++ "/" ++ id },
+        .response = response,
+    }, deadline);
+    const replayed = (try backend.next(deadline)).?;
+    try testing.expectEqual(replay.accepted, replayed.handle);
+    try testing.expectEqual(200, replayed.outcome.status);
+    try testing.expectEqualStrings(original, response[0..replayed.length]);
 }
 
 const Response = struct {
