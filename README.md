@@ -888,9 +888,9 @@ The [HTTP load simulator guide](docs/LOAD_SIMULATOR.md) covers the host-side
 Zig modules for scripted and live HTTP,
 [running a load profile](docs/LOAD_SIMULATOR.md#running-a-profile)
 and [tracking Operations](docs/LOAD_SIMULATOR.md#operations-api-lifecycle).
-It also describes the proposed Seat Reservation scenario and how to compare
-polling policies. The 10,000-participant test uses virtual time. There is
-no simulator CLI yet.
+It describes the [scripted Seat Reservation visit](docs/LOAD_SIMULATOR.md#proposed-seat-reservation-scenario)
+and how to compare polling policies. The 10,000-participant scheduler test
+uses virtual time. The simulator CLI is planned.
 
 ## Development and Validation
 

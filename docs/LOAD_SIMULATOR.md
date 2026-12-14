@@ -8,8 +8,9 @@ thousands of participants can share a small connection pool.
 ## Implementation status
 
 The [HTTP module](../src/load_http.zig) and
-[`PendingOperation`](../src/load_operation.zig) can drive a caller-supplied
-scenario. The Seat Reservation scenario, statistical reports and simulator
+[`PendingOperation`](../src/load_operation.zig) drive a
+[single Seat Reservation visit](#proposed-seat-reservation-scenario) in the
+offline tests. Shared virtual inventory, statistical reports and the simulator
 CLI remain to be built.
 
 ### What is implemented today
@@ -20,22 +21,22 @@ CLI remain to be built.
 | [Random streams](#deterministic-random-behavior) | Reproduce participant choices, think times and jitter independently from a seed. |
 | [Scheduler](#running-a-profile) | Drive open or closed workloads with timers, per-route rates and bursts, and [timed load profiles](#dynamic-load). |
 | [Operations API lifecycle](#operations-api-lifecycle) | Submit, validate and poll an Operation at a fixed interval with optional jitter. Back off on transient failures and support bounded recovery after an uncertain POST. |
+| [Seat Reservation visit](../src/seat_simulator.zig) | Run one fixed party and class through Event details, availability, Reserve and Confirm using an exact-request script. |
 | [Timings and counters](#built-in-timings-and-counters) | Track admission delay, HTTP latency, queue depth, slot use, completions and failures. |
 | [Tests](#validation) | Exercise scripted Operation lifecycles and loopback HTTP and HTTPS. A virtual-time test drives 10,000 participants through seven slots with one GET each. |
 
 ### Remaining work
 
-**Next milestone.** Drive one scripted eventgoer through `check_seats` →
-`reserve_seats` → `confirm_seats`. Cover abandonment and recovery after a
-lost Reserve response. Verify that a retry preserves the original hold and
-the visit records one Reserve outcome.
+**Next milestone.** Share stateful virtual inventory across concurrent
+eventgoers. Exercise contention, hold expiry and immutable responses to
+matching retries.
 
 The following order builds from that first visit to a measurable workload.
 
 | Order | Component | Work remaining |
 |---|---|---|
-| 1 | [Eventgoer state machine](#shopping-decisions) | Model browsing, seat selection, think times, reservation, confirmation and abandonment. |
-| 2 | [Seat Reservation scenario](#proposed-seat-reservation-scenario) | Connect eventgoers to the scheduler and `PendingOperation`, manage credentials and validate command-specific Results. |
+| 1 | [Eventgoer state machine](#shopping-decisions) | Add configurable browsing, seat selection, think times and decisions to reserve, confirm or leave. |
+| 2 | [Seat Reservation scenario](#proposed-seat-reservation-scenario) | Run concurrent visits against a stateful virtual Operations peer and manage live credentials. |
 | 3 | [Reservation recovery policy](#reservation-specific-recovery-deadline) | Supply the existing recovery mechanism with the hold duration and the Seat Sale Window cutoff. |
 | 4 | [Workload controls](#size-the-workload-first) | Limit pending and unresolved Operations and enforce a total request budget that includes retries, polls and drain. |
 | 5 | [Statistical reporting](#proposed-experiment-report) | Produce per-user summaries, histograms, percentiles, conversion rates and business outcomes by command and visit. |
@@ -53,7 +54,7 @@ can run, and the HTTP backend executes one attempt at a time per slot.
 
 ```text
 ┌───────────────────────────────────────────────────────────┐
-│           Seat Reservation scenario (proposed)            │
+│                 Seat Reservation scenario                 │
 │      Visits · Seat choices · Confirmation decisions       │
 └─────────────────────────────┬─────────────────────────────┘
                               │
@@ -787,10 +788,15 @@ scenario can set tighter limits.
 
 An eventgoer decides **what to do next**. `PendingOperation` decides **how
 to learn the Result**. The scheduler decides **when each can advance**.
-Start with a scripted visit through `check_seats`, `reserve_seats` and
-`confirm_seats`, including abandonment and unresolved delivery. The
-[Seat Reservation reference](SEAT_RESERVATION.md#commands) owns command and
-Result shapes.
+The [scripted visit tests](../tests/seat_simulator.zig) run `get_event`,
+`check_seats`, `reserve_seats` and `confirm_seats` through one virtual HTTP
+slot. Each command gets a fresh Operation UUID. A pending Operation polls
+its existing UUID after releasing the slot. The scenario checks current
+Results against the selected Event, its class totals and the party size.
+It saves the validated reservation UUID and confirms the full hold.
+Insufficient inventory, invalid Results, failure Results and unresolved
+delivery stop the visit. The [Seat Reservation reference](SEAT_RESERVATION.md#commands)
+owns command and Result shapes.
 
 ### Identity and setup
 
@@ -1121,19 +1127,20 @@ and unresolved work distinguishable.
 ## Validation
 
 Use the [local prerequisites](agents/local-checks.md#host-and-package-prerequisites)
-and run these [build targets](../build.zig#L1294-L1337) from the repository
+and run these [build targets](../build.zig) from the repository
 root with the pinned packages provisioned in `zig-pkg`.
 
 | Command | Evidence |
 |---|---|
 | `zig build test-load-operation --system zig-pkg` | [Scripted lifecycle tests](../tests/load_operation.zig) cover identity checks, admission, polling, throttling and recovery limits. |
-| `zig build test --system zig-pkg` | The aggregate offline suite includes those tests and the [backend and scheduler tests](../tests/load_http.zig), including rate ramps, missed arrivals, deadlines and shutdown. |
+| `zig build test-seat-simulator --system zig-pkg` | [Scripted visit tests](../tests/seat_simulator.zig) cover exact POST bodies and GET URLs, current Results, polling, failed visits and shutdown. |
+| `zig build test --system zig-pkg` | The aggregate offline suite includes both scripted suites and the [backend and scheduler tests](../tests/load_http.zig), including rate ramps, missed arrivals, deadlines and shutdown. |
 | `zig build test-runtime --system zig-pkg` | The [runtime suite](agents/local-checks.md#runtime-integration-checks) includes [loopback HTTP and HTTPS tests](../tests/load_http_runtime.zig) for connection reuse, verification, address failover, refresh, framing and cancellation. It needs loopback socket access and OpenSSL 3 or 4. |
 
 The [10,000-participant case](../tests/load_http.zig#L471-L510) issues one
 synthetic GET per participant through seven slots. It checks each delivery,
-the peak in-flight count and total completions. Live throughput and complete
-shopping visits require separate evidence.
+the peak in-flight count and total completions. Complete visits at this scale
+and live throughput require separate evidence.
 
 ### Proposed experiments
 
