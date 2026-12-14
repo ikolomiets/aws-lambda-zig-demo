@@ -1,4 +1,4 @@
-//! One eventgoer's scripted Seat Reservation visit.
+//! One eventgoer's visits against the Seat Reservation API.
 const std = @import("std");
 const http = @import("load_http");
 const PendingOperation = @import("load_operation").PendingOperation;
@@ -8,6 +8,49 @@ const assert = std.debug.assert;
 const Scheduler = http.Scheduler;
 
 pub const VirtualOperations = @import("seat_simulator_peer.zig").VirtualOperations;
+
+pub const VisitPolicy = struct {
+    available_weights: [3]u64 = .{ 65, 20, 15 }, // Reserve, refresh, leave.
+    reserved_weights: [3]u64 = .{ 75, 15, 10 }, // Confirm, abandon, late Confirm.
+    refreshes_max: u32 = 2,
+    steps_max: u32 = 16,
+    visit_timeout_ns: u64 = 120 * std.time.ns_per_s,
+    browse_delay: Delay = .{ .min_ns = std.time.ns_per_s, .max_ns = 5 * std.time.ns_per_s },
+    refresh_delay: Delay = .{ .min_ns = std.time.ns_per_s, .max_ns = 5 * std.time.ns_per_s },
+    confirm_delay: Delay = .{ .min_ns = 2 * std.time.ns_per_s, .max_ns = 15 * std.time.ns_per_s },
+    idle_delay: Delay = .fixed(std.time.ns_per_s),
+    expiry_delay: Delay = .fixed(std.time.ns_per_s),
+
+    pub const Delay = struct {
+        min_ns: u64,
+        max_ns: u64,
+
+        pub fn fixed(ns: u64) Delay {
+            return .{ .min_ns = ns, .max_ns = ns };
+        }
+
+        fn sample(delay: Delay, random: std.Random) u64 {
+            assert(delay.min_ns <= delay.max_ns);
+            if (delay.min_ns == delay.max_ns) return delay.min_ns;
+            return random.intRangeAtMost(u64, delay.min_ns, delay.max_ns);
+        }
+    };
+
+    fn validate(visit_policy: *const VisitPolicy) !void {
+        for ([_][3]u64{ visit_policy.available_weights, visit_policy.reserved_weights }) |weights| {
+            _ = try weight_add(try weight_add(weights[0], weights[1]), weights[2]);
+        }
+        if (visit_policy.steps_max == 0) return error.InvalidVisitSteps;
+        if (visit_policy.visit_timeout_ns == 0) return error.InvalidVisitTimeout;
+        if (visit_policy.idle_delay.min_ns == 0) return error.ZeroIdleDelay;
+        for ([_]Delay{
+            visit_policy.browse_delay, visit_policy.refresh_delay, visit_policy.confirm_delay,
+            visit_policy.idle_delay,   visit_policy.expiry_delay,
+        }) |delay| {
+            if (delay.min_ns > delay.max_ns) return error.InvertedDelayRange;
+        }
+    }
+};
 
 pub const Preferences = struct {
     events: []const EventWeight,
@@ -64,19 +107,33 @@ pub const Visit = struct {
     options: Options,
     arena: std.heap.ArenaAllocator,
     streams: http.Streams,
-    phase: enum { ready, awaiting_result, finished } = .ready,
-    entry: enum { list, direct },
-    command: seat.Command,
+    number: u32,
+    phase: enum { waiting, ready, awaiting_result, idle, finished } = .waiting,
+    started_at: http.Time = 0,
+    entry: enum { list, direct } = .list,
+    command: seat.Command = .get_events,
     pending: ?PendingOperation = null,
     event_id: ?u128 = null,
+    timing: ?EventTiming = null,
     quantity: ?u32 = null,
     classes: [seat.class_count_max]ObservedClass = undefined,
     class_count: usize = 0,
     class_index: ?usize = null,
     class_switches: u32 = 0,
     contentions: u32 = 0,
+    refreshes: u32 = 0,
     operations_finished: u32 = 0,
     outcome: ?Outcome = null,
+
+    const EventTiming = struct {
+        hold_ns: u64,
+        sale_end: http.Time,
+    };
+
+    const Next = union(enum) {
+        wait_ns: http.Time,
+        end: Outcome,
+    };
 
     const ObservedClass = struct {
         tag: seat.Tag,
@@ -100,6 +157,8 @@ pub const Visit = struct {
         tenant: []const u8,
         /// Borrow the preference slices and class map for the visit.
         preferences: Preferences,
+        visit_policy: VisitPolicy = .{},
+        repeat_visits: bool = false,
         policy: PendingOperation.Policy,
     };
 
@@ -110,6 +169,10 @@ pub const Visit = struct {
         outside_sale_window,
         class_unavailable,
         insufficient_seats,
+        left,
+        abandoned,
+        step_limit,
+        visit_timeout,
         invalid_result: anyerror,
         operation_failed: seat.FailureCode,
         operation_stopped: PendingOperation.Stop,
@@ -123,25 +186,14 @@ pub const Visit = struct {
             return error.InvalidVirtualEpoch;
         }
         try options.preferences.validate();
+        try options.visit_policy.validate();
         const user_id = try std.math.add(u64, options.user_id_offset, @intCast(options.id));
-        var visit: Visit = .{
+        return .{
             .options = options.*,
             .arena = .init(allocator),
             .streams = .init(options.seed, user_id),
-            .entry = .list,
-            .command = .get_events,
+            .number = options.number,
         };
-        if (visit.choose(&options.preferences.entry_weights).? == 1) {
-            visit.entry = .direct;
-            const event_id = visit.choose_event(null, 0).?;
-            visit.open_event(event_id);
-        }
-        return visit;
-    }
-
-    pub fn operation_count_max(class_switches_max: u32) u32 {
-        assert(class_switches_max < seat.class_count_max);
-        return 5 + 2 * class_switches_max;
     }
 
     pub fn selected_class(self: *const Visit) ?[]const u8 {
@@ -161,46 +213,113 @@ pub const Visit = struct {
         assert(event.id == self.options.id);
         defer _ = self.arena.reset(.free_all);
         switch (self.phase) {
-            .finished => {
+            .waiting => {
+                assert(event.kind == .arrival);
+                try self.begin(event.now);
+            },
+            .idle => {
+                assert(self.options.repeat_visits);
                 assert(self.outcome != null);
+                assert(self.pending == null);
+                if (event.kind == .shutdown) return .stop;
+                assert(event.kind == .timer);
+                self.phase = .waiting;
+                return .finish;
+            },
+            .finished => {
                 assert(event.kind == .shutdown);
                 return .stop;
             },
-            .ready => {
-                assert(self.pending == null);
-                if (event.kind == .shutdown) return self.finish(.shutdown);
-                assert(event.kind == .arrival or event.kind == .timer);
-                self.pending = try self.start_operation(event.now);
-                self.phase = .awaiting_result;
-            },
-            .awaiting_result => assert(self.pending != null),
+            .ready, .awaiting_result => {},
+        }
+        if (self.phase == .ready) {
+            assert(self.pending == null);
+            if (event.kind == .shutdown) return self.finish(.shutdown, event.now);
+            assert(event.kind == .arrival or event.kind == .timer);
+            if (self.visit_limit(event.now)) |limit| return self.finish(limit, event.now);
+            if (self.sale_cutoff()) |cutoff| {
+                if (event.now >= cutoff) return self.finish(.outside_sale_window, event.now);
+            }
+            self.pending = try self.start_operation(event.now);
+            self.phase = .awaiting_result;
         }
         const decision = try self.pending.?.advance(
             self.arena.allocator(),
             event,
             self.streams.jitter.random(),
         );
-        if (decision == .action) return decision.action;
+        if (decision == .action) {
+            var action = decision.action;
+            if (action != .request or action.request.attempt.method != .POST) return action;
+            const cutoff = self.sale_cutoff() orelse return action;
+            if (event.now < cutoff) {
+                // Apply the cutoff to every POST, including retries after throttling.
+                action.request.deadline = @min(action.request.deadline, cutoff);
+                return action;
+            }
+        }
 
         // Completion, queue expiry and shutdown return the attempt bytes before this callback.
         self.pending.?.deinit();
         self.pending = null;
         self.operations_finished += 1;
-        const operations_max = operation_count_max(self.options.preferences.class_switches_max);
-        assert(self.operations_finished <= operations_max);
-        switch (decision) {
-            .action => unreachable,
-            .stopped => |stopped| return self.finish(.{ .operation_stopped = stopped }),
-            .result => |*result| {
-                const outcome = self.accept_result(result, event.now) catch |err|
-                    return self.finish(.{ .invalid_result = err });
-                if (outcome) |terminal| return self.finish(terminal);
-            },
-        }
+        assert(self.operations_finished <= self.options.visit_policy.steps_max);
+        const next: Next = switch (decision) {
+            .action => .{ .end = .outside_sale_window },
+            .stopped => |stopped| .{ .end = .{ .operation_stopped = stopped } },
+            .result => |*result| self.accept_result(result, event.now) catch |err|
+                return self.finish(.{ .invalid_result = err }, event.now),
+        };
+        if (next == .end) return self.finish(next.end, event.now);
 
-        // Start the next Operation on a timer so a completion at shutdown cannot start a purchase.
+        // A completion at shutdown must not start another Operation.
         self.phase = .ready;
-        return .{ .wake_at = event.now };
+        return .{ .wake_at = @min(event.now + next.wait_ns, self.visit_deadline()) };
+    }
+
+    fn begin(self: *Visit, now: http.Time) !void {
+        assert(self.pending == null);
+        if (self.outcome != null) {
+            assert(self.options.repeat_visits);
+            self.number = try std.math.add(u32, self.number, 1);
+        }
+        self.phase = .ready;
+        self.started_at = now;
+        self.entry = .list;
+        self.command = .get_events;
+        self.event_id = null;
+        self.timing = null;
+        self.quantity = null;
+        self.class_count = 0;
+        self.class_index = null;
+        self.class_switches = 0;
+        self.contentions = 0;
+        self.refreshes = 0;
+        self.operations_finished = 0;
+        self.outcome = null;
+        if (self.choose(&self.options.preferences.entry_weights).? == 1) {
+            self.entry = .direct;
+            const event_id = self.choose_event(null, 0).?;
+            self.open_event(event_id);
+        }
+    }
+
+    fn visit_deadline(self: *const Visit) http.Time {
+        return self.started_at + self.options.visit_policy.visit_timeout_ns;
+    }
+
+    fn visit_limit(self: *const Visit, now: http.Time) ?Outcome {
+        if (now >= self.visit_deadline()) return .visit_timeout;
+        if (self.operations_finished == self.options.visit_policy.steps_max) return .step_limit;
+        return null;
+    }
+
+    fn sale_cutoff(self: *const Visit) ?http.Time {
+        return switch (self.command) {
+            .reserve_seats => self.timing.?.sale_end - self.timing.?.hold_ns,
+            .confirm_seats => self.timing.?.sale_end,
+            else => null,
+        };
     }
 
     fn start_operation(self: *Visit, now: http.Time) !PendingOperation {
@@ -226,15 +345,15 @@ pub const Visit = struct {
         });
     }
 
-    fn accept_result(self: *Visit, result: *const operation.Completion, now: http.Time) !?Outcome {
+    fn accept_result(self: *Visit, result: *const operation.Completion, now: http.Time) !Next {
         if (result.* == .failure) {
             try seat.validate_completion(result);
             const code = result.failure.object.get("code").?.string;
             const failure = std.meta.stringToEnum(seat.FailureCode, code).?;
             if (self.command == .reserve_seats and failure == .insufficient_seats) {
-                return self.switch_class(self.command.reserve_seats.event_id);
+                return self.switch_class(self.command.reserve_seats.event_id, now);
             }
-            return .{ .operation_failed = failure };
+            return .{ .end = .{ .operation_failed = failure } };
         }
         assert(now >= 0);
         const now_seconds = self.options.epoch_seconds + @divFloor(now, std.time.ns_per_s);
@@ -242,21 +361,17 @@ pub const Visit = struct {
         switch (self.command) {
             .get_events => {
                 try seat.validate_get_events_payload(payload);
+                if (self.visit_limit(now)) |limit| return .{ .end = limit };
                 const entries = payload.object.get("events").?.array.items;
                 const event_id = self.choose_event(entries, now_seconds) orelse
-                    return .event_unavailable;
+                    return .{ .end = .event_unavailable };
                 self.open_event(event_id);
+                return .{ .wait_ns = 0 };
             },
-            .get_event => |event_id| return self.accept_event_details(payload, event_id, now_seconds),
+            .get_event => |event_id| return self.accept_event_details(payload, event_id, now),
             .check_seats => |event_id| {
                 try self.observe_availability(result, event_id);
-                const class = &self.classes[self.class_index.?];
-                if (class.available < self.quantity.?) return self.switch_class(event_id);
-                self.command = .{ .reserve_seats = .{
-                    .event_id = event_id,
-                    .class = class.tag,
-                    .quantity = self.quantity.?,
-                } };
+                return self.after_check(event_id, now);
             },
             .reserve_seats => |*reserve| {
                 try seat.exact_fields(payload, &.{
@@ -276,6 +391,7 @@ pub const Visit = struct {
                     .event_id = reserve.event_id,
                     .reservation_id = reservation_id,
                 } };
+                return self.after_reserve(now);
             },
             .confirm_seats => |confirm| {
                 try seat.exact_fields(payload, &.{ "event_id", "confirmation_id" });
@@ -284,22 +400,31 @@ pub const Visit = struct {
                 }
                 const confirmation_id = try uuid_field(payload, "confirmation_id");
                 try seat.validate_attempt_id(&self.command, confirmation_id);
-                return .{ .confirmed = confirmation_id };
+                return .{ .end = .{ .confirmed = confirmation_id } };
             },
             .create_event => unreachable,
         }
-        return null;
     }
 
     fn accept_event_details(
         self: *Visit,
         payload: *const std.json.Value,
         event_id: u128,
-        now_seconds: http.Time,
-    ) !?Outcome {
+        now: http.Time,
+    ) !Next {
         if (try seat.validate_get_event_payload(payload) != event_id) return error.MismatchedEvent;
-        if (!event_ready(payload)) return .event_not_ready;
-        if (!reservations_open(payload, now_seconds)) return .outside_sale_window;
+        if (!event_ready(payload)) return .{ .end = .event_not_ready };
+        const now_seconds = self.options.epoch_seconds + @divFloor(now, std.time.ns_per_s);
+        if (!reservations_open(payload, now_seconds)) return .{ .end = .outside_sale_window };
+        if (self.visit_limit(now)) |limit| return .{ .end = limit };
+        const end = payload.object.get("sale_ends_at").?.integer;
+        const hold_ns: u64 = @as(u64, @intCast(payload.object.get("timeout_seconds").?.integer)) *
+            std.time.ns_per_s;
+        self.timing = .{
+            .hold_ns = hold_ns,
+            .sale_end = (@as(http.Time, @intCast(end)) - self.options.epoch_seconds) *
+                std.time.ns_per_s,
+        };
 
         const parties = self.options.preferences.parties;
         var weights: [Preferences.party_count_max]u64 = undefined;
@@ -311,9 +436,59 @@ pub const Visit = struct {
         for (classes.keys(), classes.values(), self.classes[0..self.class_count]) |tag, total, *saved| {
             saved.* = .{ .tag = try seat.Tag.init(tag), .total = try seat.positive_u32(total) };
         }
-        self.class_index = self.choose_class(false) orelse return .class_unavailable;
+        self.class_index = self.choose_class(false) orelse return .{ .end = .class_unavailable };
         self.command = .{ .check_seats = event_id };
-        return null;
+        const browse_delay = self.options.visit_policy.browse_delay;
+        return .{ .wait_ns = browse_delay.sample(self.streams.think.random()) };
+    }
+
+    fn after_check(self: *Visit, event_id: u128, now: http.Time) Next {
+        const class = &self.classes[self.class_index.?];
+        if (class.available < self.quantity.?) return self.switch_class(event_id, now);
+        if (self.visit_limit(now)) |limit| return .{ .end = limit };
+        const visit_policy = &self.options.visit_policy;
+        const timing = self.timing.?;
+        var weights = visit_policy.available_weights;
+        if (now >= timing.sale_end - timing.hold_ns) weights[0] = 0;
+        if (self.refreshes == visit_policy.refreshes_max) weights[1] = 0;
+        switch (self.choose(&weights) orelse return .{ .end = .left }) {
+            0 => {
+                self.command = .{ .reserve_seats = .{
+                    .event_id = event_id,
+                    .class = class.tag,
+                    .quantity = self.quantity.?,
+                } };
+                return .{ .wait_ns = 0 };
+            },
+            1 => {
+                assert(self.command == .check_seats);
+                self.refreshes += 1;
+                const delay_ns = visit_policy.refresh_delay.sample(self.streams.think.random());
+                return .{ .wait_ns = delay_ns };
+            },
+            2 => return .{ .end = .left },
+            else => unreachable,
+        }
+    }
+
+    fn after_reserve(self: *Visit, now: http.Time) Next {
+        if (self.visit_limit(now)) |limit| return .{ .end = limit };
+        const visit_policy = &self.options.visit_policy;
+        const timing = self.timing.?;
+        var weights = visit_policy.reserved_weights;
+        if (now >= timing.sale_end) {
+            weights[0] = 0;
+            weights[2] = 0;
+        }
+        const think = self.streams.think.random();
+        return switch (self.choose(&weights) orelse return .{ .end = .left }) {
+            0 => .{ .wait_ns = visit_policy.confirm_delay.sample(think) },
+            1 => .{ .end = .abandoned },
+            2 => .{
+                .wait_ns = @as(http.Time, timing.hold_ns) + visit_policy.expiry_delay.sample(think),
+            },
+            else => unreachable,
+        };
     }
 
     fn observe_availability(
@@ -337,18 +512,19 @@ pub const Visit = struct {
         }
     }
 
-    fn switch_class(self: *Visit, event_id: u128) ?Outcome {
+    fn switch_class(self: *Visit, event_id: u128, now: http.Time) Next {
         const previous = &self.classes[self.class_index.?];
         assert(!previous.tried);
         previous.tried = true;
         self.contentions += 1;
         if (self.class_switches == self.options.preferences.class_switches_max) {
-            return .insufficient_seats;
+            return .{ .end = .insufficient_seats };
         }
-        self.class_index = self.choose_class(true) orelse return .insufficient_seats;
+        if (self.visit_limit(now)) |limit| return .{ .end = limit };
+        self.class_index = self.choose_class(true) orelse return .{ .end = .insufficient_seats };
         self.class_switches += 1;
         self.command = .{ .check_seats = event_id };
-        return null;
+        return .{ .wait_ns = 0 };
     }
 
     fn choose_class(self: *Visit, use_availability: bool) ?usize {
@@ -402,10 +578,17 @@ pub const Visit = struct {
         unreachable;
     }
 
-    fn finish(self: *Visit, outcome: Outcome) Scheduler.Action {
+    fn finish(self: *Visit, outcome: Outcome, now: http.Time) Scheduler.Action {
         assert(self.pending == null);
         assert(self.outcome == null);
         self.outcome = outcome;
+        if (self.options.repeat_visits and outcome != .shutdown) {
+            self.phase = .idle;
+            const idle_delay = self.options.visit_policy.idle_delay;
+            const delay_ns = idle_delay.sample(self.streams.think.random());
+            assert(delay_ns > 0);
+            return .{ .wake_at = now + delay_ns };
+        }
         self.phase = .finished;
         return .stop;
     }

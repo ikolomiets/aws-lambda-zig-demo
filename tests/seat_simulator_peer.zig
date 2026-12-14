@@ -68,6 +68,12 @@ test "two visits see the last seat and only one can reserve and confirm it" {
                 .classes = weights,
                 .entry_weights = .{ 0, 1 },
             },
+            .visit_policy = .{
+                .available_weights = .{ 1, 0, 0 },
+                .reserved_weights = .{ 1, 0, 0 },
+                .browse_delay = .fixed(0),
+                .confirm_delay = .fixed(0),
+            },
             .policy = .{
                 .routes = .{ .post = 0, .get = 1 },
                 .admission_timeout_ns = 20,

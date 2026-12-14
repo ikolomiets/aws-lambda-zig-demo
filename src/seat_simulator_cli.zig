@@ -5,6 +5,7 @@ const operation = @import("operation");
 const seat = @import("seat_reservation");
 const simulator = @import("seat_simulator");
 const Preferences = simulator.Preferences;
+const VisitPolicy = simulator.VisitPolicy;
 
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
@@ -19,14 +20,17 @@ const default_classes = [_]seat.EventClass{.{
 const tenant = "seat-simulator";
 const submission_url = "https://seat-simulator.example.test/operations";
 const event_argument_count_max = 2 + 4 * seat.class_count_max + 3 + 4 + 3;
-const argument_count_max = 1 + 2 * 7 + seat.events_count_max * event_argument_count_max +
+const argument_count_max = 1 + 2 * 17 + seat.events_count_max * event_argument_count_max +
     3 * (Preferences.class_count_max + Preferences.party_count_max);
+const run_seconds = 60;
+const post_rate = 10;
+const post_burst = 20;
 const usage =
     \\Usage
     \\  seat-simulator [scripted] [options]
     \\  seat-simulator [scripted] --help
     \\
-    \\Run one offline Seat Reservation visit against virtual inventory.
+    \\Simulate one eventgoer's Seat Reservation visits over 60 virtual seconds.
     \\  --seed N                     Scripted seed (default 1)
     \\  --user-id-offset N           Synthetic user ID (default 0)
     \\  --start-unix N               Virtual start in UTC Unix seconds (default 1700000000)
@@ -46,10 +50,23 @@ const usage =
     \\  --party-weight SIZE WEIGHT   Set party weights (repeatable, default size 1).
     \\  --max-class-switches N       Limit alternate class choices (default 1, maximum 30).
     \\
+    \\Eventgoer decisions
+    \\  --available-weights RESERVE,REFRESH,LEAVE  Default 65,20,15.
+    \\  --reserved-weights CONFIRM,ABANDON,LATE    Default 75,15,10.
+    \\  --max-refreshes N           Limit refreshes per visit (default 2).
+    \\  --max-steps N               Limit Operations started per visit (default 16).
+    \\  --visit-timeout DURATION    Limit time for new decisions per visit (default 120s).
+    \\  --browse-delay DELAY        Before the first seat check (default 1s..5s).
+    \\  --refresh-delay DELAY       Before a fresh seat check (default 1s..5s).
+    \\  --confirm-delay DELAY       Before prompt confirmation (default 2s..15s).
+    \\  --idle-delay DELAY          Between visits, with a positive minimum (default 1s).
+    \\  --expiry-delay DELAY        Extra wait after the full hold duration (default 1s).
+    \\
     \\Weights are unsigned integers. Zero excludes a choice.
     \\Class weights default to equal. With explicit weights, only specified tags are eligible.
     \\
     \\Use lowercase UUIDs and durations with ns, us, ms or s units.
+    \\A delay accepts a fixed duration or an inclusive MIN..MAX range, with units on both ends.
     \\Without --event-id, the Event ID is 00000000-0000-0000-0000-000000000001.
     \\Each Event defaults to 100 general seats, a 30-second hold and the widest sale window.
     \\Inventory entries replace the default inventory for their Event.
@@ -65,6 +82,7 @@ const Settings = struct {
     fixtures: std.ArrayList(Fixture) = .empty,
     party_weights: std.ArrayList(Preferences.PartyWeight) = .empty,
     preferences: Preferences = .{ .events = &.{} },
+    visit_policy: VisitPolicy = .{},
 };
 
 const Fixture = struct {
@@ -90,6 +108,16 @@ const Option = enum {
     @"--party-weight",
     @"--entry-weights",
     @"--max-class-switches",
+    @"--available-weights",
+    @"--reserved-weights",
+    @"--max-refreshes",
+    @"--max-steps",
+    @"--visit-timeout",
+    @"--browse-delay",
+    @"--refresh-delay",
+    @"--confirm-delay",
+    @"--idle-delay",
+    @"--expiry-delay",
 
     fn value_count(option: Option) usize {
         return switch (option) {
@@ -165,7 +193,7 @@ pub fn run(allocator: Allocator, arguments: []const []const u8, stdout: *Writer)
     if (settings.party_weights.items.len > 0) {
         settings.preferences.parties = settings.party_weights.items;
     }
-    try run_visit(allocator, &settings, events, stdout);
+    try run_scripted(allocator, &settings, events, stdout);
 }
 
 fn parse_settings(arena: Allocator, arguments: []const []const u8) !Settings {
@@ -173,13 +201,12 @@ fn parse_settings(arena: Allocator, arguments: []const []const u8) !Settings {
     var seen: std.EnumSet(Option) = .empty;
     var iterator: OptionsIterator = .{ .remaining = arguments };
     while (try iterator.next()) |entry| {
-        const value = entry.values[0];
         switch (entry.option) {
             .@"--event-id" => {
                 if (settings.fixtures.items.len == seat.events_count_max) {
                     return error.TooManyEvents;
                 }
-                const id = try seat.canonical_uuid(value);
+                const id = try seat.canonical_uuid(entry.values[0]);
                 if (find_fixture(settings.fixtures.items, id) != null) return error.DuplicateEvent;
                 try settings.fixtures.append(arena, .{ .id = id });
             },
@@ -190,20 +217,7 @@ fn parse_settings(arena: Allocator, arguments: []const []const u8) !Settings {
             else => {
                 if (seen.contains(entry.option)) return error.DuplicateOption;
                 seen.insert(entry.option);
-                switch (entry.option) {
-                    .@"--seed" => settings.seed = try decimal(u64, value),
-                    .@"--user-id-offset" => settings.user_id_offset = try decimal(u64, value),
-                    .@"--start-unix" => settings.start_unix = try unix_seconds(value),
-                    .@"--http-delay" => settings.http_delay_ns = try duration_ns(value),
-                    .@"--completion-delay" => settings.completion_delay_ns = try duration_ns(value),
-                    .@"--entry-weights" => {
-                        settings.preferences.entry_weights = try parse_entry_weights(value);
-                    },
-                    .@"--max-class-switches" => {
-                        settings.preferences.class_switches_max = try decimal(u32, value);
-                    },
-                    else => unreachable,
-                }
+                try apply_singleton(&settings, entry.option, entry.values[0]);
             },
         }
     }
@@ -223,6 +237,33 @@ fn parse_settings(arena: Allocator, arguments: []const []const u8) !Settings {
         else => {},
     };
     return settings;
+}
+
+fn apply_singleton(settings: *Settings, option: Option, value: []const u8) !void {
+    const visit_policy = &settings.visit_policy;
+    switch (option) {
+        .@"--seed" => settings.seed = try decimal(u64, value),
+        .@"--user-id-offset" => settings.user_id_offset = try decimal(u64, value),
+        .@"--start-unix" => settings.start_unix = try unix_seconds(value),
+        .@"--http-delay" => settings.http_delay_ns = try duration_ns(value),
+        .@"--completion-delay" => settings.completion_delay_ns = try duration_ns(value),
+        .@"--entry-weights" => {
+            settings.preferences.entry_weights = parse_weights(2, value) catch
+                return error.InvalidEntryWeights;
+        },
+        .@"--max-class-switches" => settings.preferences.class_switches_max = try decimal(u32, value),
+        .@"--available-weights" => visit_policy.available_weights = try parse_weights(3, value),
+        .@"--reserved-weights" => visit_policy.reserved_weights = try parse_weights(3, value),
+        .@"--max-refreshes" => visit_policy.refreshes_max = try decimal(u32, value),
+        .@"--max-steps" => visit_policy.steps_max = try decimal(u32, value),
+        .@"--visit-timeout" => visit_policy.visit_timeout_ns = try duration_ns(value),
+        .@"--browse-delay" => visit_policy.browse_delay = try parse_delay(value),
+        .@"--refresh-delay" => visit_policy.refresh_delay = try parse_delay(value),
+        .@"--confirm-delay" => visit_policy.confirm_delay = try parse_delay(value),
+        .@"--idle-delay" => visit_policy.idle_delay = try parse_delay(value),
+        .@"--expiry-delay" => visit_policy.expiry_delay = try parse_delay(value),
+        else => unreachable,
+    }
 }
 
 fn apply_preference(
@@ -255,11 +296,15 @@ fn apply_preference(
     }
 }
 
-fn parse_entry_weights(value: []const u8) ![2]u64 {
-    const comma = std.mem.findScalar(u8, value, ',') orelse return error.InvalidEntryWeights;
-    const list = decimal(u64, value[0..comma]) catch return error.InvalidEntryWeights;
-    const direct = decimal(u64, value[comma + 1 ..]) catch return error.InvalidEntryWeights;
-    return .{ list, direct };
+fn parse_weights(comptime count: usize, value: []const u8) ![count]u64 {
+    var fields = std.mem.splitScalar(u8, value, ',');
+    var weights: [count]u64 = undefined;
+    for (&weights) |*weight| {
+        const text = fields.next() orelse return error.InvalidDecisionWeights;
+        weight.* = decimal(u64, text) catch return error.InvalidDecisionWeights;
+    }
+    if (fields.next() != null) return error.InvalidDecisionWeights;
+    return weights;
 }
 
 fn find_fixture(fixtures: []Fixture, id: u128) ?*Fixture {
@@ -379,7 +424,17 @@ fn duration_ns(text: []const u8) !u64 {
     return error.InvalidDuration;
 }
 
-fn run_visit(
+fn parse_delay(text: []const u8) !VisitPolicy.Delay {
+    if (std.mem.find(u8, text, "..")) |split| {
+        return .{
+            .min_ns = try duration_ns(text[0..split]),
+            .max_ns = try duration_ns(text[split + 2 ..]),
+        };
+    }
+    return .fixed(try duration_ns(text));
+}
+
+fn run_scripted(
     allocator: Allocator,
     settings: *const Settings,
     events: []const seat.Event,
@@ -397,6 +452,8 @@ fn run_visit(
         .submission_url = submission_url,
         .tenant = tenant,
         .preferences = settings.preferences,
+        .visit_policy = settings.visit_policy,
+        .repeat_visits = true,
         .policy = .{
             .routes = .{ .post = 0, .get = 1 },
             .admission_timeout_ns = 10 * ns_per_s,
@@ -416,7 +473,8 @@ fn run_visit(
         .tenant = tenant,
         .events = events,
         .epoch_seconds = settings.start_unix,
-        .operation_count_max = simulator.Visit.operation_count_max(settings.preferences.class_switches_max),
+        // The POST bucket bounds the number of distinct UUIDs retained by the peer.
+        .operation_count_max = post_burst + post_rate * run_seconds,
         .reply_delay_ns = settings.http_delay_ns,
         .terminal_delay_ns = settings.completion_delay_ns,
     });
@@ -431,42 +489,67 @@ fn run_visit(
         .response_bytes = operation.output_size_max,
         .model = .closed,
         .phases = &.{.{
-            .duration_ns = 60 * ns_per_s,
+            .duration_ns = run_seconds * ns_per_s,
             .demand = .{ .start = 1 },
             .routes = &.{
-                .{ .rate = .{ .start = 10 }, .burst = 20 },
+                .{ .rate = .{ .start = post_rate }, .burst = post_burst },
                 .{ .rate = .{ .start = 50 }, .burst = 100 },
             },
         }},
     });
     defer scheduler.deinit();
-    try scheduler.run(&visit);
-    assert(scheduler.stats.arrivals == 1);
-    try write_outcome(stdout, settings.user_id_offset, &visit, &scheduler);
+    var report: Report = .{ .visit = &visit, .scheduler = &scheduler, .stdout = stdout };
+    try scheduler.run(&report);
+    assert(scheduler.stats.arrivals == report.last_visit);
 }
+
+const Report = struct {
+    visit: *simulator.Visit,
+    scheduler: *const http.Scheduler,
+    stdout: *Writer,
+    last_visit: u32 = 0,
+    posts_total: u64 = 0,
+    gets_total: u64 = 0,
+
+    pub fn step(self: *Report, event: *const http.Scheduler.Event) !http.Scheduler.Action {
+        const action = try self.visit.step(event);
+        if (self.visit.outcome != null and self.last_visit != self.visit.number) {
+            assert(self.visit.number == self.last_visit + 1);
+            const routes = self.visit.options.policy.routes;
+            const posts = self.scheduler.routes[routes.post].stats.dispatched;
+            const gets = self.scheduler.routes[routes.get].stats.dispatched;
+            try write_outcome(
+                self.stdout,
+                self.visit,
+                posts - self.posts_total,
+                gets - self.gets_total,
+            );
+            self.last_visit = self.visit.number;
+            self.posts_total = posts;
+            self.gets_total = gets;
+        }
+        return action;
+    }
+};
 
 fn write_outcome(
     stdout: *Writer,
-    user_id: u64,
     visit: *const simulator.Visit,
-    scheduler: *const http.Scheduler,
+    posts: u64,
+    gets: u64,
 ) !void {
     assert(visit.outcome != null);
     const outcome = visit.outcome.?;
     var uuid_buffer: [operation.uuid_string_size]u8 = undefined;
     try stdout.print("outcome={s} user_id={d} event_id={s} class=", .{
         @tagName(outcome),
-        user_id,
+        visit.options.user_id_offset,
         if (visit.event_id) |id| operation.uuidToString(id, &uuid_buffer) else "null",
     });
     try std.json.Stringify.value(visit.selected_class(), .{}, stdout);
-    const routes = visit.options.policy.routes;
-    try stdout.print(" operations={d} posts={d} gets={d}", .{
-        visit.operations_finished,
-        scheduler.routes[routes.post].stats.dispatched,
-        scheduler.routes[routes.get].stats.dispatched,
-    });
-    try stdout.print(" entry={s} contentions={d} quantity=", .{
+    try stdout.print(" operations={d} posts={d} gets={d}", .{ visit.operations_finished, posts, gets });
+    try stdout.print(" visit={d} entry={s} contentions={d} quantity=", .{
+        visit.number,
         @tagName(visit.entry),
         visit.contentions,
     });

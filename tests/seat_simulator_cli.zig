@@ -4,6 +4,13 @@ const testing = std.testing;
 
 const first_event = "00000000-0000-0000-0000-00000000000b";
 const second_event = "00000000-0000-0000-0000-00000000000a";
+const reserve_and_confirm = [_][]const u8{
+    "--available-weights", "1,0,0",
+    "--reserved-weights",  "1,0,0",
+    "--browse-delay",      "0ns",
+    "--confirm-delay",     "0ns",
+    "--idle-delay",        "60s",
+};
 
 test "zero weights force entry, Event, full class tag and party size" {
     const fixture = [_][]const u8{
@@ -47,7 +54,7 @@ test "zero weights force entry, Event, full class tag and party size" {
         },
     };
     for (cases) |case| {
-        const result = try output(&(fixture ++ .{
+        const result = try output(&(reserve_and_confirm ++ fixture ++ .{
             "--entry-weights",   case.entry_weights,
             "--class-weight",    " A, \"balcony\": 2 ",
             case.balcony_weight, "--class-weight",
@@ -111,11 +118,11 @@ test "invalid preferences fail before running the visit" {
 }
 
 test "default and explicit scripted visits reproduce independently seeded Operation IDs" {
-    var first: [512]u8 = undefined;
-    var second: [512]u8 = undefined;
+    var first: [16 * 1024]u8 = undefined;
+    var second: [16 * 1024]u8 = undefined;
     try testing.expectEqualStrings(try output(&.{}, &first), try output(&.{"scripted"}, &second));
 
-    const direct = [_][]const u8{ "--entry-weights", "0,1", "--seed" };
+    const direct = reserve_and_confirm ++ .{ "--entry-weights", "0,1", "--seed" };
     const baseline = try output(&(direct ++ .{"42"}), &first);
     try contains(baseline, "outcome=confirmed");
     try contains(baseline, "operations=4 posts=4 gets=0");
@@ -133,8 +140,7 @@ test "default and explicit scripted visits reproduce independently seeded Operat
 
 test "fixture declarations configure weighted Events and poll pending Results" {
     var buffer: [512]u8 = undefined;
-    const result = try output(&.{
-        "scripted",
+    const result = try output(&(.{"scripted"} ++ reserve_and_confirm ++ .{
         "--entry-weights",
         "0,1",
         "--event-weight",
@@ -179,7 +185,7 @@ test "fixture declarations configure weighted Events and poll pending Results" {
         "20ms",
         "--completion-delay",
         "250ms",
-    }, &buffer);
+    }), &buffer);
     try contains(result, "outcome=confirmed");
     try contains(result, "event_id=" ++ first_event);
     try contains(result, "class=\" A, \\\"balcony\\\": 2 \"");
@@ -194,13 +200,14 @@ test "closed sale stops after current Event details" {
         "100",             "200",
         "--start-unix",    "200",
         "--entry-weights", "0,1",
+        "--idle-delay",    "60s",
     }, &buffer);
     try contains(result, "outcome=outside_sale_window");
     try contains(result, "operations=1 posts=1 gets=0");
 }
 
-test "reply delay can push Reserve past the configured hold cutoff" {
-    const fixture = [_][]const u8{
+test "reply delay removes Reserve from the eligible choices at the hold cutoff" {
+    const fixture = reserve_and_confirm ++ .{
         "--event-id",     first_event,
         "--sale-window",  first_event,
         "100",            "131",
@@ -212,8 +219,49 @@ test "reply delay can push Reserve past the configured hold cutoff" {
     var buffer: [512]u8 = undefined;
     try contains(try output(&fixture, &buffer), "outcome=confirmed");
     const delayed = try output(&(fixture ++ .{ "--http-delay", "500ms" }), &buffer);
-    try contains(delayed, "outcome=operation_failed");
-    try contains(delayed, "code=outside_sale_window");
+    try contains(delayed, "outcome=left");
+    try contains(delayed, "operations=2 posts=2 gets=0");
+}
+
+test "zero decision weights can force a visit to leave before Reserve" {
+    var buffer: [512]u8 = undefined;
+    const result = try output(&.{
+        "--entry-weights", "0,1", "--available-weights", "0,0,1",
+        "--browse-delay",  "0ns", "--idle-delay",        "60s",
+    }, &buffer);
+    try contains(result, "outcome=left");
+    try contains(result, "operations=2 posts=2 gets=0");
+}
+
+test "closed scripted population starts fresh visits after abandonment" {
+    var buffer: [2048]u8 = undefined;
+    const result = try output(&.{
+        "--event-id",     first_event,          "--inventory", first_event,       "general", "1",
+        "--hold-seconds", first_event,          "5",           "--entry-weights", "0,1",     "--available-weights",
+        "1,0,0",          "--reserved-weights", "0,1,0",       "--browse-delay",  "0ns",     "--idle-delay",
+        "15s..15s",
+    }, &buffer);
+    var lines = std.mem.tokenizeScalar(u8, result, '\n');
+    for ([_][]const u8{ "visit=1", "visit=2", "visit=3", "visit=4" }) |number| {
+        const line = lines.next() orelse return error.MissingVisit;
+        try contains(line, "outcome=abandoned user_id=0");
+        try contains(line, "operations=3 posts=3 gets=0");
+        try contains(line, number);
+    }
+    try testing.expectEqual(null, lines.next());
+}
+
+test "scripted late confirmation reports the virtual peer's expiry Result" {
+    var buffer: [512]u8 = undefined;
+    const result = try output(&.{
+        "--event-id",      first_event,      "--hold-seconds",      first_event,      "2",
+        "--entry-weights", "0,1",            "--available-weights", "1,0,0",          "--reserved-weights",
+        "0,0,1",           "--browse-delay", "0ns",                 "--expiry-delay", "1ns..3ns",
+        "--idle-delay",    "60s",
+    }, &buffer);
+    try contains(result, "outcome=operation_failed");
+    try contains(result, "code=reservation_expired");
+    try contains(result, "operations=4 posts=4 gets=0");
 }
 
 test "help lists the scripted interface" {
@@ -236,6 +284,16 @@ test "help lists the scripted interface" {
         "--class-weight",
         "--party-weight",
         "--max-class-switches",
+        "--available-weights",
+        "--reserved-weights",
+        "--max-refreshes",
+        "--max-steps",
+        "--visit-timeout",
+        "--browse-delay",
+        "--refresh-delay",
+        "--confirm-delay",
+        "--idle-delay",
+        "--expiry-delay",
     }) |option| try contains(result, option);
     try testing.expect(std.mem.indexOf(u8, result, "live") == null);
 }
@@ -255,6 +313,20 @@ test "invalid invocations fail before writing a visit outcome" {
         .{ .arguments = &.{ "--start-unix", "9007199254740992" }, .err = error.InvalidTimestamp },
         .{ .arguments = &.{ "--http-delay", "3" }, .err = error.InvalidDuration },
         .{ .arguments = &.{ "--completion-delay", "18446744074s" }, .err = error.InvalidDuration },
+        .{ .arguments = &.{ "--available-weights", "1,2" }, .err = error.InvalidDecisionWeights },
+        .{ .arguments = &.{ "--reserved-weights", "1,2,3,4" }, .err = error.InvalidDecisionWeights },
+        .{
+            .arguments = &.{ "--reserved-weights", "1,18446744073709551615,0" },
+            .err = error.WeightSumOverflow,
+        },
+        .{ .arguments = &.{ "--browse-delay", "1s..9ms" }, .err = error.InvertedDelayRange },
+        .{ .arguments = &.{ "--refresh-delay", "1..2s" }, .err = error.InvalidDuration },
+        .{ .arguments = &.{ "--confirm-delay", "1s..2s..3s" }, .err = error.InvalidDuration },
+        .{ .arguments = &.{ "--idle-delay", "0ns..1s" }, .err = error.ZeroIdleDelay },
+        .{ .arguments = &.{ "--expiry-delay", "18446744074s" }, .err = error.InvalidDuration },
+        .{ .arguments = &.{ "--max-steps", "0" }, .err = error.InvalidVisitSteps },
+        .{ .arguments = &.{ "--visit-timeout", "0ns" }, .err = error.InvalidVisitTimeout },
+        .{ .arguments = &.{ "--max-refreshes", "0", "--max-refreshes", "1" }, .err = error.DuplicateOption },
         .{
             .arguments = &.{ "--event-id", "00000000-0000-0000-0000-00000000000B" },
             .err = error.InvalidUUID,

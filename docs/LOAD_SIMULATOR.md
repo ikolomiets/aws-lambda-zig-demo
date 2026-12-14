@@ -1,7 +1,7 @@
 # HTTP load simulator
 
 The host-side Zig modules run HTTP workloads against a virtual clock or a
-live origin. A participant waiting to poll or thinking about a purchase
+live origin. A participant waiting to poll or deciding what to do next
 needs a record and a timer. It releases its HTTP slot between attempts, so
 thousands of participants can share a small connection pool.
 
@@ -9,9 +9,9 @@ thousands of participants can share a small connection pool.
 
 The [HTTP module](../src/load_http.zig) and
 [`PendingOperation`](../src/load_operation.zig) drive
-[concurrent Seat Reservation visits](#proposed-seat-reservation-scenario)
+[concurrent Seat Reservation Visits](#proposed-seat-reservation-scenario)
 against shared virtual inventory. The [host CLI](#run-settings-and-shutdown)
-runs one configurable visit offline.
+runs repeated configurable Visits offline with one Eventgoer.
 
 ### What is implemented today
 
@@ -21,27 +21,24 @@ runs one configurable visit offline.
 | [Random streams](#deterministic-random-behavior) | Reproduce participant choices, think times and jitter independently from a seed. |
 | [Scheduler](#running-a-profile) | Drive open or closed workloads with timers, per-route rates and bursts, and [timed load profiles](#dynamic-load). |
 | [Operations API lifecycle](#operations-api-lifecycle) | Submit, validate and poll an Operation at a fixed interval with optional jitter. Back off on transient failures and support bounded recovery after an uncertain POST. |
-| [Seat Reservation visit](../src/seat_simulator.zig) | Select an allowlisted Event and a weighted party size and Seat Class, then check, reserve and confirm seats using exact-request scripts or shared virtual inventory. |
-| [Seat simulator CLI](#run-settings-and-shutdown) | Run one scripted visit with configurable Event discovery, eventgoer preferences, inventory and timing. |
+| [Seat Reservation Visit](../src/seat_simulator.zig) | Choose an allowlisted Seat Event, Party Size and Seat Class, then decide whether to refresh Seat Availability, reserve seats, confirm a Seat Reservation or leave. Use exact-request scripts or shared virtual inventory. |
+| [Seat simulator CLI](#run-settings-and-shutdown) | Run a fixed closed population of one with configurable Event discovery, Eventgoer decisions, inventory and timing. |
 | [Timings and counters](#built-in-timings-and-counters) | Track admission delay, HTTP latency, queue depth, slot use, completions and failures. |
 | [Tests](#validation) | Exercise scripted Operation lifecycles and loopback HTTP and HTTPS. A virtual-time test drives 10,000 participants through seven slots with one GET each. |
 
 ### Remaining work
 
-**Next milestone.** Add think times, abandonment and repeat visits.
-
-The following order builds from that first visit to a measurable workload.
+The following work extends the scripted visits to a measurable workload.
 
 | Order | Component | Work remaining |
 |---|---|---|
-| 1 | [Eventgoer state machine](#eventgoer-decisions) | Add think times, repeat visits and configurable decisions to reserve, confirm or leave. |
+| 1 | [Reservation recovery policy](#reservation-specific-recovery-deadline) | Supply the existing recovery mechanism with the hold duration and the Seat Sale Window cutoff. |
 | 2 | [Seat Reservation scenario](#proposed-seat-reservation-scenario) | Add scripted fault controls and manage live credentials. |
-| 3 | [Reservation recovery policy](#reservation-specific-recovery-deadline) | Supply the existing recovery mechanism with the hold duration and the Seat Sale Window cutoff. |
-| 4 | [Workload controls](#size-the-workload-first) | Limit pending and unresolved Operations and enforce a total request budget that includes retries, polls and drain. |
-| 5 | [Statistical reporting](#proposed-experiment-report) | Produce per-user summaries, histograms, percentiles, conversion rates and business outcomes by command and visit. |
-| 6 | [Simulator CLI](#run-settings-and-shutdown) | Validate settings, run scripted or live workloads, drain on interruption and write reports and recovery records. |
-| 7 | [Progressive polling](#compare-two-policies) | Vary the delay after healthy pending responses and compare query traffic, observation latency and confirmation rates against fixed polling. |
-| 8 | [Integration and benchmarking](#proposed-experiments) | Exercise complete visits at scale, calibrate against local HTTPS and measure live capacity for a stated host, request mix and rate. |
+| 3 | [Workload controls](#size-the-workload-first) | Limit pending and unresolved Operations and enforce a total request budget that includes retries, polls and drain. |
+| 4 | [Statistical reporting](#proposed-experiment-report) | Produce per-Eventgoer summaries, histograms, percentiles, confirmation rates and business outcomes by command and Visit. |
+| 5 | [Simulator CLI](#run-settings-and-shutdown) | Validate settings, run scripted or live workloads, drain on interruption and write reports and recovery records. |
+| 6 | [Progressive polling](#compare-two-policies) | Vary the delay after healthy pending responses and compare query traffic, observation latency and confirmation rates against fixed polling. |
+| 7 | [Integration and benchmarking](#proposed-experiments) | Exercise complete visits at scale, calibrate against local HTTPS and measure live capacity for a stated host, request mix and rate. |
 
 [Adaptive load control](#applying-the-profile) remains an optional experiment.
 
@@ -116,14 +113,14 @@ workload can use the scheduler and backend alone.
 
 | Identifier | Identifies | Lifetime |
 |---|---|---|
-| Participant ID | A simulated user, such as an eventgoer | Across decisions and visits |
+| Participant ID | The participant in the scheduler, an Eventgoer in the Seat Reservation scenario | Across decisions and Visits |
 | Operation UUID | One logical API Operation | Across submission, retries and polling |
 | HTTP handle | One HTTP attempt | Until its completion is collected |
 
 For example, one reservation Operation might require one POST and three GETs.
 
 ```text
-Participant 42 (eventgoer)
+Eventgoer 42 (participant ID)
   │
   └── Reserve Operation UUID A
         │
@@ -135,7 +132,7 @@ Participant 42 (eventgoer)
 
 All four HTTP attempts concern the same Operation. The eventual
 `reservation_id` is another identifier returned by the successful reservation
-Result. The eventgoer can spend 15 seconds deciding whether to confirm while
+Result. The Eventgoer can spend 15 seconds deciding whether to confirm while
 other participants use the slots. Confirmation starts a new Operation with
 a fresh Operation UUID and the saved `reservation_id`.
 
@@ -805,8 +802,8 @@ and check it again. The party size stays fixed. Invalid Results and unresolved
 Operations end the visit immediately.
 
 Each command gets a fresh Operation UUID. A pending Operation polls its existing
-UUID after releasing the virtual HTTP slot. On a validated Reserve Result the
-eventgoer confirms the full hold. See the [scripted visit tests](../tests/seat_simulator.zig)
+UUID after releasing the virtual HTTP slot. A confirmation uses the full hold
+from a validated Reserve Result. See the [scripted visit tests](../tests/seat_simulator.zig)
 and the [Seat Reservation command shapes](SEAT_RESERVATION.md#commands).
 
 ### Virtual inventory
@@ -814,12 +811,12 @@ and the [Seat Reservation command shapes](SEAT_RESERVATION.md#commands).
 The [virtual Operations peer](../src/seat_simulator_peer.zig) serves discovery,
 details, availability, Reserve and Confirm for one Operation Tenant. Its listing
 uses the [public ordering and Result limits](SEAT_RESERVATION.md#event-listing-workflow). Requests
-sharing a dispatch time execute in acceptance order. Availability is captured
-at dispatch. Reserve deducts the full quantity from its Seat Class or records
-`insufficient_seats`. At the hold deadline the peer restores abandoned
-capacity before serving the next request. Confirm keeps the entire hold
-consumed. A confirmation of an expired hold during the sale returns
-`reservation_expired`.
+sharing a dispatch time execute in acceptance order. The peer observes Seat
+Availability at dispatch. Reserve deducts the full quantity from its Seat Class
+or records `insufficient_seats`. Before serving the next request, the peer
+releases any unconfirmed hold that has reached Reservation Expiry. Confirmed
+seats remain allocated. An attempt to confirm an expired reservation during
+the Seat Sale Window returns `reservation_expired`.
 
 The peer uses the supplied epoch for the Seat Sale Window and the virtual clock
 for hold expiry and Result visibility. The reply delay and the terminal
@@ -835,10 +832,10 @@ run, including initial availability observations and expired holds.
 
 ### Identity and setup
 
-A simulated user represents one session. Many sessions can share the same
-Operation Tenant and compete for the same Seat Event. For a full visit, use
-a pre-issued unscoped Operations PASETO for the owning tenant. For delegated
-visits, restrict actions to the
+An [Eventgoer](../GLOSSARY.md#eventgoer-visits) can make multiple Visits.
+Multiple Eventgoers can act under the same Operation Tenant and compete for the
+same Seat Event. For a full Visit, use a pre-issued unscoped Operations PASETO
+for the owning tenant. For delegated Visits, restrict actions to the
 [granted commands and Event](SEAT_RESERVATION.md#rejection-workflow).
 Listing and confirmation require an unscoped credential. Keep sign-in outside
 the measurement, verify credential lifetime through drain and keep tokens
@@ -848,63 +845,54 @@ Allowlist test Events. Prepare them separately through `create_event` and
 observe readiness, or use prearranged fixtures.
 [Listing](SEAT_RESERVATION.md#event-listing-workflow)
 returns a bounded prefix with no continuation token. Record starting
-inventory, reservation timeout and sale window. Use UTC for sale eligibility
-and monotonic time for elapsed durations. Reserve closes one hold duration
-before sale end. Confirmation closes at sale end.
+inventory, Reservation Time Limit and Seat Sale Window. Use UTC for sale
+eligibility and monotonic time for elapsed durations. New Seat Reservations
+close one Reservation Time Limit before the sale ends. Confirmation closes at
+the end of the Seat Sale Window.
 
 ### Eventgoer decisions
 
-Index one record per participant ID. Retain a credential reference, observed
-Seat Classes and the original typed command alongside the fields in this
-illustrative Zig sketch.
+Use `Eventgoer` and `Visit` for the planned state split. State that persists
+across Visits belongs to the `Eventgoer`. State for one Visit belongs to `Visit`.
 
-```zig
-const Eventgoer = struct {
-    id: u64,
-    visit: u32,
+| Name | State it owns |
+| --- | --- |
+| `Eventgoer` | Participant ID, credential reference, preferences, Visit Policy, random streams, Visit counter and wait before the next Visit. |
+| `Visit` | One numbered Visit's phase, selected Seat Event and Seat Class, Party Size, observed Seat Availability, any Seat Reservation, pending Operation and outcome. |
 
-    streams: http.Streams,
+The Eventgoer holds an optional `active_visit` and retains its random streams
+between Visits. Initialize `http.Streams.init(run_seed, id)` once per Eventgoer.
+Use distinct Eventgoer IDs across processes and keep the Visit number for replay.
+Allow one active Operation per Eventgoer. Thinking and idle delays use scheduler
+timers.
 
-    phase: Phase,
-    event_id: ?u128,
-    reservation_id: ?u128,
-    quantity: u32,
-
-    command: ?SeatCommand,
-    pending: ?PendingOperation,
-
-    statistics: EventgoerStatistics,
-};
-```
-
-Initialize `http.Streams.init(run_seed, id)` once per eventgoer and keep the
-streams across visits. Use distinct user IDs across processes. Track the
-visit number for replay. Allow one active Operation per eventgoer. Thinking
-and idle delays use scheduler timers.
-
-Draw once per decision, renormalize over eligible choices and end the visit
-if none remain. The entry and alternate-class rows describe the scripted visit.
-The timing, refresh, abandonment and repeat-visit choices are planned. The
-weights in those rows are synthetic examples.
+Draw once per decision from the relative weights of eligible choices. When their
+sum is zero, leave. The table shows the scripted defaults.
 
 | When | Eligible next decisions |
 | --- | --- |
 | Enter | 40% list with `get_events` and select an eligible test Event, 60% open a known Event. Read details with `get_event`. |
-| Ready Event | Choose a party size and a Seat Class that fits, then `check_seats`. Planned think time is 1–5 s. |
-| Seats appear available | 65% `reserve_seats`, 20% think and refresh, 15% leave. Limit refreshes to two. Availability can change before Reserve executes. |
+| Ready Event | Choose a Party Size and a Seat Class that fits, browse for 1–5 s, then `check_seats`. |
+| Seats appear available | 65% `reserve_seats`, 20% think and refresh Seat Availability, 15% leave. Limit refreshes to two. Seat Availability can change before Reserve executes. |
 | Insufficient seats | Try a different eligible class once or leave. Record contention. |
-| Reserved | Keep the Event and `reservation_id`. 75% think 2–15 s then `confirm_seats` for the entire hold. 15% leave. 10% deliberately wait beyond the configured hold duration before trying to confirm. |
-| Confirmed, expired, or other terminal outcome | Record the outcome and end the visit. In a steady population, start the next visit after a configured idle delay. |
-| Unresolved or invalid response | End this visit, retain recovery information, and never infer a reservation ID or submit a replacement as recovery. |
+| Reserved | Keep the Seat Event and `reservation_id`. 75% think 2–15 s then confirm the entire Seat Reservation. 15% end the Visit with the hold unconfirmed. 10% wait the full Reservation Time Limit plus 1 s from observing Reserve, then try to confirm. |
+| Confirmed, expired, or other terminal outcome | Record the outcome once. After an idle delay of 1 s, begin the next numbered Visit with fresh selections and the same random streams. |
+| Unresolved or invalid response | End the Visit. A later Visit starts with its own commands and Operation UUIDs. |
 
 On a successful Reserve, check Event, class and quantity against the original
 command using the [seat contract](../src/seat_reservation.zig) before saving
-`reservation_id`. A [confirmation](SEAT_RESERVATION.md#confirmation-workflow)
-covers the full hold. Abandonment leaves a hold to expire because there is no
-public cancellation command. Vary party size, class preferences and Event
-popularity. Compare one contested Event with traffic spread over many.
-Use fresh, equivalent inventory for repeat runs because confirmations consume
-seats and abandoned holds temporarily reduce availability.
+`reservation_id`. A [Reservation Confirmation](SEAT_RESERVATION.md#confirmation-workflow)
+covers the full hold. Each Availability Refresh submits a fresh Check. Reserve
+and Confirm must enter the HTTP slot before their respective sale cutoffs. A
+Confirm Result of `reservation_expired` establishes that the attempted hold had
+expired. By default the Visit Policy allows up to 16 Operations and stops new
+decisions after 120 s. The Visit limits allow the current Operation to finish
+observation within the run.
+
+Vary Party Size, Seat Class preferences and Event popularity. Compare one
+contested Event with traffic spread over many. Use fresh, equivalent inventory
+for repeat runs because Reservation Confirmations consume seats and abandoned
+holds temporarily reduce Seat Availability.
 
 ### Reservation-specific recovery deadline
 
@@ -1059,7 +1047,7 @@ zig build build-seat-simulator --system zig-pkg
 zig-out/bin/seat-simulator
 ```
 
-Omitting the mode is equivalent to `scripted`. Each run starts one eventgoer
+Omitting the mode is equivalent to `scripted`. Each run reuses one eventgoer
 with one virtual HTTP slot and a 60-second virtual run limit. The default
 fixture has one ready Seat Event, and the default party size is one.
 This mode needs no credentials or network connection.
@@ -1067,8 +1055,8 @@ This mode needs no credentials or network connection.
 reproducible Operation UUIDs using a separate generator from the visit's
 decision and timing streams.
 
-This fixture visits a custom Seat Event with a two-seat class, a 30-second
-hold, and a delay before terminal Results become visible.
+This fixture reserves and confirms seats at a custom Seat Event with a two-seat
+class, a 30-second hold, and a delay before terminal Results become visible.
 
 ```sh
 EVENT_ID=00000000-0000-0000-0000-00000000000a
@@ -1077,6 +1065,8 @@ zig-out/bin/seat-simulator scripted \
   --event-id "$EVENT_ID" \
   --inventory "$EVENT_ID" 'Balcony, row A' 2 \
   --entry-weights 1,0 --party-weight 2 1 \
+  --available-weights 1,0,0 --reserved-weights 1,0,0 \
+  --browse-delay 0ns --confirm-delay 0ns --idle-delay 60s \
   --class-weight 'Balcony, row A' 1 \
   --hold-seconds "$EVENT_ID" 30 \
   --sale-window "$EVENT_ID" 1700000000 1700000600 \
@@ -1099,20 +1089,35 @@ with an `ns`, `us`, `ms` or `s` suffix.
 | `--entry-weights LIST,DIRECT` | Set the relative weights for listing and direct entry. The default is `40,60`. |
 | `--event-weight UUID WEIGHT` | Override a declared Event's weight on either path. Each declared Event defaults to weight `1`. |
 | `--class-weight TAG WEIGHT` | Set a weight for the full, case-sensitive class tag. With explicit class weights only the supplied tags are candidates. Otherwise all observed classes start with equal weights. |
-| `--party-weight QUANTITY WEIGHT` | Supply a weighted choice for a positive 32-bit party size. With no entries the only choice is one seat. |
+| `--party-weight QUANTITY WEIGHT` | Supply a weighted choice for a positive 32-bit Party Size. With no entries the only choice is one seat. |
 | `--max-class-switches N` | Allow up to `N` alternate class choices after insufficient stock. The default is `1`, with `0` disabling switches and `30` as the maximum. |
+| `--available-weights RESERVE,REFRESH,LEAVE` | Choose what to do when seats appear available. Defaults to `65,20,15`. |
+| `--reserved-weights CONFIRM,ABANDON,LATE` | Choose what to do after obtaining a hold. Defaults to `75,15,10`. |
+| `--max-refreshes N` | Allow up to `N` Availability Refreshes per Visit. Defaults to `2`. Zero disables refresh. |
+| `--max-steps N` | Cap new Operations per visit at a positive `N`. Defaults to `16`. Polls and retries of the same Operation share its step. |
+| `--visit-timeout DURATION` | Limit new decisions by a positive elapsed duration from visit entry. Defaults to `120s`. |
+| `--browse-delay DELAY` | Wait after reading Event details before the first Check. Defaults to `1s..5s`. |
+| `--refresh-delay DELAY` | Wait before the next Check after choosing refresh. Defaults to `1s..5s`. |
+| `--confirm-delay DELAY` | Wait before prompt Confirm. Defaults to `2s..15s`. |
+| `--idle-delay DELAY` | Wait before the next visit. Defaults to `1s` and requires a positive minimum. |
+| `--expiry-delay DELAY` | Add this wait to the full hold duration when choosing late Confirm. Defaults to `1s`. |
 
 Event, class and party weights are repeatable with distinct keys. Weights are
 unsigned 64-bit integers. Zero excludes a choice, and each configured group's
-sum must fit in 64 bits and be positive. A visit can end when filtering leaves
-no weighted option.
+sum must fit in 64 bits. The available and reserved decision weights may all
+be zero to leave at that step. A delay takes one duration or an inclusive
+`MIN..MAX` range, such as `200ms..1s`. Use a unit on each endpoint.
 
 `--help` lists available options. The CLI writes one plain-text outcome line
-to stdout with the entry path, any chosen Event, class and party size, the
-Operation and HTTP attempt counts, and the number of insufficient-stock
-observations or definitive Reserve rejections. A completed simulation exits
-zero, including business outcomes such as `outside_sale_window`. Invalid
-invocations write a diagnostic to stderr and exit nonzero.
+per numbered Visit with the entry path, any chosen Seat Event, Seat Class and
+Party Size, Operation and HTTP attempt counts, and the number of insufficient-stock
+observations or definitive Reserve rejections. The `outcome` field records how
+the Visit ended. The proposed experiment report counts Reservation Abandonment
+from the hold's disposition. [Reporting rules](#proposed-experiment-report)
+
+A completed simulation exits zero, including Visits that end by leaving or
+with a business failure. Invalid invocations write a diagnostic to stderr and
+exit nonzero.
 
 Future live runs require an explicit test origin and credentials. Save a
 redacted copy of versioned settings with the run seed, process identifier,
@@ -1174,24 +1179,32 @@ as a complete HTTP response and a failed reservation.
 ### Proposed experiment report
 
 Report intended load, admitted load and achieved throughput for each phase.
-Group visit and Operation outcomes by start phase. Count actual dispatches
+Group Visit and Operation outcomes by start phase. Count actual dispatches
 and responses in their respective time intervals, with pending work at each
-boundary. Record one compact row per participant for visit outcomes, command
-and retry counts, holds, seats confirmed, abandonments, time thinking and
-time waiting. Collect shared distributions as transitions occur.
+boundary. Record one compact row per Eventgoer with Visit outcomes, command
+and retry counts, Seat Reservations, confirmed seat quantities, Reservation
+Abandonments and time spent thinking or waiting. Collect shared distributions
+as transitions occur.
 
 | Level | Measures |
 | --- | --- |
 | Generator | Scheduled, dispatched and finished attempts/s by route, due-to-send lag, rate and slot waits, oldest overdue poll, queue depth, active users by phase, slots busy, cancellation lag, memory and descriptor peaks |
 | HTTP attempt | Dispatch to full response or transport error, separately for POST and GET, by status or bounded error class. Track connection reuse and handshakes where observable. |
 | Logical Operation | Intent to first send, first send to first accepted view, first send to first observed terminal Result, intent to terminal observation, GET count including zero, retries, last pending age, unresolved age and reason, all by command |
-| Visit | End-to-end duration including thinking, time from Reserve observation to Confirm dispatch, checkout conversion, expired confirmations, abandoned holds and quantities, attempts per confirmed visit |
+| Visit | End-to-end duration including thinking, time from Reserve observation to Confirm dispatch, confirmation rates, Confirm Results reporting Reservation Expiry, abandoned Seat Reservations and their quantities, attempts per confirmed Visit |
 
 Count business failures such as `insufficient_seats` separately from HTTP errors,
-authentication failures, protocol violations and generator failures. Present
-conversion both per started visit and per observed successful Reserve. Include
-counts so a change in browsing mix is visible. Report GETs per started Operation
-and per observed terminal Result, including recovery traffic in the numerator.
+authentication failures, protocol violations and generator failures. Report
+confirmation rates per started Visit and per observed successful Reserve.
+Include counts so a change in browsing mix is visible. Report GETs per started
+Operation and per observed terminal Result, including recovery traffic in the
+numerator.
+
+Count Reservation Abandonment once when a Visit leaves an active Seat
+Reservation unconfirmed and confirmation is no longer being pursued. A Visit
+that reaches a limit with an unconfirmed hold counts under the same rule as a
+Visit that ends by choice. Keep the disposition unresolved while an outstanding
+Confirm Result leaves the hold's outcome unknown.
 
 ### Percentiles and interpretation
 
@@ -1232,7 +1245,7 @@ root with the pinned packages provisioned in `zig-pkg`.
 |---|---|
 | `zig build test-load-operation --system zig-pkg` | [Scripted lifecycle tests](../tests/load_operation.zig) cover identity checks, admission, polling, throttling and recovery limits. |
 | `zig build build-seat-simulator --system zig-pkg` | Install the host executable at `zig-out/bin/seat-simulator`. |
-| `zig build test-seat-simulator --system zig-pkg` | [Exact-request tests](../tests/seat_simulator.zig) cover discovery, class switches, Result validation, polling and shutdown. [Virtual peer tests](../tests/seat_simulator_peer.zig) cover listing limits, concurrent visits, contention, expiry and replay. [CLI tests](../tests/seat_simulator_cli.zig) cover deterministic runs, fixture configuration and preference validation. |
+| `zig build test-seat-simulator --system zig-pkg` | [Exact-request tests](../tests/seat_simulator.zig) cover discovery, fresh refreshes, class switches, timed decisions, repeat visits, limits, Result validation, polling and shutdown. [Virtual peer tests](../tests/seat_simulator_peer.zig) cover listing limits, concurrent visits, contention, expiry and replay. [CLI tests](../tests/seat_simulator_cli.zig) cover deterministic runs, fixture configuration and visit policy options. |
 | `zig build test --system zig-pkg` | The aggregate offline suite includes the scripted suites and the [backend and scheduler tests](../tests/load_http.zig), including rate ramps, missed arrivals, deadlines and shutdown. |
 | `zig build test-runtime --system zig-pkg` | The [runtime suite](agents/local-checks.md#runtime-integration-checks) includes [loopback HTTP and HTTPS tests](../tests/load_http_runtime.zig) for connection reuse, verification, address failover, refresh, framing and cancellation. It needs loopback socket access and OpenSSL 3 or 4. |
 
@@ -1268,7 +1281,7 @@ and live throughput require separate evidence.
    both policies and multiple seeds. Compare GETs per Operation, observed
    p95/p99, detection delay, fraction resolved by deadline and confirmation
    rate. Vary fast versus long-tailed Completion and cache affinity. Choose
-   the least query traffic that meets the observation and checkout goals.
+   the least query traffic that meets the observation and confirmation goals.
 4. **Hosted validation, separately authorized.** Use isolated fixtures, a
    small initial rate and explicit stop limits for throttling, unresolved
    work, duration and total attempts. Scale in steps only with known headroom.

@@ -4,6 +4,12 @@ const seat = @import("seat_reservation");
 const simulator = @import("seat_simulator");
 const Visit = simulator.Visit;
 const testing = std.testing;
+const reserve_and_confirm: simulator.VisitPolicy = .{
+    .available_weights = .{ 1, 0, 0 },
+    .reserved_weights = .{ 1, 0, 0 },
+    .browse_delay = .fixed(0),
+    .confirm_delay = .fixed(0),
+};
 
 const url = "https://example.test/operations";
 const headers: []const std.http.Header = &.{
@@ -14,6 +20,12 @@ const event_id = "20000000-0000-4000-8000-000000000001";
 const allowed_events = [_]simulator.Preferences.EventWeight{.{
     .event_id = seat.canonical_uuid(event_id) catch unreachable,
 }};
+const direct: simulator.Preferences = .{
+    .events = &allowed_events,
+    .entry_weights = .{ 0, 1 },
+    .parties = &.{.{ .quantity = 2, .weight = 1 }},
+    .class_switches_max = 0,
+};
 const reservation_id = "30000000-0000-4000-8000-000000000001";
 const confirmation_id = "40000000-0000-4000-8000-000000000001";
 const event_field = "\"event_id\":\"" ++ event_id ++ "\"";
@@ -59,6 +71,9 @@ const reserve_premium: Exchange = .{
 const details = "{" ++ event_field ++ ",\"state\":\"ready\",\"timeout_seconds\":30," ++
     "\"description\":\"A show\",\"created_at\":1700000000,\"sale_starts_at\":1700000000," ++
     "\"sale_ends_at\":1700001000,\"classes\":{\"general\":8,\"premium\":3}}";
+const short_sale = "{" ++ event_field ++ ",\"state\":\"ready\",\"timeout_seconds\":30," ++
+    "\"description\":\"A show\",\"created_at\":1700000000,\"sale_starts_at\":1700000000," ++
+    "\"sale_ends_at\":1700000031,\"classes\":{\"general\":8,\"premium\":3}}";
 const availability = "{" ++ event_field ++ ",\"classes\":" ++
     "{\"premium\":{\"total\":3,\"available\":0},\"general\":{\"total\":8,\"available\":2}}}";
 const both_available = "{" ++ event_field ++ ",\"classes\":" ++
@@ -150,6 +165,13 @@ const Observation = struct {
     dispatch_times: [8]http.Time,
     poll_waits: u32,
     shutdowns: u32,
+    starts: [2]http.Time,
+    ends: [2]http.Time,
+    outcomes: [2]?Visit.Outcome,
+    action_next: u64,
+    think_next: u64,
+    jitter_next: u64,
+    jitter_draws: usize,
 };
 
 const Driver = struct {
@@ -159,7 +181,13 @@ const Driver = struct {
     attempts: usize = 0,
     poll_waits: u32 = 0,
     shutdowns: u32 = 0,
-    dispositions: u32 = 0,
+    arrivals: usize = 0,
+    dispositions: usize = 0,
+    starts: [2]http.Time = @splat(0),
+    ends: [2]http.Time = @splat(0),
+    outcomes: [2]?Visit.Outcome = @splat(null),
+    extra_jitter: bool = false,
+    jitter_draws: usize = 0,
 
     pub fn step(self: *Driver, event: *const http.Scheduler.Event) !http.Scheduler.Action {
         // The only HTTP slot is available both on collection and at the poll timer.
@@ -171,12 +199,33 @@ const Driver = struct {
         }
         if (event.kind == .shutdown) self.shutdowns += 1;
 
-        const prior = self.visit.outcome;
+        if (self.extra_jitter) {
+            _ = self.visit.streams.jitter.random().int(u64);
+            self.jitter_draws += 1;
+        }
         const action = try self.visit.step(event);
-        if (prior) |outcome| {
-            try testing.expectEqual(@as(?Visit.Outcome, outcome), self.visit.outcome);
-        } else if (self.visit.outcome != null) {
-            self.dispositions += 1;
+        if (event.kind == .arrival) {
+            try testing.expect(self.arrivals < self.starts.len);
+            self.starts[self.arrivals] = event.now;
+            self.arrivals += 1;
+            try testing.expectEqual(self.arrivals, self.visit.number);
+            try testing.expectEqual(0, self.visit.operations_finished);
+            try testing.expectEqual(0, self.visit.refreshes);
+            try testing.expectEqual(null, self.visit.outcome);
+            try testing.expectEqual(null, self.visit.selected_class());
+            try testing.expectEqual(null, self.visit.quantity);
+            try testing.expectEqual(null, self.visit.timing);
+            try testing.expect(self.visit.command != .confirm_seats);
+        }
+        if (self.visit.outcome) |outcome| {
+            const index = self.arrivals - 1;
+            if (self.outcomes[index]) |prior| {
+                try testing.expectEqual(prior, outcome);
+            } else {
+                self.outcomes[index] = outcome;
+                self.ends[index] = event.now;
+                self.dispositions += 1;
+            }
         }
         if (action == .wake_at and self.visit.pending != null) {
             try testing.expect(action.wake_at > event.now);
@@ -187,12 +236,7 @@ const Driver = struct {
 };
 
 fn run(script: []const http.Reply, duration_ns: u64) !Observation {
-    return run_with_preferences(script, duration_ns, .{
-        .events = &allowed_events,
-        .entry_weights = .{ 0, 1 },
-        .parties = &.{.{ .quantity = 2, .weight = 1 }},
-        .class_switches_max = 0,
-    });
+    return run_with_preferences(script, duration_ns, direct);
 }
 
 fn run_with_alternate(script: []const http.Reply) !Observation {
@@ -213,6 +257,29 @@ fn run_with_preferences(
     duration_ns: u64,
     preferences: simulator.Preferences,
 ) !Observation {
+    return run_fixture(script, duration_ns, &.{ .preferences = preferences });
+}
+
+const Fixture = struct {
+    preferences: simulator.Preferences = direct,
+    visit_policy: simulator.VisitPolicy = reserve_and_confirm,
+    visits: usize = 1,
+    extra_jitter: bool = false,
+    post_rate: u32 = std.time.ns_per_s,
+    policy: @FieldType(Visit.Options, "policy") = .{
+        .routes = .{ .post = 0, .get = 1 },
+        .admission_timeout_ns = 20,
+        .observation_timeout_ns = 40,
+        .attempt_timeout_ns = 10,
+        .poll_interval_ns = 5,
+        .backoff_initial_ns = 2,
+        .backoff_max_ns = 2,
+        .post_count_max = 3,
+        .get_count_max = 3,
+    },
+};
+
+fn run_fixture(script: []const http.Reply, duration_ns: u64, fixture: *const Fixture) !Observation {
     const allocator = testing.allocator;
     var uuid_bytes: UuidBytes = .{};
     var visit = try Visit.init(allocator, &.{
@@ -222,18 +289,10 @@ fn run_with_preferences(
         .submission_url = url,
         .headers = headers,
         .tenant = "tenant-a",
-        .preferences = preferences,
-        .policy = .{
-            .routes = .{ .post = 0, .get = 1 },
-            .admission_timeout_ns = 20,
-            .observation_timeout_ns = 40,
-            .attempt_timeout_ns = 10,
-            .poll_interval_ns = 5,
-            .backoff_initial_ns = 2,
-            .backoff_max_ns = 2,
-            .post_count_max = 3,
-            .get_count_max = 3,
-        },
+        .preferences = fixture.preferences,
+        .visit_policy = fixture.visit_policy,
+        .repeat_visits = fixture.visits > 1,
+        .policy = fixture.policy,
     });
     defer visit.deinit();
     var backend = try http.Backend.scripted(allocator, 1, script);
@@ -249,19 +308,20 @@ fn run_with_preferences(
         .phases = &.{.{
             .duration_ns = duration_ns,
             .demand = .{ .start = 1 },
-            .routes = &.{ budget, budget },
+            .routes = &.{ .{ .rate = .{ .start = fixture.post_rate }, .burst = 1 }, budget },
         }},
     });
     defer scheduler.deinit();
-    var driver: Driver = .{ .visit = &visit, .scheduler = &scheduler };
+    var driver: Driver = .{ .visit = &visit, .scheduler = &scheduler, .extra_jitter = fixture.extra_jitter };
     try scheduler.run(&driver);
     try testing.expectEqual(0, backend.script.len);
     try testing.expectEqual(script.len, driver.attempts);
-    try testing.expectEqual(1, scheduler.stats.arrivals);
+    try testing.expectEqual(fixture.visits, scheduler.stats.arrivals);
+    try testing.expectEqual(1, scheduler.stats.peak_active);
     try testing.expectEqual(1, scheduler.stats.peak_in_flight);
-    try testing.expectEqual(1, driver.dispositions);
+    try testing.expectEqual(fixture.visits, driver.dispositions);
     try testing.expect(visit.pending == null);
-    try testing.expectEqual(visit.operations_finished, uuid_bytes.next - 1);
+    if (fixture.visits == 1) try testing.expectEqual(visit.operations_finished, uuid_bytes.next - 1);
     return .{
         .outcome = visit.outcome.?,
         .reservation = if (visit.command == .confirm_seats)
@@ -274,6 +334,13 @@ fn run_with_preferences(
         .dispatch_times = driver.dispatch_times,
         .poll_waits = driver.poll_waits,
         .shutdowns = driver.shutdowns,
+        .starts = driver.starts,
+        .ends = driver.ends,
+        .outcomes = driver.outcomes,
+        .action_next = visit.streams.action.random().int(u64),
+        .think_next = visit.streams.think.random().int(u64),
+        .jitter_next = visit.streams.jitter.random().int(u64),
+        .jitter_draws = driver.jitter_draws,
     };
 }
 
@@ -308,6 +375,184 @@ test "one visit polls the same UUID after each SUBMITTED view and confirms the c
         &.{ 0, 6, 12, 13, 14, 20, 21 },
         observed.dispatch_times[0..script.len],
     );
+}
+
+test "browse and refresh use slot-free timers and every refresh starts a fresh Check" {
+    var visit_policy = reserve_and_confirm;
+    visit_policy.available_weights = .{ 0, 1, 0 };
+    visit_policy.browse_delay = .fixed(4);
+    visit_policy.refresh_delay = .fixed(7);
+    const script = comptime [_]http.Reply{
+        immediate[0],
+        immediate[1],
+        check_seats.at(reserve_seats.id).success(.POST, availability),
+        check_seats.at(confirm_seats.id).success(.POST, availability),
+    };
+    const observed = try run_fixture(&script, 100, &.{ .visit_policy = visit_policy });
+    try testing.expectEqual(.left, observed.outcome);
+    try testing.expectEqual(4, observed.operations);
+    try testing.expectEqualSlices(http.Time, &.{ 0, 5, 13, 21 }, observed.dispatch_times[0..4]);
+}
+
+test "zero available or reserved weights leave and abandonment sends no cancellation" {
+    var visit_policy = reserve_and_confirm;
+    visit_policy.available_weights = @splat(0);
+    const no_reserve = try run_fixture(immediate[0..2], 100, &.{ .visit_policy = visit_policy });
+    try testing.expectEqual(.left, no_reserve.outcome);
+    try testing.expectEqual(null, no_reserve.reservation);
+
+    visit_policy.available_weights = reserve_and_confirm.available_weights;
+    visit_policy.reserved_weights = @splat(0);
+    const no_confirm = try run_fixture(immediate[0..3], 100, &.{ .visit_policy = visit_policy });
+    try testing.expectEqual(.left, no_confirm.outcome);
+
+    visit_policy.reserved_weights = .{ 0, 1, 0 };
+    const abandoned = try run_fixture(immediate[0..3], 100, &.{ .visit_policy = visit_policy });
+    try testing.expectEqual(.abandoned, abandoned.outcome);
+    try testing.expectEqual(try seat.canonical_uuid(reservation_id), abandoned.reservation.?);
+}
+
+test "late confirmation waits from the observed Reserve Result and trusts the Confirm Result" {
+    var visit_policy = reserve_and_confirm;
+    visit_policy.reserved_weights = .{ 0, 0, 1 };
+    visit_policy.expiry_delay = .fixed(7);
+    var script = [_]http.Reply{
+        immediate[0],
+        immediate[1],
+        reserve_seats.reply(.POST, submitted),
+        reserve_seats.success(.GET, reserved),
+        confirm_seats.failure("reservation_expired"),
+    };
+    const hold_ns = 30 * std.time.ns_per_s;
+    const expired = try run_fixture(&script, hold_ns + 100, &.{ .visit_policy = visit_policy });
+    try testing.expectEqual(.reservation_expired, expired.outcome.operation_failed);
+    try testing.expectEqualSlices(
+        http.Time,
+        &.{ 0, 1, 2, 8, hold_ns + 16 },
+        expired.dispatch_times[0..script.len],
+    );
+
+    script[4] = immediate[3];
+    const confirmed_late = try run_fixture(&script, hold_ns + 100, &.{
+        .visit_policy = visit_policy,
+    });
+    try testing.expectEqual(try seat.canonical_uuid(confirmation_id), confirmed_late.outcome.confirmed);
+    try testing.expectEqual(expired.dispatch_times, confirmed_late.dispatch_times);
+}
+
+test "Confirm rechecks the sale end after a think timer" {
+    var visit_policy = reserve_and_confirm;
+    visit_policy.confirm_delay = .fixed(31 * std.time.ns_per_s - 3);
+    const observed = try run_fixture(&.{
+        get_event.success(.POST, short_sale), immediate[1], immediate[2],
+    }, 32 * std.time.ns_per_s, &.{ .visit_policy = visit_policy });
+    try testing.expectEqual(.outside_sale_window, observed.outcome);
+    try testing.expectEqual(31 * std.time.ns_per_s, observed.ends[0]);
+    try testing.expectEqual(3, observed.operations);
+}
+
+test "queued Reserve expires at the sale cutoff before the next POST token" {
+    var fixture: Fixture = .{ .post_rate = 2 };
+    fixture.policy.admission_timeout_ns = std.time.ns_per_s;
+    fixture.policy.observation_timeout_ns = std.time.ns_per_s;
+    fixture.policy.attempt_timeout_ns = std.time.ns_per_s;
+    const observed = try run_fixture(&.{
+        get_event.success(.POST, short_sale), immediate[1],
+    }, 2 * std.time.ns_per_s, &fixture);
+    try testing.expectEqual(.outside_sale_window, observed.outcome);
+    try testing.expectEqual(std.time.ns_per_s, observed.ends[0]);
+    try testing.expectEqualSlices(http.Time, &.{ 0, std.time.ns_per_s / 2 }, observed.dispatch_times[0..2]);
+}
+
+test "a throttled Reserve cannot retry its POST past the sale cutoff" {
+    const cutoff = std.time.ns_per_s;
+    var visit_policy = reserve_and_confirm;
+    visit_policy.browse_delay = .fixed(cutoff - 4);
+    const throttled: http.Reply = .{
+        .expected = reserve_seats.attempt(.POST),
+        .delay_ns = 1,
+        .outcome = .{ .status = 429 },
+    };
+    const observed = try run_fixture(&.{
+        get_event.success(.POST, short_sale), immediate[1], throttled,
+    }, 2 * std.time.ns_per_s, &.{ .visit_policy = visit_policy });
+    try testing.expectEqual(.outside_sale_window, observed.outcome);
+    try testing.expect(observed.ends[0] >= cutoff);
+    try testing.expectEqualSlices(http.Time, &.{ 0, cutoff - 3, cutoff - 2 }, observed.dispatch_times[0..3]);
+}
+
+test "the step and visit-time limits stop new commands while a pending Confirm still polls" {
+    var visit_policy = reserve_and_confirm;
+    visit_policy.steps_max = 2;
+    const steps = try run_fixture(immediate[0..2], 100, &.{ .visit_policy = visit_policy });
+    try testing.expectEqual(.step_limit, steps.outcome);
+    try testing.expectEqual(2, steps.operations);
+
+    visit_policy = reserve_and_confirm;
+    visit_policy.visit_timeout_ns = 5;
+    visit_policy.confirm_delay = .fixed(20);
+    const timed_out = try run_fixture(immediate[0..3], 100, &.{ .visit_policy = visit_policy });
+    try testing.expectEqual(.visit_timeout, timed_out.outcome);
+    try testing.expectEqual(5, timed_out.ends[0]);
+    try testing.expectEqual(3, timed_out.operations);
+
+    visit_policy.confirm_delay = .fixed(0);
+    const pending = try run_fixture(&.{
+        immediate[0],                          immediate[1],                           immediate[2],
+        confirm_seats.reply(.POST, submitted), confirm_seats.success(.GET, confirmed),
+    }, 100, &.{ .visit_policy = visit_policy });
+    try testing.expectEqual(try seat.canonical_uuid(confirmation_id), pending.outcome.confirmed);
+    try testing.expectEqual(9, pending.dispatch_times[4]);
+    try testing.expectEqual(4, pending.operations);
+}
+
+test "successive closed visits clear the hold and keep independent random streams" {
+    var classes: std.StringHashMapUnmanaged(u64) = .empty;
+    defer classes.deinit(testing.allocator);
+    try classes.put(testing.allocator, "general", 1);
+    var fixture: Fixture = .{ .visits = 2 };
+    fixture.preferences.classes = classes;
+    fixture.visit_policy.browse_delay = .{ .min_ns = 2, .max_ns = 3 };
+    fixture.visit_policy.confirm_delay = .{ .min_ns = 4, .max_ns = 5 };
+    fixture.visit_policy.idle_delay = .{ .min_ns = 20, .max_ns = 22 };
+    fixture.visit_policy.reserved_weights = .{ std.math.maxInt(u64) - 1, 1, 0 };
+    const script = comptime immediate ++ .{
+        get_event.at("05050505-0505-4505-8505-050505050505").success(.POST, details),
+        check_seats.at("06060606-0606-4606-8606-060606060606").success(.POST, premium_available),
+    };
+    var streams: http.Streams = .init(42, 0);
+    const think = streams.think.random();
+    const first_check = 1 + think.intRangeAtMost(u64, 2, 3);
+    const confirm_at = first_check + 2 + think.intRangeAtMost(u64, 4, 5);
+    const second_start = confirm_at + 1 + think.intRangeAtMost(u64, 20, 22);
+    const second_check = second_start + 1 + think.intRangeAtMost(u64, 2, 3);
+    _ = think.intRangeAtMost(u64, 20, 22);
+
+    const baseline = try run_fixture(&script, second_check + 2, &fixture);
+    try testing.expectEqual(.confirmed, std.meta.activeTag(baseline.outcomes[0].?));
+    try testing.expectEqual(.insufficient_seats, baseline.outcomes[1].?);
+    try testing.expectEqual(null, baseline.reservation);
+    try testing.expectEqualSlices(http.Time, &.{ 0, second_start }, &baseline.starts);
+    try testing.expectEqualSlices(http.Time, &.{
+        0, first_check, first_check + 1, confirm_at, second_start, second_check,
+    }, baseline.dispatch_times[0..script.len]);
+    try testing.expectEqual(think.int(u64), baseline.think_next);
+    const action = streams.action.random();
+    for ([_]u64{ 1, 1, 1, 1, 1, std.math.maxInt(u64), 1, 1, 1, 1 }) |total| {
+        _ = action.uintLessThan(u64, total);
+    }
+    try testing.expectEqual(action.int(u64), baseline.action_next);
+
+    fixture.extra_jitter = true;
+    const perturbed = try run_fixture(&script, second_check + 2, &fixture);
+    try testing.expectEqual(baseline.outcomes, perturbed.outcomes);
+    try testing.expectEqual(baseline.dispatch_times, perturbed.dispatch_times);
+    try testing.expectEqual(baseline.action_next, perturbed.action_next);
+    try testing.expectEqual(baseline.think_next, perturbed.think_next);
+    try testing.expect(baseline.jitter_next != perturbed.jitter_next);
+    const jitter = streams.jitter.random();
+    for (0..perturbed.jitter_draws) |_| _ = jitter.int(u64);
+    try testing.expectEqual(jitter.int(u64), perturbed.jitter_next);
 }
 
 test "an availability observation below the party size ends the visit before Reserve" {
@@ -588,7 +833,7 @@ test "a final completion at shutdown records one confirmation" {
     try testing.expectEqual(1, observed.shutdowns);
 }
 
-test "a completion at shutdown starts no further purchase" {
+test "a Reserve completion at shutdown starts no Confirm" {
     const observed = try run(immediate[0..3], 3);
     try testing.expectEqual(.shutdown, observed.outcome);
     try testing.expectEqual(try seat.canonical_uuid(reservation_id), observed.reservation.?);
