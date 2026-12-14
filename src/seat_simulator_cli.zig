@@ -60,6 +60,9 @@ const usage =
     \\  SPEC is DURATION,DEMAND,POST_RATE,POST_BURST,GET_RATE,GET_BURST.
     \\  Demand and rates accept whole numbers or START..END ramps. Zero rates pause dispatch.
     \\  Default active phase: 60s,1,10,20,50,100. At most 128 phases including warm-up.
+    \\  --drain DURATION            Observe pending Operations for up to 60s by default (0s skips).
+    \\  --drain-get-rate N          GETs per second during drain (default 50, 0 pauses).
+    \\  --drain-get-burst N         Positive GET burst during drain (default 100).
     \\
     \\Repeatable fixture options
     \\  --event-id UUID              Declare and allow a Seat Event.
@@ -131,6 +134,11 @@ const Settings = struct {
     slots: u32 = 1,
     warmup_phases: std.ArrayList(PhaseSpec) = .empty,
     active_phases: std.ArrayList(PhaseSpec) = .empty,
+    drain_ns: u64 = 60 * ns_per_s,
+    drain_routes: [2]Scheduler.Budget = .{
+        .{ .rate = .{ .start = 0 }, .burst = 1 },
+        default_phase.routes[1],
+    },
     fixtures: std.ArrayList(Fixture) = .empty,
     party_weights: std.ArrayList(Preferences.PartyWeight) = .empty,
     faults: std.ArrayList(Fault) = .empty,
@@ -159,6 +167,7 @@ const PhaseSpec = struct {
 
 const Profile = struct {
     phases: []const Scheduler.Phase,
+    drain_index: usize,
     warmup_count: usize,
     operation_count_max: u32,
 };
@@ -182,6 +191,9 @@ const Option = enum {
     @"--slots",
     @"--warmup-phase",
     @"--phase",
+    @"--drain",
+    @"--drain-get-rate",
+    @"--drain-get-burst",
     @"--event-id",
     @"--inventory",
     @"--hold-seconds",
@@ -356,6 +368,13 @@ fn apply_singleton(settings: *Settings, option: Option, value: []const u8) !void
     const policy = &settings.operation_policy;
     switch (option) {
         .@"--seed" => settings.seed = try decimal(u64, value),
+        .@"--drain" => settings.drain_ns = try duration_ns(value),
+        .@"--drain-get-rate" => settings.drain_routes[1].rate.start = try decimal(u32, value),
+        .@"--drain-get-burst" => {
+            const burst = try decimal(u32, value);
+            if (burst == 0) return error.InvalidPhase;
+            settings.drain_routes[1].burst = burst;
+        },
         .@"--user-id-offset" => settings.user_id_offset = try decimal(u64, value),
         .@"--start-unix" => settings.start_unix = try unix_seconds(value),
         .@"--http-delay" => settings.http_delay_ns = try duration_ns(value),
@@ -618,11 +637,18 @@ fn prepare_profile(arena: Allocator, settings: *const Settings) !Profile {
         &.{default_phase};
     const count = warmup.len + active.len;
     if (count > phase_count_max) return error.TooManyPhases;
-    const phases = try arena.alloc(Scheduler.Phase, count);
-    var duration: u64 = 0;
+    const phases = try arena.alloc(Scheduler.Phase, count + @intFromBool(settings.drain_ns > 0));
+    var duration: u64 = settings.drain_ns;
+    if (settings.drain_ns > 0) {
+        phases[count] = .{
+            .duration_ns = settings.drain_ns,
+            .demand = .{ .start = 0 },
+            .routes = &settings.drain_routes,
+        };
+    }
     var post_area_twice: u128 = 0;
     const demand_max = if (settings.model == .closed) settings.capacity else ns_per_s;
-    for (phases, 0..) |*phase, index| {
+    for (phases[0..count], 0..) |*phase, index| {
         const spec = if (index < warmup.len) &warmup[index] else &active[index - warmup.len];
         if (@max(spec.demand.start, spec.demand.end orelse spec.demand.start) > demand_max)
             return error.InvalidDemand;
@@ -641,6 +667,7 @@ fn prepare_profile(arena: Allocator, settings: *const Settings) !Profile {
     const post_count_max = phases[0].routes[0].burst + post_area_twice / token_twice;
     return .{
         .phases = phases,
+        .drain_index = count,
         .warmup_count = warmup.len,
         .operation_count_max = std.math.cast(u32, @max(1, post_count_max)) orelse
             return error.PostBudgetTooLarge,
@@ -707,6 +734,7 @@ fn run_scripted(
         .response_bytes = operation.output_size_max,
         .model = settings.model,
         .phases = profile.phases,
+        .drain_index = profile.drain_index,
         .phase_observer = if (profile.warmup_count > 0)
             .{ .context = &report, .on_change = Report.phase_changed }
         else
@@ -877,6 +905,12 @@ fn write_outcome(
     });
     try std.json.Stringify.value(visit.quantity, .{}, stdout);
     try stdout.print(" period={s}", .{period});
+    assert(visit.dispositions.items.len == visit.operations_finished);
+    try stdout.writeAll(" dispositions=");
+    for (visit.dispositions.items, 0..) |disposition, index| {
+        if (index > 0) try stdout.writeByte(',');
+        try stdout.writeAll(@tagName(disposition));
+    }
     if (visit.late_reserve_success) try stdout.writeAll(" late_reserve_success=true");
     switch (outcome) {
         .confirmed => |id| try stdout.print(" confirmation_id={s}", .{

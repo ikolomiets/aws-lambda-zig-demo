@@ -29,6 +29,7 @@ pub const PendingOperation = struct {
     acceptance_observed: bool = false,
     publication_uncertain: bool = false,
     recovery_post_sent: bool = false,
+    draining: bool = false,
 
     phase: Phase,
     next_attempt_at: Time,
@@ -127,6 +128,7 @@ pub const PendingOperation = struct {
             identity_conflict,
             invalid_view: anyerror,
             unexpected_status: u16,
+            unsent,
             shutdown,
         };
     };
@@ -203,6 +205,12 @@ pub const PendingOperation = struct {
     ) error{OutOfMemory}!Decision {
         if (self.phase == .finished) return .{ .action = .stop };
         assert(event.now >= self.started_at);
+        if (event.draining) {
+            self.draining = true;
+            // Only a completion can account for an accepted first POST.
+            if (event.kind != .completion and self.observation_deadline == null)
+                return self.stop(.unsent);
+        }
         switch (event.kind) {
             .arrival, .timer => return self.plan(self.phase.ready, event.now),
             .expired => |route_index| {
@@ -231,7 +239,7 @@ pub const PendingOperation = struct {
             else
                 .observation_deadline);
         }
-        var kind = requested;
+        var kind: AttemptKind = if (self.draining) .query else requested;
         if (kind == .recover and now >= self.recovery_post_deadline.?) {
             kind = .query;
             self.next_attempt_at = now;
@@ -436,6 +444,7 @@ pub const PendingOperation = struct {
     }
 
     fn recovery_eligible(self: *PendingOperation, now: Time, finished: Time) bool {
+        if (self.draining) return false;
         const not_before = self.recovery_not_before orelse return false;
         const cutoff = self.recovery_post_deadline orelse return false;
         if (!self.publication_uncertain or self.recovery_post_sent) return false;

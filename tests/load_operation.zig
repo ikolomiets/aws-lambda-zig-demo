@@ -51,6 +51,7 @@ const Driver = struct {
     trace: [16]http.Time = undefined,
     trace_len: usize = 0,
     post_stats: http.Scheduler.RouteStats = undefined,
+    drain_index: ?usize = null,
 
     const Terminal = union(enum) {
         success: i64,
@@ -103,6 +104,7 @@ const Driver = struct {
             .response_bytes = 1024,
             .model = .closed,
             .phases = phases,
+            .drain_index = self.drain_index,
         });
         defer scheduler.deinit();
         try scheduler.run(self);
@@ -493,5 +495,46 @@ test "unsent expiration and shutdown leave the first dispatch unset" {
         const expected: std.meta.Tag(@TypeOf(reason)) =
             if (duration == 20) .shutdown else .admission_deadline;
         try testing.expectEqual(expected, std.meta.activeTag(reason));
+    }
+}
+
+test "drain withdraws a queued recovery and observes with the remaining GET budget" {
+    var options = defaults;
+    options.policy.recovery = .{ .grace_ns = 1 };
+    options.policy.get_count_max = 3;
+    var driver = try Driver.init(&options);
+    driver.drain_index = 1;
+    defer driver.deinit();
+    try driver.run(&.{
+        reply(post, 503, ""), reply(get, 404, ""), reply(get, 404, ""), reply(get, 200, submitted),
+    }, &.{
+        phase(9, &.{ .{ .rate = .{ .start = 1 }, .burst = 1 }, full }),
+        .{ .duration_ns = 100, .demand = .{ .start = 0 }, .routes = &.{ off, full } },
+    });
+    try testing.expectEqual(9, driver.trace[3]);
+    try testing.expectEqual(80, driver.pending.observation_deadline.?);
+    try testing.expectEqual(.get_budget, driver.terminal.?.stopped.reason);
+    try testing.expect(driver.terminal.?.stopped.unresolved);
+    try testing.expect(!driver.pending.recovery_post_sent);
+    try testing.expectEqual(2, driver.post_stats.scheduled);
+    try testing.expectEqual(1, driver.post_stats.unsent_at_shutdown);
+    try testing.expectEqual(0, driver.post_stats.expired);
+    try testing.expectEqual(1, driver.post_stats.dispatched);
+    try testing.expectEqual(1, driver.post_stats.completed);
+}
+
+test "drain keeps the 429 backoff but changes the retry to a GET" {
+    for ([_]u64{ 1, 2 }) |boundary| {
+        var driver = try Driver.init(&defaults);
+        defer driver.deinit();
+        driver.drain_index = 1;
+        try driver.run(&.{ reply(post, 429, ""), reply(get, 200, success) }, &.{
+            phase(boundary, &.{ full, full }),
+            .{ .duration_ns = 100, .demand = .{ .start = 0 }, .routes = &.{ off, full } },
+        });
+        try testing.expect(driver.trace[1] >= 2);
+        try testing.expectEqual(1, driver.pending.post_count);
+        try testing.expectEqual(1, driver.pending.get_count);
+        try testing.expectEqual(7, driver.terminal.?.success);
     }
 }

@@ -22,7 +22,7 @@ runs configurable open and closed workloads offline.
 | [Scheduler](#running-a-profile) | Drive open or closed workloads with timers, per-route rates and bursts, and [timed load profiles](#dynamic-load). |
 | [Operations API lifecycle](#operations-api-lifecycle) | Submit, validate and poll an Operation at a fixed interval with optional jitter. Back off on transient failures and support bounded recovery after an uncertain POST. |
 | [Seat Reservation Visit](../src/seat_simulator.zig) | Choose an allowlisted Seat Event, Party Size and Seat Class, then decide whether to refresh Seat Availability, reserve seats, confirm a Seat Reservation or leave. Use exact-request scripts or shared virtual inventory, with [query-first Reserve recovery](#reservation-specific-recovery-deadline). |
-| [Seat simulator CLI](#run-settings-and-shutdown) | Run [phased open or closed workloads](#workload-profile) with warm-up, configurable Eventgoer decisions, shared inventory, Operation policy and deterministic [scripted faults](#reproduce-a-lost-reserve-reply). |
+| [Seat simulator CLI](#run-settings-and-shutdown) | Run [phased open or closed workloads](#workload-profile) with warm-up, a scheduled GET-only drain, configurable Eventgoer decisions, shared inventory, Operation policy and deterministic [scripted faults](#reproduce-a-lost-reserve-reply). |
 | [Timings and counters](#built-in-timings-and-counters) | Track admission delay, HTTP latency, queue depth, slot use, completions and failures. |
 | [Tests](#validation) | Exercise scripted Operation lifecycles and loopback HTTP and HTTPS. A virtual-time test drives 10,000 participants through seven slots with one GET each. |
 
@@ -565,6 +565,14 @@ deadline. Use `timeout_from_dispatch_ns` for a separate exchange timeout.
 An `expired` event means the request was never sent. When requeueing it, set
 `request.due` to the original due time so the scheduler measures the entire
 wait. A timeout after dispatch can leave work running on the server.
+
+Set `Config.drain_index` to the index of a final zero-demand phase to opt in
+to GET-only drain, or to `phases.len` for immediate shutdown. By default
+all phases run normally. During drain, `Event.draining` is true. The scheduler
+wakes timers early and returns queued writes as `expired` events, counting
+them in `unsent_at_shutdown`. Queued GETs retain their place. The scenario
+can stop, restore an observation timer or request a GET. Drain ends early
+when the last participant stops.
 
 At the final boundary the scheduler closes the backend, delivers remaining
 completions and then sends shutdown events. It ignores actions returned
@@ -1144,6 +1152,21 @@ before every active phase, with each group in argument order. A run supports
 up to 128 phases, including warm-up. Without an explicit active phase, the CLI
 uses `60s,1,10,20,50,100`.
 
+After the last active phase, `--drain` allows up to `60s` by default to
+observe existing Operations. Use `--drain 0s` to close immediately.
+`--drain-get-rate` defaults to 50 GETs per second and accepts zero to pause
+dispatch. `--drain-get-burst` defaults to 100 and must be positive. The
+scheduler caps carried GET credit at this burst. The drain duration counts
+toward the total time limit and uses no warm-up or active phase slot.
+
+At the boundary, arrivals and Eventgoer decisions stop. The scheduler removes
+queued POSTs and collects accepted responses. A never-sent Operation ends
+as unsent. A dispatched Operation can use its remaining GET budget until its
+original deadline or the drain cutoff. This includes a throttled POST retry
+after its backoff and a queued Reserve recovery. A Reserve that succeeds
+during drain starts no Confirm. At cutoff the scheduler cancels outstanding
+attempts and collects their completions before releasing request storage.
+
 Durations are positive and take `ns`, `us`, `ms` or `s`. The total duration must
 fit in unsigned 64-bit nanoseconds and keep the profile within the virtual
 timestamp range. Demand and POST and GET rates are whole numbers or linear
@@ -1174,8 +1197,8 @@ zig-out/bin/seat-simulator scripted --model open --capacity 8 --slots 2 \
 Warm-up uses the same inventory, unfinished Visits and rate credit as the active
 phases. The CLI prints warm-up totals and the available and configured seat
 counts per class at the transition. The active totals count arrivals and HTTP
-dispatches during active phases and outcomes observed during those phases or
-at shutdown. A Visit that straddles the transition contributes to each period
+dispatches after warm-up, including drain GETs, and outcomes observed through
+shutdown. A Visit that straddles the transition contributes to each period
 as its events occur. The profile also reports peak occupied participants and
 peak occupied HTTP slots across the full run.
 
@@ -1237,6 +1260,11 @@ per numbered Visit with the entry path, any chosen Seat Event, Seat Class and
 Party Size, Operation and HTTP attempt counts, and the number of insufficient-stock
 observations or definitive Reserve rejections. The `outcome` field records how
 the Visit ended. The `period` field indicates when the outcome was observed.
+The `dispositions` field lists one entry per Operation in command order.
+`success` and `failure` denote validated terminal Results. `unsent` means
+the first POST never dispatched. `unresolved` marks an accepted or uncertain
+Operation without a usable Result. Other local stops use `stopped`.
+Retries and polls add attempts to the same Operation.
 The proposed experiment report counts Reservation Abandonment
 from the hold's disposition. [Reporting rules](#proposed-experiment-report)
 

@@ -124,6 +124,8 @@ pub const Visit = struct {
     contentions: u32 = 0,
     refreshes: u32 = 0,
     operations_finished: u32 = 0,
+    dispositions: std.ArrayList(Disposition) = .empty,
+    draining: bool = false,
     late_reserve_success: bool = false,
     /// Owns recovery records when the caller supplies no run-level collection.
     unresolved: std.ArrayList(RecoveryRecord) = .empty,
@@ -186,6 +188,8 @@ pub const Visit = struct {
         };
     };
 
+    pub const Disposition = enum { success, failure, stopped, unsent, unresolved };
+
     pub const Outcome = union(enum) {
         confirmed: u128,
         event_unavailable,
@@ -233,12 +237,14 @@ pub const Visit = struct {
         const allocator = self.arena.child_allocator;
         for (self.unresolved.items) |record| allocator.free(record.request);
         self.unresolved.deinit(allocator);
+        self.dispositions.deinit(allocator);
         self.arena.deinit();
         self.* = undefined;
     }
 
     pub fn step(self: *Visit, event: *const Scheduler.Event) !Scheduler.Action {
         assert(event.id == self.options.id);
+        if (event.draining) self.draining = true;
         defer _ = self.arena.reset(.free_all);
         switch (self.phase) {
             .waiting => {
@@ -249,7 +255,7 @@ pub const Visit = struct {
                 assert(self.options.repeat_visits);
                 assert(self.outcome != null);
                 assert(self.pending == null);
-                if (event.kind == .shutdown) return .stop;
+                if (self.draining or event.kind == .shutdown) return .stop;
                 assert(event.kind == .timer);
                 self.phase = .waiting;
                 return .finish;
@@ -262,7 +268,7 @@ pub const Visit = struct {
         }
         if (self.phase == .ready) {
             assert(self.pending == null);
-            if (event.kind == .shutdown) return self.finish(.shutdown, event.now);
+            if (self.draining or event.kind == .shutdown) return self.finish(.shutdown, event.now);
             assert(event.kind == .arrival or event.kind == .timer);
             if (self.visit_limit(event.now)) |limit| return self.finish(limit, event.now);
             if (self.sale_cutoff()) |cutoff| {
@@ -298,8 +304,19 @@ pub const Visit = struct {
         now: http.Time,
     ) !Scheduler.Action {
         // Completion, queue expiry and shutdown return the attempt bytes before this callback.
-        self.operations_finished += 1;
-        assert(self.operations_finished <= self.options.visit_policy.steps_max);
+        assert(self.operations_finished < self.options.visit_policy.steps_max);
+        const disposition: Disposition = switch (decision.*) {
+            .action => if (self.pending.?.first_post_at == null) .unsent else .stopped,
+            .stopped => |stop| if (stop.unresolved)
+                .unresolved
+            else if (stop.reason == .unsent or stop.reason == .admission_deadline)
+                .unsent
+            else
+                .stopped,
+            .result => |result| if (result == .success) .success else .failure,
+        };
+        try self.dispositions.append(self.arena.child_allocator, disposition);
+        self.operations_finished = @intCast(self.dispositions.items.len);
         const next: Next = switch (decision.*) {
             .action => .{ .end = .outside_sale_window },
             .stopped => |stopped| next: {
@@ -307,6 +324,7 @@ pub const Visit = struct {
                 break :next .{ .end = .{ .operation_stopped = stopped } };
             },
             .result => |*result| self.accept_result(result, now) catch |err| next: {
+                self.dispositions.items[self.operations_finished - 1] = .unresolved;
                 try self.retain_unresolved(.{ .invalid_result = err });
                 break :next .{ .end = .{ .invalid_result = err } };
             },
@@ -355,6 +373,7 @@ pub const Visit = struct {
         self.contentions = 0;
         self.refreshes = 0;
         self.operations_finished = 0;
+        self.dispositions.clearRetainingCapacity();
         self.late_reserve_success = false;
         self.outcome = null;
         if (self.choose(&self.options.preferences.entry_weights).? == 1) {
@@ -422,7 +441,9 @@ pub const Visit = struct {
             try seat.validate_completion(result);
             const code = result.failure.object.get("code").?.string;
             const failure = std.meta.stringToEnum(seat.FailureCode, code).?;
-            if (self.command == .reserve_seats and failure == .insufficient_seats) {
+            if (self.command == .reserve_seats and failure == .insufficient_seats and
+                !self.draining)
+            {
                 return self.switch_class(self.command.reserve_seats.event_id, now);
             }
             return .{ .end = .{ .operation_failed = failure } };
@@ -433,6 +454,7 @@ pub const Visit = struct {
         switch (self.command) {
             .get_events => {
                 try seat.validate_get_events_payload(payload);
+                if (self.draining) return .{ .end = .shutdown };
                 if (self.visit_limit(now)) |limit| return .{ .end = limit };
                 const entries = payload.object.get("events").?.array.items;
                 const event_id = self.choose_event(entries, now_seconds) orelse
@@ -443,6 +465,7 @@ pub const Visit = struct {
             .get_event => |event_id| return self.accept_event_details(payload, event_id, now),
             .check_seats => |event_id| {
                 try self.observe_availability(result, event_id);
+                if (self.draining) return .{ .end = .shutdown };
                 return self.after_check(event_id, now);
             },
             .reserve_seats => |*reserve| {
@@ -461,6 +484,7 @@ pub const Visit = struct {
                 const first_post_at = self.pending.?.first_post_at.?;
                 // A Result can establish creation even after the original hold window elapses.
                 self.late_reserve_success = now >= first_post_at +| self.timing.?.hold_ns;
+                if (self.draining) return .{ .end = .shutdown };
                 // The numeric UUID survives reuse of the callback arena and response buffer.
                 self.command = .{ .confirm_seats = .{
                     .event_id = reserve.event_id,
@@ -488,6 +512,7 @@ pub const Visit = struct {
         now: http.Time,
     ) !Next {
         if (try seat.validate_get_event_payload(payload) != event_id) return error.MismatchedEvent;
+        if (self.draining) return .{ .end = .shutdown };
         if (!event_ready(payload)) return .{ .end = .event_not_ready };
         const now_seconds = @divFloor(self.options.clock.unix_at(now), ns_per_s);
         if (!reservations_open(payload, now_seconds)) return .{ .end = .outside_sale_window };
@@ -659,7 +684,7 @@ pub const Visit = struct {
         assert(self.pending == null);
         assert(self.outcome == null);
         self.outcome = outcome;
-        if (self.options.repeat_visits and outcome != .shutdown) {
+        if (!self.draining and self.options.repeat_visits and outcome != .shutdown) {
             if (!self.options.idle_between_visits) {
                 self.phase = .waiting;
                 return .finish;

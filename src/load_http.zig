@@ -530,6 +530,8 @@ pub const Scheduler = struct {
         model: enum { open, closed },
         phases: []const Phase,
         phase_observer: ?PhaseObserver = null,
+        /// Optional final GET-only phase. Use phases.len for immediate shutdown.
+        drain_index: ?usize = null,
     };
 
     pub const PhaseObserver = struct {
@@ -618,6 +620,7 @@ pub const Scheduler = struct {
         now: Time,
         due: Time,
         phase_index: usize,
+        draining: bool = false,
         kind: Kind,
 
         pub const Kind = union(enum) {
@@ -708,6 +711,14 @@ pub const Scheduler = struct {
     /// The backend, profile slices and observer context must outlive the scheduler.
     pub fn init(allocator: std.mem.Allocator, backend: *Backend, config: *const Config) !Scheduler {
         if (config.capacity == 0 or config.phases.len == 0) return error.InvalidProfile;
+        if (config.drain_index) |index| {
+            if (index == 0 or index > config.phases.len) return error.InvalidProfile;
+            if (index < config.phases.len) {
+                if (index != config.phases.len - 1) return error.InvalidProfile;
+                const demand = config.phases[index].demand;
+                if (demand.start != 0 or demand.finish() != 0) return error.InvalidProfile;
+            }
+        }
         const count = config.phases[0].routes.len;
         if (count == 0) return error.InvalidProfile;
         var duration: u64 = 0;
@@ -917,6 +928,31 @@ pub const Scheduler = struct {
         }
     }
 
+    fn draining(s: *const Scheduler) bool {
+        return s.phase_index >= (s.config.drain_index orelse return false);
+    }
+
+    // Return queued writes before their owners replan. Wake timers early so a
+    // sleeping participant can retire or restore its existing observation alarm.
+    fn begin_drain(s: *Scheduler, scenario: anytype) !void {
+        assert(s.draining());
+        for (s.participants, 0..) |*p, id| {
+            switch (p.state) {
+                .ready => {
+                    if (p.attempt.method == .GET) continue;
+                    s.dequeue(id);
+                    s.routes[p.route].stats.unsent_at_shutdown += 1;
+                    try s.deliver(id, .{ .expired = p.route }, scenario);
+                },
+                .timer => {
+                    s.disarm(id);
+                    try s.deliver(id, .timer, scenario);
+                },
+                .idle, .running, .stopped => {},
+            }
+        }
+    }
+
     fn deliver(s: *Scheduler, id: usize, kind: Event.Kind, scenario: anytype) !void {
         const p = &s.participants[id];
         const event: Event = .{
@@ -924,6 +960,7 @@ pub const Scheduler = struct {
             .now = s.updated,
             .due = p.due,
             .phase_index = @min(s.phase_index, s.config.phases.len - 1),
+            .draining = s.draining(),
             .kind = kind,
         };
         const action: Action = try scenario.step(&event);
@@ -940,6 +977,8 @@ pub const Scheduler = struct {
                 s.arm(id, time);
             },
             .request => |request| {
+                if (event.draining and request.attempt.method != .GET)
+                    return error.InvalidDrainRequest;
                 if (request.route >= s.routes.len) return error.InvalidRoute;
                 p.state = .ready;
                 p.route = request.route;
@@ -1018,6 +1057,7 @@ pub const Scheduler = struct {
             const id = s.eligible() orelse break;
             const p = &s.participants[id];
             assert(p.alarm > now);
+            assert(!s.draining() or p.attempt.method == .GET);
             const timing: Backend.AttemptDeadline = if (p.timeout_from_dispatch_ns) |timeout_ns|
                 .{ .from_dispatch_ns = timeout_ns }
             else
@@ -1151,6 +1191,7 @@ pub const Scheduler = struct {
         s.updated = s.phase_start;
         var same_time_turns: usize = 0;
         var wake_at = s.updated;
+        var drain_started = false;
         while (true) {
             const previous = s.updated;
             for (0..batch) |_| {
@@ -1161,8 +1202,14 @@ pub const Scheduler = struct {
                 wake_at = s.updated;
             }
             if (!s.update(s.backend.now())) return s.shutdown(scenario);
-            try s.admit(scenario);
+            if (s.draining()) {
+                if (!drain_started) try s.begin_drain(scenario);
+                drain_started = true;
+            } else {
+                try s.admit(scenario);
+            }
             try s.wake(scenario);
+            if (drain_started and s.stats.active == 0) return s.shutdown(scenario);
             try s.dispatch();
             wake_at = s.next_wake();
 

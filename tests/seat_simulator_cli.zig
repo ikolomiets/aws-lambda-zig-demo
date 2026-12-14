@@ -357,6 +357,11 @@ test "invalid profiles fail before writing results" {
         .{ .arguments = &.{ "--phase", "1s,1,2,3,4" }, .err = error.InvalidPhase },
         .{ .arguments = &.{ "--phase", "1s,1,2,3,4,5,6" }, .err = error.InvalidPhase },
         .{ .arguments = &.{ "--phase", "0s,1,2,3,4,5" }, .err = error.InvalidPhase },
+        .{ .arguments = &.{ "--drain", "60" }, .err = error.InvalidDuration },
+        .{ .arguments = &.{ "--drain", "0s", "--drain", "1s" }, .err = error.DuplicateOption },
+        .{ .arguments = &.{ "--drain-get-rate", "4294967296" }, .err = error.InvalidNumber },
+        .{ .arguments = &.{ "--drain-get-burst", "0" }, .err = error.InvalidPhase },
+        .{ .arguments = &.{ "--drain", "18446744073709551615ns" }, .err = error.ProfileTooLong },
         .{ .arguments = &.{ "--phase", "1s,1,2,0,4,5" }, .err = error.InvalidPhase },
         .{ .arguments = &.{ "--phase", "1s,1,2,3,4,0" }, .err = error.InvalidPhase },
         .{ .arguments = &.{ "--phase", "1s,1,2..3..4,3,4,5" }, .err = error.InvalidNumber },
@@ -410,6 +415,9 @@ test "help lists the scripted interface" {
         "--slots",
         "--warmup-phase",
         "--phase",
+        "--drain DURATION",
+        "--drain-get-rate",
+        "--drain-get-burst",
         "DURATION,DEMAND,POST_RATE,POST_BURST,GET_RATE,GET_BURST",
         "--entry-weights",
         "--event-weight",
@@ -644,4 +652,89 @@ fn confirmation_id(result: []const u8) ![]const u8 {
     try testing.expectEqual('4', id[14]);
     try testing.expect(std.mem.indexOfScalar(u8, "89ab", id[19]) != null);
     return id;
+}
+
+test "drain collects an in-flight Reserve without starting Confirm" {
+    var buffer: [1024]u8 = undefined;
+    const args = reserve_and_confirm ++ .{
+        "--entry-weights", "0,1",
+        "--http-delay",    "100ms",
+        "--phase",         "250ms,1,10,20,50,100",
+    };
+    const result = try output(&args, &buffer);
+    try contains(result, "outcome=shutdown");
+    try contains(result, "dispositions=success,success,success");
+    try contains(result, "operations=3 posts=3 gets=0");
+    try contains(result, "outcomes=1 confirmed=0");
+}
+
+test "a queued first POST is unsent even without a drain interval" {
+    var buffer: [1024]u8 = undefined;
+    for ([_][]const u8{ "0s", "10s" }) |duration| {
+        const result = try output(&.{ "--phase", "1s,1,0,1,1,1", "--drain", duration }, &buffer);
+        try contains(result, "operations=1 posts=0 gets=0");
+        try contains(result, "reason=unsent unresolved=false");
+        try contains(result, "dispositions=unsent");
+        try contains(result, "outcomes=1");
+    }
+}
+
+test "drain cancels a stalled GET and accepts an exact cutoff response once" {
+    var buffer: [1024]u8 = undefined;
+    const args = [_][]const u8{
+        "--phase",            "500ms,1,1,1,1,1",
+        "--http-delay",       "400ms",
+        "--completion-delay", "1ns",
+    };
+    const stalled = try output(&(args ++ .{ "--drain", "1s" }), &buffer);
+    try contains(stalled, "operations=1 posts=1 gets=1");
+    try contains(stalled, "reason=shutdown unresolved=true");
+    try contains(stalled, "dispositions=unresolved");
+    try contains(stalled, "outcomes=1");
+    const exact = try output(&(args ++ .{ "--drain", "1300ms" }), &buffer);
+    try contains(exact, "outcome=shutdown");
+    try contains(exact, "dispositions=success\n");
+    try contains(exact, "operations=1 posts=1 gets=1");
+    try contains(exact, "outcomes=1");
+    const paused_args = args ++ .{ "--drain-get-rate", "0", "--drain-get-burst", "1" };
+    const paused = try output(&paused_args, &buffer);
+    try contains(paused, "operations=1 posts=1 gets=0");
+    try contains(paused, "reason=observation_deadline unresolved=true");
+}
+
+test "a sleeping Visit stops at the active boundary and a final Confirm is counted once" {
+    var buffer: [1024]u8 = undefined;
+    const sleeping = try output(&.{
+        "--phase",         "1s,1,10,20,50,100",
+        "--entry-weights", "0,1",
+        "--browse-delay",  "1s",
+    }, &buffer);
+    try contains(sleeping, "outcome=shutdown");
+    try contains(sleeping, "operations=1 posts=1 gets=0");
+    const exact = try output(&(reserve_and_confirm ++ .{
+        "--model",         "open",
+        "--phase",         "300ms,1,10,20,50,100",
+        "--entry-weights", "0,1",
+        "--http-delay",    "75ms",
+        "--drain",         "0s",
+    }), &buffer);
+    try contains(exact, "outcome=confirmed");
+    try contains(exact, "operations=4 posts=4 gets=0");
+    try contains(exact, "outcomes=1 confirmed=1");
+}
+
+test "drain applies the GET burst to queued polls and respects the refill rate" {
+    var buffer: [2048]u8 = undefined;
+    const result = try output(&.{
+        "--phase",            "1100ms,2,10,20,0,100",
+        "--capacity",         "2",
+        "--slots",            "2",
+        "--completion-delay", "1ns",
+        "--drain",            "500ms",
+        "--drain-get-rate",   "1",
+        "--drain-get-burst",  "1",
+    }, &buffer);
+    try contains(result, "posts=2 gets=1 outcomes=2");
+    try contains(result, "dispositions=success");
+    try contains(result, "dispositions=unresolved");
 }

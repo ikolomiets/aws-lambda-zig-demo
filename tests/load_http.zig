@@ -588,3 +588,47 @@ test "expiry at token refill leaves the token for the next queued attempt" {
         },
     });
 }
+
+test "opt-in drain rechecks dispatch after a late wake and retires sleepers immediately" {
+    var b = try http.Backend.scripted(t.allocator, 1, &.{});
+    defer b.deinit();
+    var s = try Scheduler.init(t.allocator, &b, &.{
+        .capacity = 2,
+        .response_bytes = 2,
+        .model = .closed,
+        .drain_index = 1,
+        .phases = &.{
+            phase(10, 2, &.{limit(1, 1)}),
+            phase(100, 0, &.{limit(1, 1)}),
+        },
+    });
+    defer s.deinit();
+    try Scenario.check(&s, &.{
+        .{ .id = 0, .at = 0, .kind = .arrival, .action = send_attempt(0, post, 50) },
+        .{ .id = 1, .at = 0, .kind = .arrival, .action = .{ .wake_at = 80 }, .late_wake_at = 10 },
+        .{ .id = 0, .at = 10, .kind = .expired, .route = 0, .phase_index = 1 },
+        .{ .id = 1, .at = 10, .kind = .timer, .phase_index = 1 },
+    });
+    try t.expectEqual(10, b.closed.?);
+    try t.expectEqual(1, s.routes[0].stats.unsent_at_shutdown);
+    try t.expectEqual(0, s.routes[0].stats.expired);
+    try t.expectEqual(second, s.routes[0].credit);
+}
+
+test "empty drain closes at the scheduled boundary" {
+    var b = try http.Backend.scripted(t.allocator, 1, &.{});
+    defer b.deinit();
+    var s = try Scheduler.init(t.allocator, &b, &.{
+        .capacity = 1,
+        .response_bytes = 2,
+        .model = .open,
+        .drain_index = 1,
+        .phases = &.{
+            phase(10, 0, &.{limit(1, 1)}),
+            phase(100, 0, &.{limit(1, 1)}),
+        },
+    });
+    defer s.deinit();
+    try Scenario.check(&s, &.{});
+    try t.expectEqual(10, b.closed.?);
+}
