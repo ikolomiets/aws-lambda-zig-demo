@@ -536,6 +536,10 @@ pub const Scheduler = struct {
         drain_index: ?usize = null,
         /// Borrowed counters shared across consecutive successful runs, including setup.
         workload: ?*Workload = null,
+        /// Carry unused tokens (in billionths) from a preceding run without a new burst.
+        initial_route_credit: ?[]const u128 = null,
+        /// Return with the backend open if every participant retires before shutdown.
+        keep_backend_open_on_retirement: bool = false,
     };
 
     pub const StopReason = enum { profile_complete, unresolved_limit, attempt_limit };
@@ -761,6 +765,9 @@ pub const Scheduler = struct {
         }
         const count = config.phases[0].routes.len;
         if (count == 0) return error.InvalidProfile;
+        if (config.initial_route_credit) |credit| {
+            if (credit.len != count) return error.InvalidProfile;
+        }
         var duration: u64 = 0;
         for (config.phases) |phase| {
             if (phase.duration_ns == 0 or phase.routes.len != count) return error.InvalidProfile;
@@ -786,8 +793,10 @@ pub const Scheduler = struct {
         const buffers = try allocator.alloc(u8, size);
         @memset(participants, .{});
         @memset(flights, .{});
-        for (routes, config.phases[0].routes) |*route, budget| {
-            route.* = .{ .credit = @as(u128, budget.burst) * token };
+        for (routes, config.phases[0].routes, 0..) |*route, budget, index| {
+            const burst = @as(u128, budget.burst) * token;
+            const credit = if (config.initial_route_credit) |initial| initial[index] else burst;
+            route.* = .{ .credit = @min(burst, credit) };
         }
         var s: Scheduler = .{
             .allocator = allocator,
@@ -1294,8 +1303,12 @@ pub const Scheduler = struct {
         }
     }
 
-    /// Drives scenario.step(*const Event) !Action serially. After a run the
-    /// backend is closed and drained. The caller still owns its deinit.
+    pub fn route_credit(s: *const Scheduler, index: usize) u128 {
+        return s.routes[index].credit;
+    }
+
+    /// Drives scenario.step(*const Event) !Action serially. The backend is drained
+    /// and closed unless configured to return after all participants retire.
     pub fn run(s: *Scheduler, scenario: anytype) !void {
         if (s.backend.closed != null) return error.Closed;
         {
@@ -1321,6 +1334,7 @@ pub const Scheduler = struct {
                 if (s.backend.closed != null) return s.shutdown(scenario);
                 wake_at = s.updated;
             }
+            if (s.retired()) return;
             if (!s.update(s.backend.now())) return s.shutdown(scenario);
             if (s.stop_reason == .attempt_limit) {
                 // Allow accepted attempts to complete without extending the drain cutoff.
@@ -1336,6 +1350,7 @@ pub const Scheduler = struct {
             }
             try s.wake(scenario);
             if (!s.draining()) try s.wake_pending(scenario);
+            if (s.retired()) return;
             if (s.draining() and !drain_started) {
                 wake_at = s.updated;
                 continue;
@@ -1348,5 +1363,13 @@ pub const Scheduler = struct {
             same_time_turns = if (s.updated == previous) same_time_turns + 1 else 0;
             if (same_time_turns > batch * s.participants.len) return error.NoProgress;
         }
+    }
+
+    fn retired(s: *const Scheduler) bool {
+        if (!s.config.keep_backend_open_on_retirement or s.idle.first != null or s.stats.active > 0)
+            return false;
+        assert(s.stats.in_flight == 0);
+        if (s.config.workload) |workload| assert(workload.pending == 0);
+        return true;
     }
 };

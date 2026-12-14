@@ -10,6 +10,13 @@ const ns_per_s = std.time.ns_per_s;
 
 pub const VirtualOperations = @import("seat_simulator_peer.zig").VirtualOperations;
 
+const ObservedClass = struct {
+    tag: seat.Tag,
+    total: u32,
+    available: u32 = 0,
+    tried: bool = false,
+};
+
 pub const VisitPolicy = struct {
     available_weights: [3]u64 = .{ 65, 20, 15 }, // Reserve, refresh, leave.
     reserved_weights: [3]u64 = .{ 75, 15, 10 }, // Confirm, abandon, late Confirm.
@@ -37,7 +44,7 @@ pub const VisitPolicy = struct {
         }
     };
 
-    fn validate(visit_policy: *const VisitPolicy) !void {
+    pub fn validate(visit_policy: *const VisitPolicy) !void {
         for ([_][3]u64{ visit_policy.available_weights, visit_policy.reserved_weights }) |weights| {
             _ = try weight_add(try weight_add(weights[0], weights[1]), weights[2]);
         }
@@ -65,7 +72,7 @@ pub const Preferences = struct {
     pub const EventWeight = struct { event_id: u128, weight: u64 = 1 };
     pub const PartyWeight = struct { quantity: u32, weight: u64 };
 
-    fn validate(preferences: *const Preferences) !void {
+    pub fn validate(preferences: *const Preferences) !void {
         if (preferences.events.len > seat.events_count_max) return error.TooManyEvents;
         if (preferences.classes.count() > class_count_max) return error.TooManyClassWeights;
         if (preferences.parties.len > party_count_max) return error.TooManyPartyWeights;
@@ -140,13 +147,6 @@ pub const Visit = struct {
     const Next = union(enum) {
         wait_ns: http.Time,
         end: Outcome,
-    };
-
-    const ObservedClass = struct {
-        tag: seat.Tag,
-        total: u32,
-        available: u32 = 0,
-        tried: bool = false,
     };
 
     pub const Options = struct {
@@ -413,17 +413,6 @@ pub const Visit = struct {
 
     fn start_operation(self: *Visit, now: http.Time) !PendingOperation {
         assert(self.pending == null);
-        var bytes: [16]u8 = undefined;
-        self.options.uuid_random.bytes(&bytes);
-        bytes[6] = (bytes[6] & 0x0f) | 0x40;
-        bytes[8] = (bytes[8] & 0x3f) | 0x80;
-        var uuid_buffer: [operation.uuid_string_size]u8 = undefined;
-        const uuid = operation.uuidToString(std.mem.readInt(u128, &bytes, .big), &uuid_buffer);
-        const request = try std.json.Stringify.valueAlloc(self.arena.allocator(), .{
-            .id = uuid,
-            .name = "SeatReservation",
-            .body = self.command,
-        }, .{});
         var policy = self.options.policy;
         policy.clock = self.options.clock;
         if (self.command == .reserve_seats) {
@@ -436,11 +425,10 @@ pub const Visit = struct {
         } else {
             policy.recovery = null;
         }
-        return PendingOperation.init(self.arena.child_allocator, &.{
+        return start_command(&self.arena, &self.command, self.options.uuid_random, .{
             .submission_url = self.options.submission_url,
             .headers = self.options.headers,
             .tenant = self.options.tenant,
-            .request = request,
             .started_at = now,
             .policy = policy,
         });
@@ -474,7 +462,7 @@ pub const Visit = struct {
             },
             .get_event => |event_id| return self.accept_event_details(payload, event_id, now),
             .check_seats => |event_id| {
-                try self.observe_availability(result, event_id);
+                try observe_availability(result, event_id, self.classes[0..self.class_count]);
                 if (self.draining) return .{ .end = .shutdown };
                 return self.after_check(event_id, now);
             },
@@ -543,11 +531,7 @@ pub const Visit = struct {
         for (parties, weights[0..parties.len]) |party, *weight| weight.* = party.weight;
         self.quantity = parties[self.choose(weights[0..parties.len]).?].quantity;
 
-        const classes = payload.object.get("classes").?.object;
-        self.class_count = classes.count();
-        for (classes.keys(), classes.values(), self.classes[0..self.class_count]) |tag, total, *saved| {
-            saved.* = .{ .tag = try seat.Tag.init(tag), .total = try seat.positive_u32(total) };
-        }
+        self.class_count = try read_classes(payload, &self.classes);
         self.class_index = self.choose_class(false) orelse return .{ .end = .class_unavailable };
         self.command = .{ .check_seats = event_id };
         const browse_delay = self.options.visit_policy.browse_delay;
@@ -601,27 +585,6 @@ pub const Visit = struct {
             },
             else => unreachable,
         };
-    }
-
-    fn observe_availability(
-        self: *Visit,
-        result: *const operation.Completion,
-        event_id: u128,
-    ) !void {
-        const payload = &result.success;
-        try seat.exact_fields(payload, &.{ "event_id", "classes" });
-        try seat.validate_completion(result);
-        if (try uuid_field(payload, "event_id") != event_id) return error.MismatchedEvent;
-        const classes = payload.object.get("classes").?.object;
-        assert(self.class_count > 0);
-        if (classes.count() != self.class_count) return error.MismatchedClasses;
-        for (self.classes[0..self.class_count]) |*saved| {
-            const entry = classes.get(saved.tag.slice()) orelse return error.MismatchedClasses;
-            if (try seat.positive_u32(entry.object.get("total").?) != saved.total) {
-                return error.MismatchedClasses;
-            }
-            saved.available = @intCast(entry.object.get("available").?.integer);
-        }
     }
 
     fn switch_class(self: *Visit, event_id: u128, now: http.Time) Next {
@@ -709,6 +672,213 @@ pub const Visit = struct {
         return .stop;
     }
 };
+
+/// One serial setup participant observes only the configured allowlist.
+pub const Preflight = struct {
+    options: Options,
+    arena: std.heap.ArenaAllocator,
+    uuid_random: std.Random.Xoshiro256,
+    jitter: std.Random.Xoshiro256,
+    pending: ?PendingOperation = null,
+    checked: usize = 0,
+    reading_details: bool = true,
+    failure: ?Failure = null,
+
+    pub const Options = struct {
+        observations: []Observation,
+        clock: PendingOperation.ClockAnchor,
+        submission_url: []const u8,
+        headers: []const std.http.Header = &.{},
+        tenant: []const u8,
+        policy: PendingOperation.Policy,
+        seed: u64,
+    };
+
+    pub const Observation = struct {
+        event_id: u128,
+        timeout_seconds: u32 = undefined,
+        sale_window: seat.SaleWindow = undefined,
+        observed_at_unix: operation.UnixSeconds = undefined,
+        class_count: usize = 0,
+        classes: [seat.class_count_max]ObservedClass = undefined,
+    };
+
+    pub const Failure = union(enum) {
+        not_ready: seat.EventState,
+        operation_failed: seat.FailureCode,
+        invalid_result: anyerror,
+        stopped: PendingOperation.Stop,
+        shutdown,
+    };
+
+    pub fn init(allocator: std.mem.Allocator, options: *const Options) Preflight {
+        assert(options.observations.len > 0);
+        assert(options.observations.len <= seat.events_count_max);
+        return .{
+            .options = options.*,
+            .arena = .init(allocator),
+            .uuid_random = .init(options.seed ^ 0x03ae_a1f5_627d_4948),
+            .jitter = .init(options.seed ^ 0x63a2_9b7e_8d01_f52c),
+        };
+    }
+
+    pub fn deinit(self: *Preflight) void {
+        if (self.pending) |*pending| pending.deinit();
+        self.arena.deinit();
+    }
+
+    pub fn command(self: *const Preflight) seat.Command {
+        const event_id = self.options.observations[self.checked].event_id;
+        return if (self.reading_details) .{ .get_event = event_id } else .{ .check_seats = event_id };
+    }
+
+    pub fn step(self: *Preflight, event: *const Scheduler.Event) !Scheduler.Action {
+        assert(event.id == 0);
+        if (self.failure != null or self.checked == self.options.observations.len) {
+            assert(event.kind == .shutdown);
+            return .stop;
+        }
+        assert(self.checked < self.options.observations.len);
+        const workload = event.workload.?;
+        defer _ = self.arena.reset(.free_all);
+        if (self.pending == null) {
+            if (event.draining or event.kind == .shutdown) {
+                self.failure = .shutdown;
+                return .stop;
+            }
+            assert(!event.wait_for_pending);
+            var policy = self.options.policy;
+            policy.recovery = null;
+            policy.clock = self.options.clock;
+            self.pending = try start_command(&self.arena, &self.command(), self.uuid_random.random(), .{
+                .submission_url = self.options.submission_url,
+                .headers = self.options.headers,
+                .tenant = self.options.tenant,
+                .started_at = event.now,
+                .policy = policy,
+            });
+            workload.start_operation();
+        }
+        const decision = try self.pending.?.advance(self.arena.allocator(), event, self.jitter.random());
+        switch (decision) {
+            .action => |action| return action,
+            .result => |*result| self.accept(result, event.now) catch |err| {
+                self.failure = .{ .invalid_result = err };
+            },
+            .stopped => |stopped| self.failure = .{ .stopped = stopped },
+        }
+        workload.finish_operation(self.needs_recovery());
+        // Preserve the submitted identity and original bytes until the caller reports failure.
+        if (self.failure != null) return .stop;
+        self.pending.?.deinit();
+        self.pending = null;
+        if (self.checked == self.options.observations.len) return .stop;
+        return .{ .wake_at = event.now };
+    }
+
+    pub fn needs_recovery(self: *const Preflight) bool {
+        return switch (self.failure orelse return false) {
+            .stopped => |stop| stop.unresolved,
+            .invalid_result => true,
+            else => false,
+        };
+    }
+
+    fn accept(self: *Preflight, result: *const operation.Completion, now: http.Time) !void {
+        if (result.* == .failure) {
+            try seat.validate_completion(result);
+            const code = result.failure.object.get("code").?.string;
+            self.failure = .{ .operation_failed = std.meta.stringToEnum(seat.FailureCode, code).? };
+            return;
+        }
+        const observation = &self.options.observations[self.checked];
+        if (self.reading_details) {
+            const payload = &result.success;
+            if (try seat.validate_get_event_payload(payload) != observation.event_id)
+                return error.MismatchedEvent;
+            const state = std.meta.stringToEnum(seat.EventState, payload.object.get("state").?.string).?;
+            if (state != .ready) {
+                self.failure = .{ .not_ready = state };
+                return;
+            }
+            observation.timeout_seconds = @intCast(payload.object.get("timeout_seconds").?.integer);
+            observation.sale_window = .{
+                .starts_at = @intCast(payload.object.get("sale_starts_at").?.integer),
+                .ends_at = @intCast(payload.object.get("sale_ends_at").?.integer),
+            };
+            observation.class_count = try read_classes(payload, &observation.classes);
+        } else {
+            try observe_availability(result, observation.event_id, observation.classes[0..observation.class_count]);
+            observation.observed_at_unix = @intCast(@divFloor(self.options.clock.unix_at(now), ns_per_s));
+            self.checked += 1;
+        }
+        self.reading_details = !self.reading_details;
+    }
+};
+
+const CommandOptions = struct {
+    submission_url: []const u8,
+    headers: []const std.http.Header,
+    tenant: []const u8,
+    started_at: http.Time,
+    policy: PendingOperation.Policy,
+};
+
+fn start_command(
+    arena: *std.heap.ArenaAllocator,
+    command: *const seat.Command,
+    random: std.Random,
+    options: CommandOptions,
+) !PendingOperation {
+    var bytes: [16]u8 = undefined;
+    random.bytes(&bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    var uuid_buffer: [operation.uuid_string_size]u8 = undefined;
+    const uuid = operation.uuidToString(std.mem.readInt(u128, &bytes, .big), &uuid_buffer);
+    const request = try std.json.Stringify.valueAlloc(arena.allocator(), .{
+        .id = uuid,
+        .name = "SeatReservation",
+        .body = command.*,
+    }, .{});
+    return PendingOperation.init(arena.child_allocator, &.{
+        .submission_url = options.submission_url,
+        .headers = options.headers,
+        .tenant = options.tenant,
+        .request = request,
+        .started_at = options.started_at,
+        .policy = options.policy,
+    });
+}
+
+fn read_classes(payload: *const std.json.Value, saved: *[seat.class_count_max]ObservedClass) !usize {
+    const classes = payload.object.get("classes").?.object;
+    assert(classes.count() <= saved.len);
+    for (classes.keys(), classes.values(), saved[0..classes.count()]) |tag, total, *class| {
+        class.* = .{ .tag = try seat.Tag.init(tag), .total = try seat.positive_u32(total) };
+    }
+    return classes.count();
+}
+
+fn observe_availability(
+    result: *const operation.Completion,
+    event_id: u128,
+    saved: []ObservedClass,
+) !void {
+    const payload = &result.success;
+    try seat.exact_fields(payload, &.{ "event_id", "classes" });
+    try seat.validate_completion(result);
+    if (try uuid_field(payload, "event_id") != event_id) return error.MismatchedEvent;
+    const classes = payload.object.get("classes").?.object;
+    assert(saved.len > 0);
+    if (classes.count() != saved.len) return error.MismatchedClasses;
+    for (saved) |*class| {
+        const entry = classes.get(class.tag.slice()) orelse return error.MismatchedClasses;
+        if (try seat.positive_u32(entry.object.get("total").?) != class.total)
+            return error.MismatchedClasses;
+        class.available = @intCast(entry.object.get("available").?.integer);
+    }
+}
 
 fn uuid_field(payload: *const std.json.Value, name: []const u8) !u128 {
     return seat.canonical_uuid(try seat.string_value(try seat.required(payload, name)));

@@ -5,6 +5,7 @@ const operation = @import("operation");
 const seat = @import("seat_reservation");
 const simulator = @import("seat_simulator");
 const Preferences = simulator.Preferences;
+const Preflight = simulator.Preflight;
 const Visit = simulator.Visit;
 const VisitPolicy = simulator.VisitPolicy;
 const VirtualOperations = simulator.VirtualOperations;
@@ -45,6 +46,7 @@ const usage =
     \\  seat-simulator [scripted] --help
     \\
     \\Simulate Seat Reservation visits with virtual time and shared inventory.
+    \\  --plan                       Validate and print configured assumptions without requests.
     \\  --seed N                     Scripted seed (default 1)
     \\  --user-id-offset N           Synthetic user ID (default 0)
     \\  --start-unix N               Virtual start in UTC Unix seconds (default 1700000000)
@@ -127,6 +129,7 @@ const usage =
 ;
 
 const Settings = struct {
+    plan: bool = false,
     seed: u64 = 1,
     user_id_offset: u64 = 0,
     start_unix: operation.UnixSeconds = 1_700_000_000,
@@ -176,6 +179,14 @@ const Profile = struct {
     drain_index: usize,
     warmup_count: usize,
     operation_count_max: u32,
+    duration_ns: u64,
+};
+
+const Setup = struct {
+    routes: [2]Scheduler.Budget,
+    duration_ns: u64,
+    settle_ns: u64,
+    minimum_attempts: u64,
 };
 
 const Fixture = struct {
@@ -187,6 +198,7 @@ const Fixture = struct {
 };
 
 const Option = enum {
+    @"--plan",
     @"--seed",
     @"--user-id-offset",
     @"--start-unix",
@@ -237,6 +249,7 @@ const Option = enum {
 
     fn value_count(option: Option) usize {
         return switch (option) {
+            .@"--plan" => 0,
             .@"--hold-seconds", .@"--event-weight", .@"--class-weight", .@"--party-weight" => 2,
             .@"--inventory", .@"--sale-window" => 3,
             else => 1,
@@ -263,6 +276,7 @@ pub fn main(init: std.process.Init) u8 {
     var stdout_buffer: [1024]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(init.io, &stdout_buffer);
     execute(init, &stdout.interface) catch |err| {
+        stdout.interface.flush() catch return 2;
         var stderr_buffer: [256]u8 = undefined;
         var stderr = std.Io.File.stderr().writerStreaming(init.io, &stderr_buffer);
         stderr.interface.print("seat-simulator: {s}. See --help for usage.\n", .{
@@ -289,6 +303,16 @@ fn execute(init: std.process.Init, stdout: *Writer) !void {
 
 /// Run the CLI with arguments after the executable name.
 pub fn run(allocator: Allocator, arguments: []const []const u8, stdout: *Writer) !void {
+    try run_with_peer(allocator, arguments, stdout, null);
+}
+
+/// Optionally substitute the scripted request peer for composition tests.
+pub fn run_with_peer(
+    allocator: Allocator,
+    arguments: []const []const u8,
+    stdout: *Writer,
+    peer: ?http.ReplyProvider,
+) !void {
     if (arguments.len > argument_count_max) return error.TooManyArguments;
     const options = if (arguments.len > 0 and std.mem.eql(u8, arguments[0], "scripted"))
         arguments[1..]
@@ -310,12 +334,19 @@ pub fn run(allocator: Allocator, arguments: []const []const u8, stdout: *Writer)
     if (settings.party_weights.items.len > 0) {
         settings.preferences.parties = settings.party_weights.items;
     }
-    try run_scripted(allocator, &settings, &profile, events, stdout);
+    try settings.preferences.validate();
+    try settings.visit_policy.validate();
+    const setup = try prepare_setup(&settings, &profile, events.len);
+    if (settings.plan) try write_plan(stdout, &settings, &profile, &setup, events);
+    try warn_get_sweep(stdout, &settings, &profile, &setup);
+    if (settings.plan) return;
+    try run_scripted(allocator, &settings, &profile, &setup, events, stdout, peer);
 }
 
 fn parse_settings(arena: Allocator, arguments: []const []const u8) !Settings {
     var settings: Settings = .{};
     var seen: std.EnumSet(Option) = .empty;
+    var faults: std.AutoHashMapUnmanaged(Fault, void) = .empty;
     var iterator: OptionsIterator = .{ .remaining = arguments };
     while (try iterator.next()) |entry| {
         switch (entry.option) {
@@ -334,7 +365,9 @@ fn parse_settings(arena: Allocator, arguments: []const []const u8) !Settings {
             .@"--fault" => {
                 if (settings.faults.items.len == VirtualOperations.fault_count_max)
                     return error.TooManyFaults;
-                try settings.faults.append(arena, try parse_fault(entry.values[0]));
+                const fault = try parse_fault(entry.values[0]);
+                if ((try faults.getOrPut(arena, fault)).found_existing) return error.DuplicateFault;
+                try settings.faults.append(arena, fault);
             },
             .@"--warmup-phase", .@"--phase" => {
                 if (settings.warmup_phases.items.len + settings.active_phases.items.len ==
@@ -348,12 +381,22 @@ fn parse_settings(arena: Allocator, arguments: []const []const u8) !Settings {
             else => {
                 if (seen.contains(entry.option)) return error.DuplicateOption;
                 seen.insert(entry.option);
-                try apply_singleton(&settings, entry.option, entry.values[0]);
+                if (entry.option == .@"--plan") {
+                    settings.plan = true;
+                } else {
+                    try apply_singleton(&settings, entry.option, entry.values[0]);
+                }
             },
         }
     }
     try settings.operation_policy.validate(.submit);
-    if (!settings.reserve_recovery) settings.operation_policy.recovery = null;
+    if (!settings.reserve_recovery) {
+        if (seen.contains(.@"--recovery-grace")) return error.ConflictingRecoveryOptions;
+        settings.operation_policy.recovery = null;
+    }
+    if (settings.drain_ns == 0 and
+        (seen.contains(.@"--drain-get-rate") or seen.contains(.@"--drain-get-burst")))
+        return error.ConflictingDrainOptions;
     if (settings.fixtures.items.len == 0) {
         try settings.fixtures.append(arena, .{ .id = default_event_id });
     }
@@ -560,6 +603,7 @@ fn prepare_events(arena: Allocator, settings: *Settings) ![]const seat.Event {
             .classes = if (classes.len > 0) classes else &default_classes,
             .state = .ready,
         };
+        try seat.validate_event(event);
     }
     return events;
 }
@@ -678,12 +722,14 @@ fn prepare_profile(arena: Allocator, settings: *const Settings) !Profile {
     // Distinct Operations and recovery records are bounded by the initial POST credit
     // plus the integral of all POST rates. Later phases carry credit without granting a burst.
     const token_twice = 2 * ns_per_s;
-    const post_count_max = phases[0].routes[0].burst + post_area_twice / token_twice;
+    const setup_posts = 2 * settings.fixtures.items.len;
+    const post_count_max = setup_posts + phases[0].routes[0].burst + post_area_twice / token_twice;
     return .{
         .phases = phases,
         .drain_index = count,
         .warmup_count = warmup.len,
         .operation_count_max = std.math.cast(u32, @min(post_count_max, settings.attempts_max)) orelse return error.PostBudgetTooLarge,
+        .duration_ns = duration,
     };
 }
 
@@ -693,14 +739,284 @@ const Participant = struct {
     attempts: [2]u64 = @splat(0),
 };
 
+fn prepare_setup(settings: *const Settings, profile: *const Profile, event_count: usize) !Setup {
+    const commands: u64 = 2 * @as(u64, @intCast(event_count));
+    // A scripted POST may already return a Result. Delayed Results require polling.
+    const minimum_attempts = commands * @as(u64, if (settings.completion_delay_ns > 0) 2 else 1);
+    if (settings.attempts_max < minimum_attempts) return error.InsufficientSetupAttempts;
+    var routes: [2]Scheduler.Budget = undefined;
+    for (&routes, 0..) |*route, index| {
+        route.* = for (profile.phases) |phase| {
+            const budget = phase.routes[index];
+            const rate = if (budget.rate.start != 0) budget.rate.start else budget.rate.end orelse 0;
+            if (rate != 0) break .{ .rate = .{ .start = rate }, .burst = budget.burst };
+        } else return error.DisabledSetupRoute;
+    }
+    const policy = &settings.operation_policy;
+    const per_command = @as(u128, policy.admission_timeout_ns) + policy.observation_timeout_ns;
+    const duration = commands * per_command + 1;
+    // Allow the final admitted exchange to report its disposition at the attempt ceiling.
+    const settle_ns = @as(u128, @min(policy.attempt_timeout_ns, policy.observation_timeout_ns)) + 1;
+    if (duration + settle_ns > std.math.maxInt(u64)) return error.SetupTooLong;
+    const last_second = @divFloor(duration + profile.duration_ns - 1, ns_per_s);
+    if (@as(u128, @intCast(settings.start_unix)) + last_second > seat.timestamp_max)
+        return error.ProfileTooLong;
+    return .{
+        .routes = routes,
+        .duration_ns = @intCast(duration),
+        .settle_ns = @intCast(settle_ns),
+        .minimum_attempts = minimum_attempts,
+    };
+}
+
+fn warn_get_sweep(stdout: *Writer, settings: *const Settings, profile: *const Profile, setup: *const Setup) !void {
+    const pending = @min(settings.capacity, settings.pending_max orelse settings.capacity);
+    const observation_ns = settings.operation_policy.observation_timeout_ns;
+    const remaining_attempts = settings.attempts_max - setup.minimum_attempts;
+    // Compare against the best possible sustained rate in each phase, with a full burst.
+    for (profile.phases[0..profile.drain_index], 1..) |phase, index| {
+        const get = phase.routes[1];
+        const rate = @max(get.rate.start, get.rate.end orelse get.rate.start);
+        const route_attempts = if (rate == 0) 0 else get.burst + @as(u128, rate) * (observation_ns - 1) / ns_per_s;
+        const available = @min(route_attempts, remaining_attempts);
+        if (available < pending) {
+            try stdout.print("warning pending_sweep phase={d} pending={d} get_attempts_at_most={d}" ++
+                " observation_ns={d}\n", .{ index, pending, available, observation_ns });
+        }
+    }
+}
+
+fn write_plan(
+    stdout: *Writer,
+    settings: *const Settings,
+    profile: *const Profile,
+    setup: *const Setup,
+    events: []const seat.Event,
+) !void {
+    try stdout.print("plan mode=scripted model={s} capacity={d} slots={d} max_pending={d}" ++
+        " max_unresolved={d} max_attempts={d} inventory=unobserved\n", .{
+        @tagName(settings.model),                      settings.capacity,       settings.slots,
+        settings.pending_max orelse settings.capacity, settings.unresolved_max, settings.attempts_max,
+    });
+    try stdout.print("plan_setup minimum_attempts={d} post_rate={d} post_burst={d} get_rate={d}" ++
+        " get_burst={d}\n", .{
+        setup.minimum_attempts,     setup.routes[0].rate.start, setup.routes[0].burst,
+        setup.routes[1].rate.start, setup.routes[1].burst,
+    });
+    try write_plan_phases(stdout, profile);
+    try write_plan_settings(stdout, settings, events);
+}
+
+fn write_plan_phases(stdout: *Writer, profile: *const Profile) !void {
+    var elapsed_ns: u64 = 0;
+    for (profile.phases, 0..) |phase, index| {
+        const post = phase.routes[0];
+        const get = phase.routes[1];
+        const period = if (index < profile.warmup_count) "warmup" else if (index < profile.drain_index)
+            "active"
+        else
+            "drain";
+        try stdout.print("plan_phase period={s} start_ns={d} duration_ns={d} demand={d}..{d}" ++
+            " post_rate={d}..{d} post_burst={d} get_rate={d}..{d} get_burst={d}\n", .{
+            period,                                     elapsed_ns,                         phase.duration_ns,                    phase.demand.start,
+            phase.demand.end orelse phase.demand.start, post.rate.start,                    post.rate.end orelse post.rate.start, post.burst,
+            get.rate.start,                             get.rate.end orelse get.rate.start, get.burst,
+        });
+        elapsed_ns += phase.duration_ns;
+    }
+}
+
+fn write_plan_settings(stdout: *Writer, settings: *const Settings, events: []const seat.Event) !void {
+    try stdout.writeAll("plan_settings ");
+    try std.json.Stringify.value(.{
+        .seed = settings.seed,
+        .user_id_offset = settings.user_id_offset,
+        .start_unix = settings.start_unix,
+        .http_delay_ns = settings.http_delay_ns,
+        .completion_delay_ns = settings.completion_delay_ns,
+        .entry_weights = settings.preferences.entry_weights,
+        .party_weights = settings.preferences.parties,
+        .max_class_switches = settings.preferences.class_switches_max,
+        .visit = settings.visit_policy,
+        .operation = settings.operation_policy,
+        .faults = settings.faults.items,
+    }, .{}, stdout);
+    try stdout.writeByte('\n');
+    var class_weights = settings.preferences.classes.iterator();
+    while (class_weights.next()) |class| {
+        try stdout.writeAll("plan_class_weight class=");
+        try std.json.Stringify.value(class.key_ptr.*, .{}, stdout);
+        try stdout.print(" weight={d}\n", .{class.value_ptr.*});
+    }
+    for (events, settings.preferences.events) |*event, weight| {
+        var uuid_buffer: [operation.uuid_string_size]u8 = undefined;
+        const event_id = operation.uuidToString(event.event_id, &uuid_buffer);
+        try stdout.print("plan_event event_id={s} weight={d} timeout_seconds={d}" ++
+            " sale_starts_at={d} sale_ends_at={d}\n", .{
+            event_id,                    weight.weight,             event.timeout_seconds,
+            event.sale_window.starts_at, event.sale_window.ends_at,
+        });
+        for (event.classes) |*class| {
+            try stdout.print("planned_capacity event_id={s} class=", .{event_id});
+            try std.json.Stringify.value(class.tag.slice(), .{}, stdout);
+            try stdout.print(" total={d}\n", .{class.total});
+        }
+    }
+}
+
 fn run_scripted(
     allocator: Allocator,
     settings: *const Settings,
     profile: *const Profile,
+    setup: *const Setup,
     events: []const seat.Event,
     stdout: *Writer,
+    peer_override: ?http.ReplyProvider,
 ) !void {
     assert(events.len > 0);
+    var peer = try simulator.VirtualOperations.init(allocator, &.{
+        .submission_url = submission_url,
+        .tenant = tenant,
+        .events = events,
+        .epoch_seconds = settings.start_unix,
+        .operation_count_max = profile.operation_count_max,
+        .reply_delay_ns = settings.http_delay_ns,
+        .terminal_delay_ns = settings.completion_delay_ns,
+        .faults = settings.faults.items,
+    });
+    defer peer.deinit();
+    var backend = try http.Backend.scripted_provider(allocator, settings.slots, peer_override orelse
+        peer.reply_provider());
+    defer {
+        backend.close();
+        backend.deinit();
+    }
+    var workload: Scheduler.Workload = .{
+        .pending_max = settings.pending_max orelse settings.capacity,
+        .unresolved_max = settings.unresolved_max,
+        .attempts_max = settings.attempts_max,
+    };
+    const credit = try run_preflight(allocator, settings, setup, events, &backend, &workload, stdout);
+    try run_profile(allocator, settings, profile, &peer, &backend, &workload, &credit, stdout);
+}
+
+fn run_preflight(
+    allocator: Allocator,
+    settings: *const Settings,
+    setup: *const Setup,
+    events: []const seat.Event,
+    backend: *http.Backend,
+    workload: *Scheduler.Workload,
+    stdout: *Writer,
+) ![2]u128 {
+    const observations = try allocator.alloc(Preflight.Observation, events.len);
+    defer allocator.free(observations);
+    for (events, observations) |*event, *observation| observation.* = .{ .event_id = event.event_id };
+    const phases = [_]Scheduler.Phase{
+        .{ .duration_ns = setup.duration_ns, .demand = .{ .start = 1 }, .routes = &setup.routes },
+        .{ .duration_ns = setup.settle_ns, .demand = .{ .start = 0 }, .routes = &setup.routes },
+    };
+    var preflight = Preflight.init(allocator, &.{
+        .observations = observations,
+        .clock = .{ .unix_ns = @as(i96, settings.start_unix) * ns_per_s, .monotonic = 0 },
+        .submission_url = submission_url,
+        .tenant = tenant,
+        .policy = settings.operation_policy,
+        .seed = settings.seed,
+    });
+    defer preflight.deinit();
+    var scheduler = try Scheduler.init(allocator, backend, &.{
+        .capacity = 1,
+        .response_bytes = operation.output_size_max,
+        .model = .closed,
+        .phases = &phases,
+        .drain_index = 1,
+        .workload = workload,
+        .keep_backend_open_on_retirement = true,
+    });
+    defer scheduler.deinit();
+    try scheduler.run(&preflight);
+
+    const posts = scheduler.routes[0].stats.dispatched;
+    const gets = scheduler.routes[1].stats.dispatched;
+    assert(posts + gets == workload.attempts);
+    try stdout.print("preflight status={s} posts={d} gets={d} attempts={d} unresolved={d}" ++
+        " elapsed_ns={d} stop_reason={s}\n", .{
+        if (preflight.failure == null) "ready" else "failed", posts,         gets,                            workload.attempts,
+        workload.unresolved,                                  backend.now(), @tagName(scheduler.stop_reason),
+    });
+    for (observations[0..preflight.checked]) |*observation| try write_observation(stdout, observation);
+    if (preflight.failure != null) {
+        try write_setup_failure(stdout, &preflight);
+        return error.PreflightFailed;
+    }
+    assert(preflight.checked == observations.len);
+    return .{ scheduler.route_credit(0), scheduler.route_credit(1) };
+}
+
+fn write_observation(stdout: *Writer, observation: *const Preflight.Observation) !void {
+    var uuid_buffer: [operation.uuid_string_size]u8 = undefined;
+    const id = operation.uuidToString(observation.event_id, &uuid_buffer);
+    try stdout.print("initial_event event_id={s} state=ready timeout_seconds={d} sale_starts_at={d}" ++
+        " sale_ends_at={d} observed_at_unix={d}\n", .{
+        id,                              observation.timeout_seconds,  observation.sale_window.starts_at,
+        observation.sale_window.ends_at, observation.observed_at_unix,
+    });
+    for (observation.classes[0..observation.class_count]) |*class| {
+        try stdout.print("initial_inventory event_id={s} class=", .{id});
+        try std.json.Stringify.value(class.tag.slice(), .{}, stdout);
+        try stdout.print(" available={d} total={d}\n", .{ class.available, class.total });
+    }
+}
+
+fn write_setup_failure(stdout: *Writer, preflight: *const Preflight) !void {
+    const command = preflight.command();
+    var event_buffer: [operation.uuid_string_size]u8 = undefined;
+    const event_id = operation.uuidToString(seat.command_event_id(&command).?, &event_buffer);
+    const failure = preflight.failure.?;
+    const reason = switch (failure) {
+        .not_ready => "event_not_ready",
+        .invalid_result => |err| @errorName(err),
+        .operation_failed => |code| @tagName(code),
+        .stopped => |stop| @tagName(stop.reason),
+        .shutdown => "shutdown",
+    };
+    try stdout.print("preflight_failure event_id={s} command={s} reason={s}", .{
+        event_id, @tagName(command), reason,
+    });
+    switch (failure) {
+        .not_ready => |state| try stdout.print(" state={s}", .{@tagName(state)}),
+        .stopped => |stop| switch (stop.reason) {
+            .rejected, .unexpected_status => |status| try stdout.print(" status={d}", .{status}),
+            .invalid_view => |err| try stdout.print(" detail={s}", .{@errorName(err)}),
+            else => {},
+        },
+        else => {},
+    }
+    try stdout.writeByte('\n');
+    if (preflight.needs_recovery()) {
+        const pending = &preflight.pending.?;
+        var uuid_buffer: [operation.uuid_string_size]u8 = undefined;
+        const uuid = operation.uuidToString(pending.uuid, &uuid_buffer);
+        try stdout.print("preflight_recovery operation_id={s} tenant={s} credential_ref=scripted-owner" ++
+            " first_post_at_ns={d} disposition={s} request={s}\n", .{
+            uuid,                                                                        pending.tenant,           pending.first_post_at.?,
+            if (failure == .invalid_result) "invalid_result" else "delivery_unresolved", pending.original_request,
+        });
+    }
+}
+
+fn run_profile(
+    allocator: Allocator,
+    settings: *const Settings,
+    profile: *const Profile,
+    peer: *VirtualOperations,
+    backend: *http.Backend,
+    workload: *Scheduler.Workload,
+    credit: *const [2]u128,
+    stdout: *Writer,
+) !void {
+    const setup_attempts = workload.attempts;
     var recovery_records: std.ArrayList(Visit.RecoveryRecord) = .empty;
     defer {
         for (recovery_records.items) |record| allocator.free(record.request);
@@ -714,46 +1030,26 @@ fn run_scripted(
         try init_participant(allocator, settings, id, participant, &recovery_records);
         initialized += 1;
     }
-    var peer = try simulator.VirtualOperations.init(allocator, &.{
-        .submission_url = submission_url,
-        .tenant = tenant,
-        .events = events,
-        .epoch_seconds = settings.start_unix,
-        .operation_count_max = profile.operation_count_max,
-        .reply_delay_ns = settings.http_delay_ns,
-        .terminal_delay_ns = settings.completion_delay_ns,
-        .faults = settings.faults.items,
-    });
-    defer peer.deinit();
-    var backend = try http.Backend.scripted_provider(allocator, settings.slots, peer.reply_provider());
-    defer {
-        backend.close();
-        backend.deinit();
-    }
     const inventory = try allocator.alloc([seat.class_count_max]u32, if (profile.warmup_count > 0)
-        events.len
+        peer.options.events.len
     else
         0);
     defer allocator.free(inventory);
     var report: Report = .{
         .participants = participants,
-        .peer = &peer,
+        .peer = peer,
         .warmup_count = profile.warmup_count,
         .warmup_inventory = inventory,
         .stdout = stdout,
     };
-    var workload: Scheduler.Workload = .{
-        .pending_max = settings.pending_max orelse settings.capacity,
-        .unresolved_max = settings.unresolved_max,
-        .attempts_max = settings.attempts_max,
-    };
-    var scheduler = try Scheduler.init(allocator, &backend, &.{
+    var scheduler = try Scheduler.init(allocator, backend, &.{
         .capacity = settings.capacity,
         .response_bytes = operation.output_size_max,
         .model = settings.model,
         .phases = profile.phases,
         .drain_index = profile.drain_index,
-        .workload = &workload,
+        .workload = workload,
+        .initial_route_credit = credit,
         .phase_observer = if (profile.warmup_count > 0)
             .{ .context = &report, .on_change = Report.phase_changed }
         else
@@ -765,7 +1061,7 @@ fn run_scripted(
     const totals = report.totals(&scheduler);
     assert(totals.outcomes == totals.arrivals);
     try totals.since(&report.warmup).write(stdout, "active");
-    assert(totals.posts + totals.gets == workload.attempts);
+    assert(setup_attempts + totals.posts + totals.gets == workload.attempts);
     assert(recovery_records.items.len == workload.unresolved);
     try stdout.print("profile peak_participants={d} peak_slots={d} peak_pending={d}" ++
         " attempts={d} unresolved={d} stop_reason={s}\n", .{
