@@ -358,6 +358,25 @@ test "open arrivals miss at capacity, reuse IDs and stop during drain" {
 
 test "late completion misses saturated arrivals and admits a simultaneous arrival" {
     const release_at = 3 * second;
+    const Progress = struct {
+        times: [2]http.Time = undefined,
+        count: usize = 0,
+
+        fn observe(context: *anyopaque, _: *const Scheduler, event: Scheduler.Observation) !void {
+            if (event == .phase) return;
+            const self: *@This() = @ptrCast(@alignCast(context));
+            try t.expect(self.count < self.times.len);
+            self.times[self.count] = event.progress;
+            self.count += 1;
+        }
+    };
+    var progress: Progress = .{};
+    var observer: Scheduler.Observer = .{
+        .context = &progress,
+        .interval_ns = second,
+        .next_at = second,
+        .on_event = Progress.observe,
+    };
     var b = try http.Backend.scripted(t.allocator, 1, &.{reply(get, release_at)});
     defer b.deinit();
     var s = try Scheduler.init(t.allocator, &b, &.{
@@ -365,6 +384,7 @@ test "late completion misses saturated arrivals and admits a simultaneous arriva
         .response_bytes = 2,
         .model = .open,
         .phases = &.{phase(4 * second, 1, &.{limit(1, 1)})},
+        .observer = &observer,
     });
     defer s.deinit();
     try Scenario.check(&s, &.{
@@ -391,6 +411,7 @@ test "late completion misses saturated arrivals and admits a simultaneous arriva
     });
     try t.expectEqual(3, s.stats.arrivals);
     try t.expectEqual(1, s.stats.missed);
+    try t.expectEqualSlices(http.Time, &.{ second, release_at }, progress.times[0..progress.count]);
 }
 
 test "closed ramp grows on the clock and lets excess visits finish" {

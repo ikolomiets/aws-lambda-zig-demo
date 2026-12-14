@@ -18,6 +18,7 @@ const Scheduler = http.Scheduler;
 const Model = @FieldType(Scheduler.Config, "model");
 const assert = std.debug.assert;
 const ns_per_s = std.time.ns_per_s;
+const progress_interval_ns_min = 100 * std.time.ns_per_ms;
 const default_event_id = 1;
 const default_classes = [_]seat.EventClass{.{
     .tag = seat.Tag.init("general") catch unreachable,
@@ -50,6 +51,7 @@ const usage =
     \\Simulate Seat Reservation visits with virtual time and shared inventory.
     \\  --plan                       Validate and print configured assumptions without requests.
     \\  --output-dir PATH            Run-file parent (default current working directory).
+    \\  --progress-interval DURATION Report progress every 1s by default (minimum 100ms).
     \\  --seed N                     Scripted seed (default 1)
     \\  --user-id-offset N           Synthetic user ID (default 0)
     \\  --start-unix N               Virtual start in UTC Unix seconds (default 1700000000)
@@ -134,6 +136,7 @@ const usage =
 const Settings = struct {
     plan: bool = false,
     output_dir: []const u8 = RunFiles.default_parent,
+    progress_interval_ns: u64 = ns_per_s,
     seed: u64 = 1,
     user_id_offset: u64 = 0,
     start_unix: operation.UnixSeconds = 1_700_000_000,
@@ -204,6 +207,7 @@ const Fixture = struct {
 const Option = enum {
     @"--plan",
     @"--output-dir",
+    @"--progress-interval",
     @"--seed",
     @"--user-id-offset",
     @"--start-unix",
@@ -277,13 +281,14 @@ const OptionsIterator = struct {
     }
 };
 
+pub const Output = struct { stdout: *Writer, stderr: *Writer };
+
 pub fn main(init: std.process.Init) u8 {
     var stdout_buffer: [1024]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(init.io, &stdout_buffer);
-    execute(init, &stdout.interface) catch |err| {
-        stdout.interface.flush() catch return 2;
-        var stderr_buffer: [256]u8 = undefined;
-        var stderr = std.Io.File.stderr().writerStreaming(init.io, &stderr_buffer);
+    var stderr_buffer: [256]u8 = undefined;
+    var stderr = std.Io.File.stderr().writerStreaming(init.io, &stderr_buffer);
+    execute(init, .{ .stdout = &stdout.interface, .stderr = &stderr.interface }) catch |err| {
         stderr.interface.print("seat-simulator: {s}. See --help for usage.\n", .{
             @errorName(err),
         }) catch return 2;
@@ -293,7 +298,7 @@ pub fn main(init: std.process.Init) u8 {
     return 0;
 }
 
-fn execute(init: std.process.Init, stdout: *Writer) !void {
+fn execute(init: std.process.Init, output: Output) !void {
     var arguments: std.ArrayList([]const u8) = .empty;
     defer arguments.deinit(init.gpa);
     var iterator = std.process.Args.Iterator.init(init.minimal.args);
@@ -302,13 +307,12 @@ fn execute(init: std.process.Init, stdout: *Writer) !void {
         if (arguments.items.len == argument_count_max) return error.TooManyArguments;
         try arguments.append(init.gpa, argument);
     }
-    try run(init.io, init.gpa, arguments.items, stdout);
-    try stdout.flush();
+    try run(init.io, init.gpa, arguments.items, output);
 }
 
 /// Run the CLI with arguments after the executable name.
-pub fn run(io: std.Io, allocator: Allocator, arguments: []const []const u8, stdout: *Writer) !void {
-    try run_with_peer(io, allocator, arguments, stdout, null);
+pub fn run(io: std.Io, allocator: Allocator, arguments: []const []const u8, output: Output) !void {
+    try run_with_peer(io, allocator, arguments, output, null);
 }
 
 /// Optionally substitute the scripted request peer for composition tests.
@@ -316,7 +320,7 @@ pub fn run_with_peer(
     io: std.Io,
     allocator: Allocator,
     arguments: []const []const u8,
-    stdout: *Writer,
+    output: Output,
     peer: ?http.ReplyProvider,
 ) !void {
     if (arguments.len > argument_count_max) return error.TooManyArguments;
@@ -324,7 +328,10 @@ pub fn run_with_peer(
         arguments[1..]
     else
         arguments;
-    if (options.len == 1 and std.mem.eql(u8, options[0], "--help")) return stdout.writeAll(usage);
+    if (options.len == 1 and std.mem.eql(u8, options[0], "--help")) {
+        try output.stdout.writeAll(usage);
+        return output.stdout.flush();
+    }
     if (options.len > 0 and !std.mem.startsWith(u8, options[0], "--")) return error.UnsupportedMode;
 
     var arena: std.heap.ArenaAllocator = .init(allocator);
@@ -343,9 +350,12 @@ pub fn run_with_peer(
     try settings.preferences.validate();
     try settings.visit_policy.validate();
     const setup = try prepare_setup(&settings, &profile, events.len);
-    if (settings.plan) try write_plan(stdout, &settings, &profile, &setup, events);
-    try warn_get_sweep(stdout, &settings, &profile, &setup);
-    if (settings.plan) return;
+    try warn_get_sweep(output.stderr, &settings, &profile, &setup);
+    try output.stderr.flush();
+    if (settings.plan) {
+        try write_plan(output.stdout, &settings, &profile, &setup, events);
+        return output.stdout.flush();
+    }
     var files = try RunFiles.create(io, allocator, settings.output_dir);
     defer files.deinit();
     var snapshot: RunSettings = .{
@@ -358,13 +368,22 @@ pub fn run_with_peer(
     try files.write_settings(&snapshot);
     var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path_len = try files.dir.realPath(io, &path);
-    try stdout.writeAll("run_directory=");
-    try std.json.Stringify.value(path[0..path_len], .{}, stdout);
-    try stdout.writeByte('\n');
-    try stdout.flush();
-    const result = run_scripted(allocator, &snapshot, &files, stdout, peer);
-    try files.finish();
-    return result;
+    try output.stdout.writeAll("startup phase=startup elapsed_ns=0 run_directory=");
+    try std.json.Stringify.value(path[0..path_len], .{}, output.stdout);
+    try output.stdout.writeByte('\n');
+    try output.stdout.flush();
+    var progress: Progress = .{ .output = output };
+    var failure: ?anyerror = null;
+    run_scripted(allocator, &snapshot, &files, &progress, peer) catch |err| {
+        failure = err;
+    };
+    files.finish() catch |err| {
+        failure = err;
+    };
+    if (!progress.stdout_failed) {
+        try progress.write_final(failure, files.recorded.count());
+    }
+    if (failure) |err| return err;
 }
 
 fn parse_settings(arena: Allocator, arguments: []const []const u8) !Settings {
@@ -466,6 +485,12 @@ fn apply_singleton(settings: *Settings, option: Option, value: []const u8) !void
         .@"--max-pending" => settings.pending_max = try decimal(u32, value),
         .@"--max-unresolved" => settings.unresolved_max = try decimal(u64, value),
         .@"--max-attempts" => settings.attempts_max = try decimal(u64, value),
+        .@"--progress-interval" => {
+            settings.progress_interval_ns = try duration_ns(value);
+            if (settings.progress_interval_ns < progress_interval_ns_min) {
+                return error.InvalidProgressInterval;
+            }
+        },
         .@"--entry-weights" => {
             settings.preferences.entry_weights = parse_weights(2, value) catch
                 return error.InvalidEntryWeights;
@@ -797,7 +822,7 @@ fn prepare_setup(settings: *const Settings, profile: *const Profile, event_count
     };
 }
 
-fn warn_get_sweep(stdout: *Writer, settings: *const Settings, profile: *const Profile, setup: *const Setup) !void {
+fn warn_get_sweep(stderr: *Writer, settings: *const Settings, profile: *const Profile, setup: *const Setup) !void {
     const pending = @min(settings.capacity, settings.pending_max orelse settings.capacity);
     const observation_ns = settings.operation_policy.observation_timeout_ns;
     const remaining_attempts = settings.attempts_max - setup.minimum_attempts;
@@ -808,7 +833,7 @@ fn warn_get_sweep(stdout: *Writer, settings: *const Settings, profile: *const Pr
         const route_attempts = if (rate == 0) 0 else get.burst + @as(u128, rate) * (observation_ns - 1) / ns_per_s;
         const available = @min(route_attempts, remaining_attempts);
         if (available < pending) {
-            try stdout.print("warning pending_sweep phase={d} pending={d} get_attempts_at_most={d}" ++
+            try stderr.print("warning pending_sweep phase={d} pending={d} get_attempts_at_most={d}" ++
                 " observation_ns={d}\n", .{ index, pending, available, observation_ns });
         }
     }
@@ -822,9 +847,10 @@ fn write_plan(
     events: []const seat.Event,
 ) !void {
     try stdout.print("plan mode=scripted model={s} capacity={d} slots={d} max_pending={d}" ++
-        " max_unresolved={d} max_attempts={d} inventory=unobserved\n", .{
+        " max_unresolved={d} max_attempts={d} inventory=unobserved progress_interval_ns={d}\n", .{
         @tagName(settings.model),                      settings.capacity,       settings.slots,
         settings.pending_max orelse settings.capacity, settings.unresolved_max, settings.attempts_max,
+        settings.progress_interval_ns,
     });
     try stdout.print("plan_setup minimum_attempts={d} post_rate={d} post_burst={d} get_rate={d}" ++
         " get_burst={d}\n", .{
@@ -1050,6 +1076,7 @@ const RunSettings = struct {
             .max_pending = settings.pending_max orelse settings.capacity,
             .max_unresolved = settings.unresolved_max,
             .max_attempts = settings.attempts_max,
+            .progress_interval_ns = settings.progress_interval_ns,
             .http_delay_ns = settings.http_delay_ns,
             .completion_delay_ns = settings.completion_delay_ns,
             .phases = profile.phases,
@@ -1164,11 +1191,119 @@ fn inventory_classes(
     return .{ .classes = classes, .available = available };
 }
 
+const Progress = struct {
+    output: Output,
+    started_at: http.Time = 0,
+    elapsed_ns: http.Time = 0,
+    phase: enum { startup, preflight, warmup, active, drain } = .startup,
+    phase_index: usize = 0,
+    stop_reason: Scheduler.StopReason = .profile_complete,
+    setup_posts: u64 = 0,
+    setup_gets: u64 = 0,
+    posts: u64 = 0,
+    gets: u64 = 0,
+    active_eventgoers: u32 = 0,
+    visits_ended: u64 = 0,
+    visits_interrupted: u64 = 0,
+    pending: u32 = 0,
+    reservations: u64 = 0,
+    confirmed: u64 = 0,
+    abandonments: u64 = 0,
+    failures: u64 = 0,
+    missed: u64 = 0,
+    unresolved: u64 = 0,
+    peak_participants: u32 = 0,
+    peak_slots: u32 = 0,
+    peak_pending: u32 = 0,
+    stdout_failed: bool = false,
+
+    fn observe_preflight(
+        context: *anyopaque,
+        scheduler: *const Scheduler,
+        event: Scheduler.Observation,
+    ) !void {
+        const self: *Progress = @ptrCast(@alignCast(context));
+        if (event == .phase) return;
+        self.capture(scheduler, event.progress);
+        try self.line("progress");
+    }
+
+    fn capture(self: *Progress, scheduler: *const Scheduler, now: http.Time) void {
+        const workload = scheduler.config.workload.?;
+        self.elapsed_ns = now - self.started_at;
+        self.stop_reason = scheduler.stop_reason;
+        self.posts = self.setup_posts + scheduler.routes[0].stats.dispatched;
+        self.gets = self.setup_gets + scheduler.routes[1].stats.dispatched;
+        assert(self.posts + self.gets == workload.attempts);
+        self.pending = workload.pending;
+        self.unresolved = workload.unresolved;
+        self.peak_pending = workload.peak_pending;
+        self.peak_slots = @max(self.peak_slots, @as(u32, @intCast(scheduler.stats.peak_in_flight)));
+        if (self.phase == .preflight) return;
+        self.active_eventgoers = @intCast(scheduler.stats.active);
+        self.peak_participants = @intCast(scheduler.stats.peak_active);
+        self.missed = scheduler.missed_at(now);
+    }
+
+    fn end_visit(self: *Progress, visit: *const Visit, event: *const Scheduler.Event) void {
+        self.visits_ended += 1;
+        self.abandonments += @intFromBool(visit.abandoned_reservation);
+        switch (visit.outcome.?) {
+            .confirmed => self.confirmed += 1,
+            .shutdown => self.visits_interrupted += 1,
+            .invalid_result => self.failures += 1,
+            .operation_stopped => |stop| {
+                if (event.draining and (stop.reason == .shutdown or stop.reason == .unsent)) {
+                    self.visits_interrupted += 1;
+                } else {
+                    self.failures += 1;
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn line(self: *Progress, label: []const u8) !void {
+        errdefer self.stdout_failed = true;
+        const stdout = self.output.stdout;
+        try self.write_counts(label);
+        try stdout.print(" unresolved={d} stop_reason={s}\n", .{
+            self.unresolved, @tagName(self.stop_reason),
+        });
+        try stdout.flush();
+    }
+
+    fn write_counts(self: *const Progress, label: []const u8) !void {
+        try self.output.stdout.print("{s} phase={s} phase_index={d} elapsed_ns={d}" ++
+            " active_eventgoers={d} visits_ended={d} visits_interrupted={d} pending_operations={d}" ++
+            " posts={d} gets={d} reservations={d} confirmed={d} abandonments={d} failures={d}" ++
+            " missed={d}", .{
+            label,                  @tagName(self.phase), self.phase_index,        self.elapsed_ns,
+            self.active_eventgoers, self.visits_ended,    self.visits_interrupted, self.pending,
+            self.posts,             self.gets,            self.reservations,       self.confirmed,
+            self.abandonments,      self.failures,        self.missed,
+        });
+    }
+
+    fn write_final(self: *Progress, failure: ?anyerror, unresolved: usize) !void {
+        self.active_eventgoers = 0;
+        self.pending = 0;
+        const stdout = self.output.stdout;
+        try self.write_counts(if (failure == null) "final status=completed" else "final status=failed");
+        try stdout.print(" peak_participants={d} peak_slots={d} peak_pending={d}" ++
+            " attempts={d} unresolved={d} stop_reason={s}\n", .{
+            self.peak_participants, self.peak_slots,                                                            self.peak_pending, self.posts + self.gets,
+            unresolved,             if (failure != null) @errorName(failure.?) else @tagName(self.stop_reason),
+        });
+        try stdout.flush();
+    }
+};
+
 fn run_scripted(
     allocator: Allocator,
     snapshot: *RunSettings,
     files: *RunFiles,
-    stdout: *Writer,
+    progress: *Progress,
     peer_override: ?http.ReplyProvider,
 ) !void {
     const settings = snapshot.settings;
@@ -1197,6 +1332,13 @@ fn run_scripted(
         .attempts_max = settings.attempts_max,
     };
     var observations: [seat.events_count_max]Preflight.Observation = undefined;
+    progress.started_at = backend.now();
+    var observer: Scheduler.Observer = .{
+        .context = progress,
+        .interval_ns = settings.progress_interval_ns,
+        .next_at = progress.started_at + settings.progress_interval_ns,
+        .on_event = Progress.observe_preflight,
+    };
     const credit = try run_preflight(
         allocator,
         snapshot,
@@ -1204,9 +1346,12 @@ fn run_scripted(
         observations[0..events.len],
         &backend,
         &workload,
-        stdout,
+        progress,
+        &observer,
     );
-    try run_profile(allocator, snapshot, files, &peer, &backend, &workload, &credit, stdout);
+    progress.setup_posts = progress.posts;
+    progress.setup_gets = progress.gets;
+    try run_profile(allocator, snapshot, files, &peer, &backend, &workload, &credit, progress, &observer);
 }
 
 fn run_preflight(
@@ -1216,7 +1361,8 @@ fn run_preflight(
     observations: []Preflight.Observation,
     backend: *http.Backend,
     workload: *Scheduler.Workload,
-    stdout: *Writer,
+    progress: *Progress,
+    observer: *Scheduler.Observer,
 ) ![2]u128 {
     const settings = snapshot.settings;
     const setup = snapshot.setup;
@@ -1244,26 +1390,43 @@ fn run_preflight(
         .drain_index = 1,
         .workload = workload,
         .keep_backend_open_on_retirement = true,
+        .observer = observer,
     });
     defer scheduler.deinit();
+    progress.phase = .preflight;
+    try progress.line("preflight status=started");
     const result = scheduler.run(&preflight);
+    progress.capture(&scheduler, backend.now());
+    const scheduler_failed = if (result) |_| false else |_| true;
+    progress.failures += @intFromBool(preflight.failure != null or scheduler_failed);
     try save_preflight_recovery(files, &preflight, &scheduler, backend.now(), result);
     const details_count = preflight.checked + @intFromBool(!preflight.reading_details);
     snapshot.observations = observations[0..details_count];
     try files.write_settings(snapshot);
     try result;
 
-    const posts = scheduler.routes[0].stats.dispatched;
-    const gets = scheduler.routes[1].stats.dispatched;
-    assert(posts + gets == workload.attempts);
-    try stdout.print("preflight status={s} posts={d} gets={d} attempts={d} unresolved={d}" ++
-        " elapsed_ns={d} stop_reason={s}\n", .{
-        if (preflight.failure == null) "ready" else "failed", posts,         gets,                            workload.attempts,
-        workload.unresolved,                                  backend.now(), @tagName(scheduler.stop_reason),
-    });
-    for (observations[0..preflight.checked]) |*observation| try write_observation(stdout, observation);
+    {
+        const stdout = progress.output.stdout;
+        errdefer progress.stdout_failed = true;
+        assert(progress.posts + progress.gets == workload.attempts);
+        try stdout.print("preflight status={s} posts={d} gets={d} attempts={d} unresolved={d}" ++
+            " elapsed_ns={d} stop_reason={s}\n", .{
+            if (preflight.failure == null) "ready" else "failed",
+            progress.posts,
+            progress.gets,
+            workload.attempts,
+            workload.unresolved,
+            progress.elapsed_ns,
+            @tagName(scheduler.stop_reason),
+        });
+        for (observations[0..preflight.checked]) |*observation| {
+            try write_observation(stdout, observation);
+        }
+        try stdout.flush();
+    }
     if (preflight.failure != null) {
-        try write_setup_failure(stdout, &preflight);
+        try write_setup_failure(progress.output.stderr, &preflight);
+        try progress.output.stderr.flush();
         return error.PreflightFailed;
     }
     assert(preflight.checked == observations.len);
@@ -1313,7 +1476,7 @@ fn write_observation(stdout: *Writer, observation: *const Preflight.Observation)
     }
 }
 
-fn write_setup_failure(stdout: *Writer, preflight: *const Preflight) !void {
+fn write_setup_failure(stderr: *Writer, preflight: *const Preflight) !void {
     const command = preflight.command();
     var event_buffer: [operation.uuid_string_size]u8 = undefined;
     const event_id = operation.uuidToString(seat.command_event_id(&command).?, &event_buffer);
@@ -1325,19 +1488,19 @@ fn write_setup_failure(stdout: *Writer, preflight: *const Preflight) !void {
         .stopped => |stop| @tagName(stop.reason),
         .shutdown => "shutdown",
     };
-    try stdout.print("preflight_failure event_id={s} command={s} reason={s}", .{
+    try stderr.print("preflight_failure event_id={s} command={s} reason={s}", .{
         event_id, @tagName(command), reason,
     });
     switch (failure) {
-        .not_ready => |state| try stdout.print(" state={s}", .{@tagName(state)}),
+        .not_ready => |state| try stderr.print(" state={s}", .{@tagName(state)}),
         .stopped => |stop| switch (stop.reason) {
-            .rejected, .unexpected_status => |status| try stdout.print(" status={d}", .{status}),
-            .invalid_view => |err| try stdout.print(" detail={s}", .{@errorName(err)}),
+            .rejected, .unexpected_status => |status| try stderr.print(" status={d}", .{status}),
+            .invalid_view => |err| try stderr.print(" detail={s}", .{@errorName(err)}),
             else => {},
         },
         else => {},
     }
-    try stdout.writeByte('\n');
+    try stderr.writeByte('\n');
 }
 
 fn run_profile(
@@ -1348,7 +1511,8 @@ fn run_profile(
     backend: *http.Backend,
     workload: *Scheduler.Workload,
     credit: *const [2]u128,
-    stdout: *Writer,
+    progress: *Progress,
+    observer: *Scheduler.Observer,
 ) !void {
     const setup_attempts = workload.attempts;
     const settings = snapshot.settings;
@@ -1371,10 +1535,12 @@ fn run_profile(
         .peer = peer,
         .warmup_count = profile.warmup_count,
         .warmup_inventory = inventory,
-        .stdout = stdout,
+        .progress = progress,
         .snapshot = snapshot,
         .files = files,
     };
+    observer.context = &report;
+    observer.on_event = Report.observe;
     var scheduler = try Scheduler.init(allocator, backend, &.{
         .capacity = settings.capacity,
         .response_bytes = operation.output_size_max,
@@ -1383,41 +1549,38 @@ fn run_profile(
         .drain_index = profile.drain_index,
         .workload = workload,
         .initial_route_credit = credit,
-        .phase_observer = if (profile.warmup_count > 0)
-            .{ .context = &report, .on_change = Report.phase_changed }
-        else
-            null,
+        .observer = observer,
     });
     defer scheduler.deinit();
-    scheduler.run(&report) catch |err| {
+    const result = scheduler.run(&report);
+    progress.capture(&scheduler, backend.now());
+    result catch |err| {
         var recovery_error: ?anyerror = null;
         for (participants, 0..) |*participant, id| {
-            participant.visit.recover_after_error(
+            const abandoned = participant.visit.recover_after_error(
                 backend.now(),
                 scheduler.interrupted_post_at(id),
                 err,
             ) catch |save_error| {
                 recovery_error = save_error;
+                continue;
             };
+            progress.abandonments += @intFromBool(abandoned);
         }
         try report.persist_warmup();
+        const interrupted = scheduler.stats.arrivals - progress.visits_ended;
+        progress.visits_ended += interrupted;
+        progress.visits_interrupted += interrupted;
+        progress.failures += 1;
         return recovery_error orelse err;
     };
     try report.write_warmup();
     const totals = report.totals(&scheduler);
     assert(totals.outcomes == totals.arrivals);
-    try totals.since(&report.warmup).write(stdout, "active");
     assert(setup_attempts + totals.posts + totals.gets == workload.attempts);
     assert(files.recorded.count() == workload.unresolved);
-    try stdout.print("profile peak_participants={d} peak_slots={d} peak_pending={d}" ++
-        " attempts={d} unresolved={d} stop_reason={s}\n", .{
-        scheduler.stats.peak_active,
-        scheduler.stats.peak_in_flight,
-        workload.peak_pending,
-        workload.attempts,
-        workload.unresolved,
-        @tagName(scheduler.stop_reason),
-    });
+    errdefer progress.stdout_failed = true;
+    try totals.since(&report.warmup).write(progress.output.stdout, "active");
 }
 
 fn init_participant(
@@ -1453,19 +1616,40 @@ const Report = struct {
     peer: *VirtualOperations,
     warmup_count: usize,
     warmup_inventory: [][seat.class_count_max]u32,
-    stdout: *Writer,
+    progress: *Progress,
     snapshot: *const RunSettings,
     files: *RunFiles,
-    outcomes: u64 = 0,
-    confirmed: u64 = 0,
     warmup: Totals = .{},
     warmup_at_ns: http.Time = undefined,
     warmup_pending: bool = false,
     warmup_captured: bool = false,
     warmup_persisted: bool = false,
 
-    fn phase_changed(context: *anyopaque, scheduler: *const Scheduler) void {
+    fn observe(context: *anyopaque, scheduler: *const Scheduler, event: Scheduler.Observation) !void {
         const self: *Report = @ptrCast(@alignCast(context));
+        const progress = self.progress;
+        switch (event) {
+            .progress => |now| {
+                progress.capture(scheduler, now);
+                try progress.line("progress");
+            },
+            .phase => {
+                self.capture_warmup(scheduler);
+                progress.phase_index = scheduler.phase_index + 1;
+                progress.phase = if (scheduler.phase_index >= self.snapshot.profile.drain_index)
+                    .drain
+                else if (scheduler.phase_index < self.warmup_count)
+                    .warmup
+                else
+                    .active;
+                progress.capture(scheduler, scheduler.phase_start);
+                try progress.line(if (progress.phase == .drain) "drain" else "phase");
+            },
+        }
+    }
+
+    fn capture_warmup(self: *Report, scheduler: *const Scheduler) void {
+        if (self.warmup_count == 0) return;
         if (scheduler.phase_index < self.warmup_count or self.warmup_captured) return;
         self.warmup = self.totals(scheduler);
         self.warmup_at_ns = scheduler.phase_start;
@@ -1481,14 +1665,16 @@ const Report = struct {
     fn write_warmup(self: *Report) !void {
         if (!self.warmup_pending) return;
         try self.persist_warmup();
-        try self.warmup.write(self.stdout, "warmup");
+        const stdout = self.progress.output.stdout;
+        errdefer self.progress.stdout_failed = true;
+        try self.warmup.write(stdout, "warmup");
         for (self.peer.options.events, self.warmup_inventory) |*event, *available| {
             var uuid_buffer: [operation.uuid_string_size]u8 = undefined;
             const event_id = operation.uuidToString(event.event_id, &uuid_buffer);
             for (event.classes, available[0..event.classes.len]) |*class, count| {
-                try self.stdout.print("warmup_inventory event_id={s} class=", .{event_id});
-                try std.json.Stringify.value(class.tag.slice(), .{}, self.stdout);
-                try self.stdout.print(" available={d} total={d}\n", .{ count, class.total });
+                try stdout.print("warmup_inventory event_id={s} class=", .{event_id});
+                try std.json.Stringify.value(class.tag.slice(), .{}, stdout);
+                try stdout.print(" available={d} total={d}\n", .{ count, class.total });
             }
         }
         self.warmup_pending = false;
@@ -1510,18 +1696,23 @@ const Report = struct {
         const participant = &self.participants[event.id];
         const visit = &participant.visit;
         const had_outcome = event.kind != .arrival and visit.outcome != null;
+        const had_reservation = event.kind != .arrival and visit.reservation_active_until != null;
         switch (event.kind) {
             .arrival => participant.attempts = @splat(0),
             .completion => |completion| participant.attempts[completion.route] += 1,
             else => {},
         }
         const action = try visit.step(event);
+        self.progress.reservations += @intFromBool(!had_reservation and
+            visit.reservation_active_until != null);
+        if (!had_outcome and visit.outcome != null) {
+            self.progress.end_visit(visit, event);
+        }
         try self.write_warmup();
         if (!had_outcome and visit.outcome != null) {
-            self.outcomes += 1;
-            self.confirmed += @intFromBool(visit.outcome.? == .confirmed);
+            errdefer self.progress.stdout_failed = true;
             try write_outcome(
-                self.stdout,
+                self.progress.output.stdout,
                 visit,
                 &participant.attempts,
                 if (event.phase_index < self.warmup_count) "warmup" else "active",
@@ -1536,8 +1727,8 @@ const Report = struct {
             .missed = scheduler.stats.missed,
             .posts = scheduler.routes[0].stats.dispatched,
             .gets = scheduler.routes[1].stats.dispatched,
-            .outcomes = self.outcomes,
-            .confirmed = self.confirmed,
+            .outcomes = self.progress.visits_ended,
+            .confirmed = self.progress.confirmed,
         };
     }
 };

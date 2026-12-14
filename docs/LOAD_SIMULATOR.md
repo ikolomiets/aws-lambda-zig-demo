@@ -22,7 +22,7 @@ runs configurable open and closed workloads offline.
 | [Scheduler](#running-a-profile) | Drive open or closed workloads with timers, per-route rates and bursts, and [timed load profiles](#dynamic-load). |
 | [Operations API lifecycle](#operations-api-lifecycle) | Submit, validate and poll an Operation at a fixed interval with optional jitter. Back off on transient failures and support bounded recovery after an uncertain POST. |
 | [Seat Reservation Visit](../src/seat_simulator.zig) | Choose an allowlisted Seat Event, Party Size and Seat Class, then decide whether to refresh Seat Availability, reserve seats, confirm a Seat Reservation or leave. Use exact-request scripts or shared virtual inventory, with [query-first Reserve recovery](#reservation-specific-recovery-deadline). |
-| [Seat simulator CLI](#run-settings-and-shutdown) | Validate a [workload plan](#plan-and-preflight), observe starting inventory, and run [phased open or closed workloads](#workload-profile) with warm-up, workload limits, GET-only drain, [private run files](#private-run-files), configurable Eventgoer decisions, shared inventory, Operation policy and deterministic [scripted faults](#reproduce-a-lost-reserve-reply). |
+| [Seat simulator CLI](#run-settings-and-shutdown) | Validate a [workload plan](#plan-and-preflight), observe starting inventory, and run [phased open or closed workloads](#workload-profile) with warm-up, workload limits, GET-only drain, [progress output](#progress-output), [private run files](#private-run-files), configurable Eventgoer decisions, shared inventory, Operation policy and deterministic [scripted faults](#reproduce-a-lost-reserve-reply). |
 | [Timings and counters](#built-in-timings-and-counters) | Track admission delay, HTTP latency, queue depth, slot use, completions and failures. |
 | [Tests](#validation) | Exercise scripted Operation lifecycles and loopback HTTP and HTTPS. A virtual-time test drives 10,000 participants through seven slots with one GET each. |
 
@@ -1138,12 +1138,13 @@ be zero to leave at that step. A delay takes one duration or an inclusive
 
 Every run creates a fresh owner-only directory in the current working directory
 before preflight sends its first request. Use `--output-dir PATH` to set the
-parent. The `run_directory` line on stdout contains the absolute path as a
+parent. The startup line on stdout contains the absolute `run_directory` path as a
 JSON string. Run directories have mode `0700` and files have mode `0600`.
 `--help` and `--plan` create no run files.
 
 - `settings.json` records schema version 3, the effective workload and
-  Operation controls, fixture settings, seed, participant offset and Zig version.
+  Operation controls, progress interval, fixture settings, seed, participant offset
+  and Zig version.
   The `started_at_unix_ms` field records the wall-clock run start in Unix
   milliseconds. The CLI replaces the snapshot after preflight with the observed
   Reservation Time Limits, Seat Sale Windows and Seat Availability. If Event
@@ -1290,7 +1291,7 @@ phases. The CLI prints warm-up totals and the available and configured seat
 counts per class at the transition. The active totals count arrivals and HTTP
 dispatches after warm-up, including drain GETs, and outcomes observed through
 shutdown. A Visit that straddles the transition contributes to each period
-as its events occur. The profile also reports peak occupied participants and
+as its events occur. The final line also reports peak occupied participants and
 HTTP slots, peak pending Operations, total admitted attempts and cumulative
 unresolved Operations across the full run. `stop_reason` reports
 `profile_complete` for a scheduled drain, `unresolved_limit` for early drain, or
@@ -1347,6 +1348,40 @@ recovery POST and continue polling. Repeating a run with the same settings
 and seed reproduces its output. Faults and retry jitter leave the Eventgoer's
 random streams for decisions and think times independent.
 
+#### Progress output
+
+The CLI flushes the run directory at startup, preflight status, each workload
+phase transition, drain entry and one final outcome to stdout. Phase indexes
+start at 1 and include warm-up. Preflight uses index 0. `elapsed_ns` measures
+time since startup on the backend clock, which is virtual in scripted mode.
+Warnings and failure diagnostics go to stderr.
+
+`--progress-interval` accepts an explicit duration, defaults to `1s` and
+has a `100ms` minimum. Progress continues while Eventgoers wait, routes are
+disabled or HTTP slots are occupied. A late wake produces one update and
+starts a new interval. The interval is stored as `progress_interval_ns` in
+`settings.json` and leaves scripted decisions and dispatch timing unchanged.
+
+```text
+progress phase=active phase_index=2 elapsed_ns=7000000000 active_eventgoers=8 visits_ended=3 visits_interrupted=0 pending_operations=2 posts=16 gets=8 reservations=3 confirmed=2 abandonments=1 failures=0 missed=4 unresolved=0 stop_reason=profile_complete
+```
+
+Active Eventgoers include participants waiting between Visits. Ended Visits
+include interrupted Visits. POST and GET dispatch totals include preflight,
+warm-up, active phases and drain, and sum to the final `attempts` count.
+`unresolved` counts Operations whose delivery or Result remains uncertain.
+The final count matches the records saved to `recovery.jsonl`.
+
+`reservations` counts observed successful Reserve Results, including late
+Results. `confirmed` counts observed successful Confirm Results.
+`abandonments` counts a Visit once when it ends with an active unconfirmed
+hold, including when a Visit reaches a limit. The simulator uses the first
+Reserve POST and the Reservation Time Limit to bound the observed hold.
+An uncertain Confirm remains unresolved.
+`failures` counts operational failures such as invalid Results or exhausted
+observation budgets. Leaving, contention and a definitive Reservation Expiry
+are Visit outcomes. An output error stops the run and triggers recovery cleanup.
+
 #### Visit output
 
 `--help` lists available options. The CLI writes one plain-text outcome line
@@ -1359,8 +1394,6 @@ The `dispositions` field lists one entry per Operation in command order.
 the first POST never dispatched. `unresolved` marks an accepted or uncertain
 Operation without a usable Result. Other local stops use `stopped`.
 Retries and polls add attempts to the same Operation.
-The proposed experiment report counts Reservation Abandonment
-from the hold's disposition. [Reporting rules](#proposed-experiment-report)
 
 A completed simulation exits zero, including Visits that end by leaving or
 with a business failure. Invalid invocations and failed preflight write a
@@ -1371,10 +1404,9 @@ redacted copy of versioned settings with the run seed, process identifier,
 compiler and source revision. Validate weights, fixture access, deadlines,
 rates, bursts, slot count and total attempt ceiling before starting.
 
-On interruption, stop starting commands, bound the drain, cancel remaining
-attempts, join workers and flush recovery records. Flag interrupted visits
-and cleanup overruns. Count dropped optional traces and surface any failure
-to write required records or the final report.
+Planned signal handling stops new commands, bounds the drain, cancels
+remaining attempts, joins workers and flushes recovery records on interruption.
+
 
 ## Measurements
 

@@ -525,13 +525,14 @@ pub const Scheduler = struct {
     phase_starts: u64 = 0,
     stats: Stats = .{},
     stop_reason: StopReason = .profile_complete,
+    observer_error: ?anyerror = null,
 
     pub const Config = struct {
         capacity: u32,
         response_bytes: usize,
         model: enum { open, closed },
         phases: []const Phase,
-        phase_observer: ?PhaseObserver = null,
+        observer: ?*Observer = null,
         /// Optional final GET-only phase. Use phases.len for immediate shutdown.
         drain_index: ?usize = null,
         /// Borrowed counters shared across consecutive successful runs, including setup.
@@ -566,11 +567,14 @@ pub const Scheduler = struct {
         }
     };
 
-    pub const PhaseObserver = struct {
+    pub const Observer = struct {
         context: *anyopaque,
-        /// Observe the transition before the new phase delivers events or dispatches requests.
-        on_change: *const fn (*anyopaque, *const Scheduler) void,
+        interval_ns: u64,
+        next_at: Time,
+        on_event: *const fn (*anyopaque, *const Scheduler, Observation) anyerror!void,
     };
+
+    pub const Observation = union(enum) { phase, progress: Time };
 
     pub const Phase = struct {
         duration_ns: u64,
@@ -922,10 +926,11 @@ pub const Scheduler = struct {
             }
             s.phase_start = s.updated;
             s.phase_index += 1;
-            if (s.phase_index == s.config.phases.len) break;
-            if (s.config.phase_observer) |observer| {
-                observer.on_change(observer.context, s);
+            if (s.phase_index == s.config.phases.len) {
+                if (s.phase_index == s.config.drain_index) s.observe_phase();
+                break;
             }
+            s.observe_phase();
         }
         return false;
     }
@@ -995,7 +1000,48 @@ pub const Scheduler = struct {
         // Spend only the configured drain interval, starting at the early cutoff.
         s.phase_index = s.config.drain_index.?;
         s.phase_start = s.updated;
-        if (s.config.phase_observer) |observer| observer.on_change(observer.context, s);
+        s.observe_phase();
+    }
+
+    fn observe_phase(s: *Scheduler) void {
+        const observer = s.config.observer orelse return;
+        if (s.observer_error != null) return;
+        // A completion already collected by the caller must be delivered before returning.
+        observer.on_event(observer.context, s, .phase) catch |err| {
+            s.observer_error = err;
+        };
+    }
+
+    fn observe_progress(s: *const Scheduler, now: Time) !void {
+        const observer = s.config.observer orelse return;
+        if (now < observer.next_at) return;
+        assert(observer.interval_ns > 0);
+        observer.next_at = now +| observer.interval_ns;
+        try observer.on_event(observer.context, s, .{ .progress = now });
+    }
+
+    fn receive(s: *Scheduler, wake_at: Time) !?Completion {
+        const observer = s.config.observer orelse return s.backend.next(wake_at);
+        while (true) {
+            const done = try s.backend.next(@min(wake_at, observer.next_at));
+            if (done != null) return done;
+            const now = s.backend.now();
+            if (now >= wake_at or observer.next_at >= wake_at or s.backend.closed != null) {
+                return null;
+            }
+            // A progress-only wake leaves rate credit, timers and dispatch ordering untouched.
+            try s.observe_progress(now);
+        }
+    }
+
+    pub fn missed_at(s: *const Scheduler, now: Time) u64 {
+        if (s.config.model != .open or s.idle.first != null) return s.stats.missed;
+        if (s.phase_index == s.config.phases.len) return s.stats.missed;
+        assert(now >= s.phase_start);
+        const current = s.current_phase();
+        const elapsed: u64 = @intCast(@min(now - s.phase_start, current.duration_ns));
+        if (elapsed == 0) return s.stats.missed;
+        return s.stats.missed + (s.planned(elapsed - 1) -| s.phase_starts);
     }
 
     // Return queued writes before their owners replan. Wake timers early so a
@@ -1329,21 +1375,27 @@ pub const Scheduler = struct {
         errdefer s.abort();
         s.phase_start = s.backend.now();
         s.updated = s.phase_start;
+        s.observe_phase();
         s.check_workload();
+        if (s.observer_error) |err| return err;
         var same_time_turns: usize = 0;
         var wake_at = s.updated;
         var drain_started = false;
         while (true) {
             const previous = s.updated;
             for (0..batch) |_| {
-                const done = try s.backend.next(wake_at) orelse break;
+                const done = try s.receive(wake_at) orelse break;
                 if (!s.update(s.backend.now())) s.backend.close();
                 try s.complete(&done, scenario);
+                if (s.observer_error) |err| return err;
                 if (s.backend.closed != null) return s.shutdown(scenario);
                 wake_at = s.updated;
             }
             if (s.retired()) return;
-            if (!s.update(s.backend.now())) return s.shutdown(scenario);
+            const running = s.update(s.backend.now());
+            if (s.observer_error) |err| return err;
+            if (!running) return s.shutdown(scenario);
+            try s.observe_progress(s.updated);
             if (s.stop_reason == .attempt_limit) {
                 // Allow accepted attempts to complete without extending the drain cutoff.
                 if (s.stats.in_flight == 0) return s.shutdown(scenario);
@@ -1365,6 +1417,7 @@ pub const Scheduler = struct {
             }
             if (drain_started and s.stats.active == 0) return s.shutdown(scenario);
             try s.dispatch();
+            if (s.observer_error) |err| return err;
             wake_at = if (s.stop_reason == .attempt_limit) s.updated else s.next_wake();
 
             // Bound zero-delay feedback loops even on a frozen virtual clock.

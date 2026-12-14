@@ -132,6 +132,8 @@ pub const Visit = struct {
     dispositions: std.ArrayList(Disposition) = .empty,
     draining: bool = false,
     late_reserve_success: bool = false,
+    reservation_active_until: ?http.Time = null,
+    abandoned_reservation: bool = false,
     /// Owns recovery records when the caller supplies no run-level collection.
     unresolved: std.ArrayList(RecoveryRecord) = .empty,
     recovery_reason: ?RecoveryRecord.Reason = null,
@@ -426,17 +428,25 @@ pub const Visit = struct {
         now: http.Time,
         interrupted_post_at: ?http.Time,
         err: anyerror,
-    ) !void {
-        const pending = if (self.pending) |*value| value else return;
-        if (self.recovery_reason) |reason| return self.retain_unresolved(now, reason);
+    ) !bool {
+        const can_abandon = if (self.reservation_active_until) |until|
+            self.outcome == null and now < until
+        else
+            false;
+        const pending = if (self.pending) |*value| value else return can_abandon;
+        if (self.recovery_reason) |reason| {
+            try self.retain_unresolved(now, reason);
+            return false;
+        }
         var record = RecoveryRecord.interrupted(
             pending,
             self.options.credential_ref,
             now,
             interrupted_post_at,
             err,
-        ) orelse return;
+        ) orelse return can_abandon;
         try self.retain_recovery(&record);
+        return false;
     }
 
     fn begin(self: *Visit, now: http.Time) !void {
@@ -460,6 +470,8 @@ pub const Visit = struct {
         self.operations_finished = 0;
         self.dispositions.clearRetainingCapacity();
         self.late_reserve_success = false;
+        self.reservation_active_until = null;
+        self.abandoned_reservation = false;
         self.outcome = null;
         if (self.choose(&self.options.preferences.entry_weights).? == 1) {
             self.entry = .direct;
@@ -556,7 +568,8 @@ pub const Visit = struct {
                 try seat.validate_native_id(reservation_id);
                 const first_post_at = self.pending.?.first_post_at.?;
                 // A Result can establish creation even after the original hold window elapses.
-                self.late_reserve_success = now >= first_post_at +| self.timing.?.hold_ns;
+                self.reservation_active_until = first_post_at +| self.timing.?.hold_ns;
+                self.late_reserve_success = now >= self.reservation_active_until.?;
                 if (self.draining) return .{ .end = .shutdown };
                 // The numeric UUID survives reuse of the callback arena and response buffer.
                 self.command = .{ .confirm_seats = .{
@@ -731,6 +744,14 @@ pub const Visit = struct {
     fn finish(self: *Visit, outcome: Outcome, now: http.Time) Scheduler.Action {
         assert(self.pending == null);
         assert(self.outcome == null);
+        if (self.reservation_active_until) |until| {
+            const unknown_confirmation = self.command == .confirm_seats and
+                self.dispositions.getLast() == .unresolved;
+            const expired = outcome == .operation_failed and outcome.operation_failed ==
+                .reservation_expired;
+            self.abandoned_reservation = now < until and outcome != .confirmed and
+                !unknown_confirmation and !expired;
+        }
         self.outcome = outcome;
         if (!self.draining and self.options.repeat_visits and outcome != .shutdown) {
             if (!self.options.idle_between_visits) {
