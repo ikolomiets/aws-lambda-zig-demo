@@ -55,6 +55,9 @@ const usage =
     \\  --model closed|open          Closed population or open starts per second (default closed).
     \\  --capacity N                Participant records (default 1, maximum 10000).
     \\  --slots N                   Concurrent HTTP attempts (default 1, maximum 1024).
+    \\  --max-pending N             Positive pending Operation cap (default capacity).
+    \\  --max-unresolved N          Enter drain after N unresolved Operations (default 10).
+    \\  --max-attempts N            Positive HTTP attempt ceiling for the run (default 1000).
     \\  --warmup-phase SPEC         Run before all active phases (repeatable).
     \\  --phase SPEC                Run an active phase (repeatable).
     \\  SPEC is DURATION,DEMAND,POST_RATE,POST_BURST,GET_RATE,GET_BURST.
@@ -132,6 +135,9 @@ const Settings = struct {
     model: Model = .closed,
     capacity: u32 = 1,
     slots: u32 = 1,
+    pending_max: ?u32 = null,
+    unresolved_max: u64 = 10,
+    attempts_max: u64 = 1_000,
     warmup_phases: std.ArrayList(PhaseSpec) = .empty,
     active_phases: std.ArrayList(PhaseSpec) = .empty,
     drain_ns: u64 = 60 * ns_per_s,
@@ -189,6 +195,9 @@ const Option = enum {
     @"--model",
     @"--capacity",
     @"--slots",
+    @"--max-pending",
+    @"--max-unresolved",
+    @"--max-attempts",
     @"--warmup-phase",
     @"--phase",
     @"--drain",
@@ -383,6 +392,9 @@ fn apply_singleton(settings: *Settings, option: Option, value: []const u8) !void
             return error.InvalidModel,
         .@"--capacity" => settings.capacity = try decimal(u32, value),
         .@"--slots" => settings.slots = try decimal(u32, value),
+        .@"--max-pending" => settings.pending_max = try decimal(u32, value),
+        .@"--max-unresolved" => settings.unresolved_max = try decimal(u64, value),
+        .@"--max-attempts" => settings.attempts_max = try decimal(u64, value),
         .@"--entry-weights" => {
             settings.preferences.entry_weights = parse_weights(2, value) catch
                 return error.InvalidEntryWeights;
@@ -627,6 +639,8 @@ fn parse_ramp(text: []const u8) !Scheduler.Ramp {
 fn prepare_profile(arena: Allocator, settings: *const Settings) !Profile {
     if (settings.capacity == 0 or settings.capacity > capacity_max) return error.InvalidCapacity;
     if (settings.slots == 0 or settings.slots > slots_max) return error.InvalidSlotCount;
+    if (settings.pending_max == 0 or settings.unresolved_max == 0 or settings.attempts_max == 0)
+        return error.InvalidWorkloadLimits;
     _ = std.math.add(u64, settings.user_id_offset, settings.capacity - 1) catch
         return error.UserIdRangeOverflow;
 
@@ -669,8 +683,7 @@ fn prepare_profile(arena: Allocator, settings: *const Settings) !Profile {
         .phases = phases,
         .drain_index = count,
         .warmup_count = warmup.len,
-        .operation_count_max = std.math.cast(u32, @max(1, post_count_max)) orelse
-            return error.PostBudgetTooLarge,
+        .operation_count_max = std.math.cast(u32, @min(post_count_max, settings.attempts_max)) orelse return error.PostBudgetTooLarge,
     };
 }
 
@@ -729,12 +742,18 @@ fn run_scripted(
         .warmup_inventory = inventory,
         .stdout = stdout,
     };
+    var workload: Scheduler.Workload = .{
+        .pending_max = settings.pending_max orelse settings.capacity,
+        .unresolved_max = settings.unresolved_max,
+        .attempts_max = settings.attempts_max,
+    };
     var scheduler = try Scheduler.init(allocator, &backend, &.{
         .capacity = settings.capacity,
         .response_bytes = operation.output_size_max,
         .model = settings.model,
         .phases = profile.phases,
         .drain_index = profile.drain_index,
+        .workload = &workload,
         .phase_observer = if (profile.warmup_count > 0)
             .{ .context = &report, .on_change = Report.phase_changed }
         else
@@ -746,8 +765,16 @@ fn run_scripted(
     const totals = report.totals(&scheduler);
     assert(totals.outcomes == totals.arrivals);
     try totals.since(&report.warmup).write(stdout, "active");
-    try stdout.print("profile peak_participants={d} peak_slots={d}\n", .{
-        scheduler.stats.peak_active, scheduler.stats.peak_in_flight,
+    assert(totals.posts + totals.gets == workload.attempts);
+    assert(recovery_records.items.len == workload.unresolved);
+    try stdout.print("profile peak_participants={d} peak_slots={d} peak_pending={d}" ++
+        " attempts={d} unresolved={d} stop_reason={s}\n", .{
+        scheduler.stats.peak_active,
+        scheduler.stats.peak_in_flight,
+        workload.peak_pending,
+        workload.attempts,
+        workload.unresolved,
+        @tagName(scheduler.stop_reason),
     });
 }
 
@@ -789,11 +816,13 @@ const Report = struct {
     confirmed: u64 = 0,
     warmup: Totals = .{},
     warmup_pending: bool = false,
+    warmup_captured: bool = false,
 
     fn phase_changed(context: *anyopaque, scheduler: *const Scheduler) void {
         const self: *Report = @ptrCast(@alignCast(context));
-        if (scheduler.phase_index != self.warmup_count) return;
+        if (scheduler.phase_index < self.warmup_count or self.warmup_captured) return;
         self.warmup = self.totals(scheduler);
+        self.warmup_captured = true;
         self.warmup_pending = true;
         const inventory = self.peer.inventory(scheduler.phase_start);
         for (self.peer.options.events, inventory, self.warmup_inventory) |*event, *available, *saved| {

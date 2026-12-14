@@ -354,6 +354,17 @@ test "invalid profiles fail before writing results" {
         .{ .arguments = &.{ "--slots", "0" }, .err = error.InvalidSlotCount },
         .{ .arguments = &.{ "--slots", "1025" }, .err = error.InvalidSlotCount },
         .{ .arguments = &.{ "--slots", "1", "--slots", "2" }, .err = error.DuplicateOption },
+        .{ .arguments = &.{ "--max-pending", "0" }, .err = error.InvalidWorkloadLimits },
+        .{ .arguments = &.{ "--max-unresolved", "0" }, .err = error.InvalidWorkloadLimits },
+        .{ .arguments = &.{ "--max-attempts", "0" }, .err = error.InvalidWorkloadLimits },
+        .{
+            .arguments = &.{ "--max-attempts", "18446744073709551616" },
+            .err = error.InvalidNumber,
+        },
+        .{
+            .arguments = &.{ "--max-pending", "1", "--max-pending", "2" },
+            .err = error.DuplicateOption,
+        },
         .{ .arguments = &.{ "--phase", "1s,1,2,3,4" }, .err = error.InvalidPhase },
         .{ .arguments = &.{ "--phase", "1s,1,2,3,4,5,6" }, .err = error.InvalidPhase },
         .{ .arguments = &.{ "--phase", "0s,1,2,3,4,5" }, .err = error.InvalidPhase },
@@ -383,7 +394,7 @@ test "invalid profiles fail before writing results" {
             .err = error.UserIdRangeOverflow,
         },
         .{
-            .arguments = &.{ "--phase", "1s,1,4294967295,1,0,1" },
+            .arguments = &.{ "--phase", "1s,1,4294967295,1,0,1", "--max-attempts", "4294967296" },
             .err = error.PostBudgetTooLarge,
         },
     };
@@ -413,6 +424,9 @@ test "help lists the scripted interface" {
         "--model closed|open",
         "--capacity",
         "--slots",
+        "--max-pending",
+        "--max-unresolved",
+        "--max-attempts",
         "--warmup-phase",
         "--phase",
         "--drain DURATION",
@@ -737,4 +751,84 @@ test "drain applies the GET burst to queued polls and respects the refill rate" 
     try contains(result, "posts=2 gets=1 outcomes=2");
     try contains(result, "dispositions=success");
     try contains(result, "dispositions=unresolved");
+}
+
+test "pending cap gives waiting Eventgoers FIFO turns while GETs complete" {
+    var buffer: [4096]u8 = undefined;
+    const args = [_][]const u8{
+        "--capacity",         "3",                 "--slots",         "8",    "--max-pending", "1",
+        "--phase",            "1s,3,50,20,50,100", "--entry-weights", "0,1",  "--http-delay",  "10ms",
+        "--completion-delay", "1ns",               "--poll-interval", "10ms", "--max-steps",   "2",
+        "--browse-delay",     "0ns",               "--idle-delay",    "1s",
+    };
+    const result = try output(&args, &buffer);
+    try contains(result, "posts=6 gets=6 outcomes=3");
+    try contains(result, "peak_pending=1 attempts=12 unresolved=0 stop_reason=profile_complete");
+
+    // The second queued Visitor gets a turn before the first Visitor's next command.
+    const limited = try output(&(args ++ .{ "--max-attempts", "4" }), &buffer);
+    for ([_][]const u8{ "user_id=0 ", "user_id=1 ", "user_id=2 " }, 0..) |marker, id| {
+        const start = std.mem.indexOf(u8, limited, marker) orelse return error.MissingVisitor;
+        const tail = limited[start..];
+        const line = tail[0 .. std.mem.indexOfScalar(u8, tail, '\n') orelse tail.len];
+        const expected = if (id < 2) "operations=1 posts=1 gets=1" else "operations=0 posts=0 gets=0";
+        try contains(line, expected);
+    }
+}
+
+test "unresolved limit stops new POSTs but counts later unresolved dispositions" {
+    var buffer: [4096]u8 = undefined;
+    const result = try output(&.{
+        "--capacity",      "3",              "--slots",            "8",   "--max-unresolved", "1",
+        "--phase",         "5s,3,10,20,1,1", "--entry-weights",    "0,1", "--max-gets",       "1",
+        "--poll-interval", "10ms",           "--completion-delay", "2s",  "--idle-delay",     "10ms",
+    }, &buffer);
+    try contains(result, "posts=3 gets=3 outcomes=3");
+    try contains(result, "attempts=6 unresolved=3 stop_reason=unresolved_limit");
+}
+
+test "pending wait preserves the Visit deadline without starting an Operation" {
+    var buffer: [4096]u8 = undefined;
+    const result = try output(&.{
+        "--capacity",   "3",                    "--slots",         "8",    "--max-pending",      "1",
+        "--phase",      "400ms,3,50,20,50,100", "--entry-weights", "0,1",  "--completion-delay", "1ns",
+        "--http-delay", "100ms",                "--poll-interval", "10ms", "--visit-timeout",    "30ms",
+    }, &buffer);
+    try contains(result, "posts=1 gets=1 outcomes=3");
+    try contains(result, "peak_pending=1 attempts=2 unresolved=0");
+    try contains(result, "outcome=visit_timeout user_id=1 ");
+    try contains(result, "outcome=visit_timeout user_id=2 ");
+    try testing.expectEqual(2, std.mem.count(u8, result, "operations=0 posts=0 gets=0"));
+}
+
+test "attempt limit spans warm-up and drain and collects the final GET" {
+    var buffer: [4096]u8 = undefined;
+    const result = try output(&.{
+        "--slots",         "8",                 "--max-attempts",     "2",
+        "--warmup-phase",  "100ms,1,10,20,0,1", "--phase",            "200ms,1,10,20,0,1",
+        "--entry-weights", "0,1",               "--completion-delay", "1ns",
+        "--poll-interval", "20ms",              "--http-delay",       "10ms",
+    }, &buffer);
+    try contains(result, "warmup arrivals=1 missed=0 posts=1 gets=0");
+    try contains(result, "active arrivals=0 missed=0 posts=0 gets=1 outcomes=1");
+    try contains(result, "dispositions=success");
+    try contains(result, "attempts=2 unresolved=0 stop_reason=attempt_limit");
+}
+
+test "attempt ceiling counts a throttled retry and cuts off a stalled POST" {
+    var buffer: [4096]u8 = undefined;
+    const retry = try output(&.{
+        "--max-attempts", "2",   "--fault", "throttle-post:1", "--entry-weights", "0,1",
+        "--browse-delay", "0ns",
+    }, &buffer);
+    try contains(retry, "operations=1 posts=2 gets=0");
+    try contains(retry, "dispositions=success");
+    try contains(retry, "peak_pending=1 attempts=2 unresolved=0 stop_reason=attempt_limit");
+
+    const stalled = try output(&.{
+        "--max-attempts", "1", "--http-delay", "2s", "--drain", "1s",
+    }, &buffer);
+    try contains(stalled, "operations=1 posts=1 gets=0");
+    try contains(stalled, "dispositions=unresolved");
+    try contains(stalled, "peak_pending=1 attempts=1 unresolved=1 stop_reason=attempt_limit");
 }

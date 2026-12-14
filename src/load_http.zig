@@ -511,6 +511,7 @@ pub const Scheduler = struct {
     config: Config,
     participants: []Participant,
     idle: Queue = .{},
+    pending_waiters: Queue = .{},
     heap: []usize,
     timers: usize = 0,
     flights: []Flight,
@@ -523,6 +524,7 @@ pub const Scheduler = struct {
     arrival_credit: u128 = token,
     phase_starts: u64 = 0,
     stats: Stats = .{},
+    stop_reason: StopReason = .profile_complete,
 
     pub const Config = struct {
         capacity: u32,
@@ -532,6 +534,32 @@ pub const Scheduler = struct {
         phase_observer: ?PhaseObserver = null,
         /// Optional final GET-only phase. Use phases.len for immediate shutdown.
         drain_index: ?usize = null,
+        /// Borrowed counters shared across consecutive successful runs, including setup.
+        workload: ?*Workload = null,
+    };
+
+    pub const StopReason = enum { profile_complete, unresolved_limit, attempt_limit };
+
+    pub const Workload = struct {
+        pending_max: u32,
+        unresolved_max: u64,
+        attempts_max: u64,
+        pending: u32 = 0,
+        peak_pending: u32 = 0,
+        unresolved: u64 = 0,
+        attempts: u64 = 0,
+
+        pub fn start_operation(workload: *Workload) void {
+            assert(workload.pending < workload.pending_max);
+            workload.pending += 1;
+            workload.peak_pending = @max(workload.peak_pending, workload.pending);
+        }
+
+        pub fn finish_operation(workload: *Workload, unresolved: bool) void {
+            assert(workload.pending > 0);
+            workload.pending -= 1;
+            workload.unresolved += @intFromBool(unresolved);
+        }
     };
 
     pub const PhaseObserver = struct {
@@ -599,6 +627,8 @@ pub const Scheduler = struct {
 
     pub const Action = union(enum) {
         wake_at: Time,
+        /// Retry admission in FIFO order, or recheck the decision at this deadline.
+        wait_pending: Time,
         request: struct {
             route: usize,
             attempt: Attempt,
@@ -621,11 +651,14 @@ pub const Scheduler = struct {
         due: Time,
         phase_index: usize,
         draining: bool = false,
+        workload: ?*Workload = null,
+        wait_for_pending: bool = false,
         kind: Kind,
 
         pub const Kind = union(enum) {
             arrival,
             timer,
+            pending_ready,
             expired: usize,
             completion: struct {
                 route: usize,
@@ -669,7 +702,7 @@ pub const Scheduler = struct {
         stats: RouteStats = .{},
     };
     const Participant = struct {
-        state: enum { idle, timer, ready, running, stopped } = .idle,
+        state: enum { idle, timer, pending_wait, ready, running, stopped } = .idle,
         prev: ?usize = null,
         next: ?usize = null,
         due: Time = undefined,
@@ -711,6 +744,13 @@ pub const Scheduler = struct {
     /// The backend, profile slices and observer context must outlive the scheduler.
     pub fn init(allocator: std.mem.Allocator, backend: *Backend, config: *const Config) !Scheduler {
         if (config.capacity == 0 or config.phases.len == 0) return error.InvalidProfile;
+        if (config.workload) |workload| {
+            if (config.drain_index == null) return error.InvalidProfile;
+            if (workload.pending_max == 0 or workload.unresolved_max == 0 or
+                workload.attempts_max == 0) return error.InvalidWorkloadLimits;
+            assert(workload.pending == 0);
+            assert(workload.attempts <= workload.attempts_max);
+        }
         if (config.drain_index) |index| {
             if (index == 0 or index > config.phases.len) return error.InvalidProfile;
             if (index < config.phases.len) {
@@ -925,11 +965,27 @@ pub const Scheduler = struct {
             s.stats.active += 1;
             s.stats.peak_active = @max(s.stats.peak_active, s.stats.active);
             try s.deliver(id, .arrival, scenario);
+            if (s.draining()) break;
         }
     }
 
     fn draining(s: *const Scheduler) bool {
         return s.phase_index >= (s.config.drain_index orelse return false);
+    }
+
+    fn check_workload(s: *Scheduler) void {
+        const workload = s.config.workload orelse return;
+        if (workload.attempts == workload.attempts_max) {
+            s.stop_reason = .attempt_limit;
+        } else if (!s.draining() and workload.unresolved >= workload.unresolved_max) {
+            s.stop_reason = .unresolved_limit;
+        }
+        if (s.stop_reason == .profile_complete or s.draining()) return;
+
+        // Spend only the configured drain interval, starting at the early cutoff.
+        s.phase_index = s.config.drain_index.?;
+        s.phase_start = s.updated;
+        if (s.config.phase_observer) |observer| observer.on_change(observer.context, s);
     }
 
     // Return queued writes before their owners replan. Wake timers early so a
@@ -948,6 +1004,10 @@ pub const Scheduler = struct {
                     s.disarm(id);
                     try s.deliver(id, .timer, scenario);
                 },
+                .pending_wait => {
+                    s.dequeue_waiter(id);
+                    try s.deliver(id, .timer, scenario);
+                },
                 .idle, .running, .stopped => {},
             }
         }
@@ -955,16 +1015,24 @@ pub const Scheduler = struct {
 
     fn deliver(s: *Scheduler, id: usize, kind: Event.Kind, scenario: anytype) !void {
         const p = &s.participants[id];
+        const wait_for_pending = if (s.config.workload) |workload|
+            workload.pending == workload.pending_max or
+                (kind != .pending_ready and s.pending_waiters.first != null)
+        else
+            false;
         const event: Event = .{
             .id = id,
             .now = s.updated,
             .due = p.due,
             .phase_index = @min(s.phase_index, s.config.phases.len - 1),
             .draining = s.draining(),
+            .workload = s.config.workload,
+            .wait_for_pending = wait_for_pending,
             .kind = kind,
         };
         const action: Action = try scenario.step(&event);
         if (s.backend.closed != null) return;
+        s.check_workload();
         switch (action) {
             .stop, .finish => {
                 s.stats.active -= 1;
@@ -975,6 +1043,14 @@ pub const Scheduler = struct {
                 p.state = .timer;
                 p.due = time;
                 s.arm(id, time);
+            },
+            .wait_pending => |deadline| {
+                assert(wait_for_pending);
+                assert(!event.draining);
+                assert(deadline > s.updated);
+                p.state = .pending_wait;
+                s.pending_waiters.push(s.participants, id);
+                s.arm(id, deadline);
             },
             .request => |request| {
                 if (event.draining and request.attempt.method != .GET)
@@ -1009,21 +1085,47 @@ pub const Scheduler = struct {
         s.disarm(id);
     }
 
+    fn dequeue_waiter(s: *Scheduler, id: usize) void {
+        assert(s.participants[id].state == .pending_wait);
+        s.pending_waiters.remove(s.participants, id);
+        s.disarm(id);
+    }
+
     fn wake(s: *Scheduler, scenario: anytype) !void {
         for (0..batch) |_| {
             if (s.timers == 0) break;
             const id = s.heap[0];
             const p = &s.participants[id];
             if (p.alarm > s.updated) break;
-            if (p.state == .ready) {
-                s.dequeue(id);
-                s.routes[p.route].stats.expired += 1;
-                try s.deliver(id, .{ .expired = p.route }, scenario);
-            } else {
-                assert(p.state == .timer);
-                s.disarm(id);
-                try s.deliver(id, .timer, scenario);
+            switch (p.state) {
+                .ready => {
+                    s.dequeue(id);
+                    s.routes[p.route].stats.expired += 1;
+                    try s.deliver(id, .{ .expired = p.route }, scenario);
+                },
+                .timer => {
+                    s.disarm(id);
+                    try s.deliver(id, .timer, scenario);
+                },
+                .pending_wait => {
+                    s.dequeue_waiter(id);
+                    try s.deliver(id, .timer, scenario);
+                },
+                else => unreachable,
             }
+        }
+    }
+
+    fn wake_pending(s: *Scheduler, scenario: anytype) !void {
+        const workload = s.config.workload orelse return;
+        for (0..batch) |_| {
+            if (workload.pending == workload.pending_max) break;
+            const id = s.pending_waiters.first orelse break;
+            // The timer batch can leave expired waiters for the next turn.
+            if (s.participants[id].alarm <= s.updated) break;
+            s.dequeue_waiter(id);
+            try s.deliver(id, .pending_ready, scenario);
+            if (s.draining()) break;
         }
     }
 
@@ -1045,6 +1147,7 @@ pub const Scheduler = struct {
     }
 
     fn dispatch(s: *Scheduler) !void {
+        assert(s.stop_reason != .attempt_limit);
         var submitted: usize = 0;
         for (s.flights, 0..) |*flight, index| {
             if (submitted == batch) break;
@@ -1086,6 +1189,15 @@ pub const Scheduler = struct {
             s.stats.in_flight += 1;
             s.stats.peak_in_flight = @max(s.stats.peak_in_flight, s.stats.in_flight);
             submitted += 1;
+            if (s.config.workload) |workload| {
+                // Only a successful admission spends the shared budget.
+                assert(workload.attempts < workload.attempts_max);
+                workload.attempts += 1;
+                if (workload.attempts == workload.attempts_max) {
+                    s.check_workload();
+                    break;
+                }
+            }
         }
     }
 
@@ -1093,6 +1205,10 @@ pub const Scheduler = struct {
         const current = s.current_phase();
         const duration = current.duration_ns;
         var next = s.next_arrival();
+        if (s.pending_waiters.first != null) {
+            const workload = s.config.workload.?;
+            if (workload.pending < workload.pending_max) return s.updated;
+        }
         if (s.timers > 0) next = @min(next, s.participants[s.heap[0]].alarm);
         if (s.stats.in_flight == s.flights.len) return next;
         for (s.routes, current.routes) |route, budget| {
@@ -1150,6 +1266,7 @@ pub const Scheduler = struct {
                     s.routes[p.route].stats.unsent_at_shutdown += 1;
                 },
                 .timer => s.disarm(id),
+                .pending_wait => s.dequeue_waiter(id),
                 .running => {},
             }
             try s.deliver(id, .shutdown, scenario);
@@ -1158,6 +1275,8 @@ pub const Scheduler = struct {
         }
         assert(s.stats.active == 0);
         assert(s.timers == 0);
+        assert(s.pending_waiters.first == null);
+        if (s.config.workload) |workload| assert(workload.pending == 0);
     }
 
     // Even after a scenario or I/O error, join workers before returning
@@ -1189,6 +1308,7 @@ pub const Scheduler = struct {
         errdefer s.abort();
         s.phase_start = s.backend.now();
         s.updated = s.phase_start;
+        s.check_workload();
         var same_time_turns: usize = 0;
         var wake_at = s.updated;
         var drain_started = false;
@@ -1202,6 +1322,12 @@ pub const Scheduler = struct {
                 wake_at = s.updated;
             }
             if (!s.update(s.backend.now())) return s.shutdown(scenario);
+            if (s.stop_reason == .attempt_limit) {
+                // Allow accepted attempts to complete without extending the drain cutoff.
+                if (s.stats.in_flight == 0) return s.shutdown(scenario);
+                wake_at = s.phase_start + s.current_phase().duration_ns;
+                continue;
+            }
             if (s.draining()) {
                 if (!drain_started) try s.begin_drain(scenario);
                 drain_started = true;
@@ -1209,9 +1335,14 @@ pub const Scheduler = struct {
                 try s.admit(scenario);
             }
             try s.wake(scenario);
+            if (!s.draining()) try s.wake_pending(scenario);
+            if (s.draining() and !drain_started) {
+                wake_at = s.updated;
+                continue;
+            }
             if (drain_started and s.stats.active == 0) return s.shutdown(scenario);
             try s.dispatch();
-            wake_at = s.next_wake();
+            wake_at = if (s.stop_reason == .attempt_limit) s.updated else s.next_wake();
 
             // Bound zero-delay feedback loops even on a frozen virtual clock.
             same_time_turns = if (s.updated == previous) same_time_turns + 1 else 0;

@@ -269,12 +269,17 @@ pub const Visit = struct {
         if (self.phase == .ready) {
             assert(self.pending == null);
             if (self.draining or event.kind == .shutdown) return self.finish(.shutdown, event.now);
-            assert(event.kind == .arrival or event.kind == .timer);
+            assert(event.kind == .arrival or event.kind == .timer or event.kind == .pending_ready);
             if (self.visit_limit(event.now)) |limit| return self.finish(limit, event.now);
+            var deadline = self.visit_deadline();
             if (self.sale_cutoff()) |cutoff| {
                 if (event.now >= cutoff) return self.finish(.outside_sale_window, event.now);
+                deadline = @min(deadline, cutoff);
             }
+            // The command and its random decisions already belong to this Visit.
+            if (event.wait_for_pending) return .{ .wait_pending = deadline };
             self.pending = try self.start_operation(event.now);
+            if (event.workload) |workload| workload.start_operation();
             self.phase = .awaiting_result;
         }
         const decision = try self.pending.?.advance(
@@ -295,14 +300,15 @@ pub const Visit = struct {
             assert(!self.pending.?.publication_uncertain);
             assert(!self.pending.?.acceptance_observed);
         }
-        return self.finish_operation(&decision, event.now);
+        return self.finish_operation(&decision, event);
     }
 
     fn finish_operation(
         self: *Visit,
         decision: *const PendingOperation.Decision,
-        now: http.Time,
+        event: *const Scheduler.Event,
     ) !Scheduler.Action {
+        const now = event.now;
         // Completion, queue expiry and shutdown return the attempt bytes before this callback.
         assert(self.operations_finished < self.options.visit_policy.steps_max);
         const disposition: Disposition = switch (decision.*) {
@@ -331,6 +337,10 @@ pub const Visit = struct {
         };
         self.pending.?.deinit();
         self.pending = null;
+        if (event.workload) |workload| {
+            workload.finish_operation(self.dispositions.items[self.operations_finished - 1] ==
+                .unresolved);
+        }
         if (next == .end) return self.finish(next.end, now);
 
         // A completion at shutdown must not start another Operation.

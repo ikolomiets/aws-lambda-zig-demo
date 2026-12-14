@@ -22,7 +22,7 @@ runs configurable open and closed workloads offline.
 | [Scheduler](#running-a-profile) | Drive open or closed workloads with timers, per-route rates and bursts, and [timed load profiles](#dynamic-load). |
 | [Operations API lifecycle](#operations-api-lifecycle) | Submit, validate and poll an Operation at a fixed interval with optional jitter. Back off on transient failures and support bounded recovery after an uncertain POST. |
 | [Seat Reservation Visit](../src/seat_simulator.zig) | Choose an allowlisted Seat Event, Party Size and Seat Class, then decide whether to refresh Seat Availability, reserve seats, confirm a Seat Reservation or leave. Use exact-request scripts or shared virtual inventory, with [query-first Reserve recovery](#reservation-specific-recovery-deadline). |
-| [Seat simulator CLI](#run-settings-and-shutdown) | Run [phased open or closed workloads](#workload-profile) with warm-up, a scheduled GET-only drain, configurable Eventgoer decisions, shared inventory, Operation policy and deterministic [scripted faults](#reproduce-a-lost-reserve-reply). |
+| [Seat simulator CLI](#run-settings-and-shutdown) | Run [phased open or closed workloads](#workload-profile) with warm-up, workload limits, GET-only drain, configurable Eventgoer decisions, shared inventory, Operation policy and deterministic [scripted faults](#reproduce-a-lost-reserve-reply). |
 | [Timings and counters](#built-in-timings-and-counters) | Track admission delay, HTTP latency, queue depth, slot use, completions and failures. |
 | [Tests](#validation) | Exercise scripted Operation lifecycles and loopback HTTP and HTTPS. A virtual-time test drives 10,000 participants through seven slots with one GET each. |
 
@@ -33,11 +33,10 @@ The following work extends the scripted visits to a measurable workload.
 | Order | Component | Work remaining |
 |---|---|---|
 | 1 | [Seat Reservation scenario](#proposed-seat-reservation-scenario) | Manage live credentials. |
-| 2 | [Workload controls](#size-the-workload-first) | Limit pending and unresolved Operations and enforce a total request budget that includes retries, polls and drain. |
-| 3 | [Statistical reporting](#proposed-experiment-report) | Produce per-Eventgoer summaries, histograms, percentiles, confirmation rates and business outcomes by command and Visit. |
-| 4 | [Simulator CLI](#run-settings-and-shutdown) | Preflight fixtures, run live workloads, drain on interruption and write reports and recovery records. |
-| 5 | [Progressive polling](#compare-two-policies) | Vary the delay after healthy pending responses and compare query traffic, observation latency and confirmation rates against fixed polling. |
-| 6 | [Integration and benchmarking](#proposed-experiments) | Exercise complete visits at scale, calibrate against local HTTPS and measure live capacity for a stated host, request mix and rate. |
+| 2 | [Statistical reporting](#proposed-experiment-report) | Produce per-Eventgoer summaries, histograms, percentiles, confirmation rates and business outcomes by command and Visit. |
+| 3 | [Simulator CLI](#run-settings-and-shutdown) | Preflight fixtures, run live workloads, drain on interruption and write reports and recovery records. |
+| 4 | [Progressive polling](#compare-two-policies) | Vary the delay after healthy pending responses and compare query traffic, observation latency and confirmation rates against fixed polling. |
+| 5 | [Integration and benchmarking](#proposed-experiments) | Exercise complete visits at scale, calibrate against local HTTPS and measure live capacity for a stated host, request mix and rate. |
 
 [Adaptive load control](#applying-the-profile) remains an optional experiment.
 
@@ -1011,8 +1010,8 @@ set explicit higher offered rates and a finite request budget.
 Limit pending Operations separately from slots and route rates. At the
 pending limit defer new Operations so recovery and polling can continue.
 Stop admitting new work at a cumulative unresolved limit. Otherwise local
-timeouts can hide an increasing server backlog. These admission rules
-belong in the proposed scenario.
+timeouts can hide an increasing server backlog. Configure these controls in the
+[workload profile](#workload-profile).
 
 Budget participant records, retained inputs and per-slot buffers separately.
 For 10,000 users, 512 bytes of control state each would take about 4.9 MiB.
@@ -1146,6 +1145,17 @@ through 1,024. Both default to 1. Response buffers are allocated per slot.
 Synthetic user IDs run from `--user-id-offset` through that offset plus capacity
 minus one and must fit in an unsigned 64-bit integer.
 
+| Option | Limit |
+| --- | --- |
+| `--max-pending N` | Hold at most `N` pending logical Operations, including Operations waiting to send their first POST. Defaults to participant capacity. An Operation holds one place through polling, retries and recovery, and releases it at disposition. |
+| `--max-unresolved N` | Enter GET-only drain after `N` cumulative unresolved dispositions. Defaults to 10. Subsequent unresolved dispositions still count. |
+| `--max-attempts N` | Allow at most `N` HTTP attempts across warm-up, the active phases and drain. Defaults to 1,000. Every backend admission counts, including throttled attempts, retries, recovery and polls. Expired or dropped requests that never reach backend admission cost zero attempts. |
+
+Each limit takes a positive integer. When pending capacity is full, new commands
+wait in arrival order, with at most one waiting command per participant. They
+keep the chosen command, Visit deadline and any sale cutoff. Polls and
+eligible recovery continue using their existing pending capacity.
+
 Repeat `--phase DURATION,DEMAND,POST_RATE,POST_BURST,GET_RATE,GET_BURST` to
 run successive active phases. `--warmup-phase` uses the same format and runs
 before every active phase, with each group in argument order. A run supports
@@ -1167,13 +1177,20 @@ after its backoff and a queued Reserve recovery. A Reserve that succeeds
 during drain starts no Confirm. At cutoff the scheduler cancels outstanding
 attempts and collects their completions before releasing request storage.
 
+Reaching `--max-unresolved` during warm-up or an active phase starts the same
+drain immediately. Reaching `--max-attempts` stops dispatch, including GETs.
+Already accepted attempts can finish within the configured drain interval, or
+within the time left if drain has already started. Operations still awaiting a
+definitive response at shutdown are reported as unresolved.
+
 Durations are positive and take `ns`, `us`, `ms` or `s`. The total duration must
 fit in unsigned 64-bit nanoseconds and keep the profile within the virtual
 timestamp range. Demand and POST and GET rates are whole numbers or linear
 `START..END` ramps. Closed demand is capped at participant capacity. Open demand
 is capped at one arrival per nanosecond. A zero route rate pauses dispatch.
-Bursts are positive. The initial POST burst plus the integrated POST rates must
-fit in an unsigned 32-bit count for the scripted Operation store.
+Bursts are positive. The scripted Operation store is bounded by the smaller of
+the initial POST burst plus integrated POST rates and `--max-attempts`. That
+bound must fit in an unsigned 32-bit count.
 
 Run a closed ramp followed by a constant population with separate POST and GET
 budgets.
@@ -1200,7 +1217,10 @@ counts per class at the transition. The active totals count arrivals and HTTP
 dispatches after warm-up, including drain GETs, and outcomes observed through
 shutdown. A Visit that straddles the transition contributes to each period
 as its events occur. The profile also reports peak occupied participants and
-peak occupied HTTP slots across the full run.
+HTTP slots, peak pending Operations, total admitted attempts and cumulative
+unresolved Operations across the full run. `stop_reason` reports
+`profile_complete` for a scheduled drain, `unresolved_limit` for early drain, or
+`attempt_limit` when the HTTP ceiling stops dispatch.
 
 #### Operation policy
 
@@ -1277,8 +1297,6 @@ redacted copy of versioned settings with the run seed, process identifier,
 compiler and source revision. Validate weights, fixture access, deadlines,
 rates, bursts, slot count and total attempt ceiling before starting.
 
-Drain to a fixed cutoff. Include retries, polling and drain in the ceiling.
-Reserve part of it for drain or count unresolved work at exhaustion.
 On interruption, stop starting commands, bound the drain, cancel remaining
 attempts, join workers and flush recovery records. Flag interrupted visits
 and cleanup overruns. Count dropped optional traces and surface any failure
@@ -1326,7 +1344,9 @@ scheduled  = completed + expired + unsent_at_shutdown
 `scheduled` counts queue entries, including requeues. `completed` includes
 transport failures. A completed HTTP attempt can still describe a pending
 Operation. For example, a `200` response carrying `insufficient_seats` counts
-as a complete HTTP response and a failed reservation.
+as a complete HTTP response and a failed reservation. The workload's `attempts`
+counter equals the sum of dispatched POSTs and GETs across warm-up and active
+totals. The `unresolved` counter counts logical Operations at disposition.
 
 ### Proposed experiment report
 

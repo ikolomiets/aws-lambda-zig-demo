@@ -632,3 +632,59 @@ test "empty drain closes at the scheduled boundary" {
     try Scenario.check(&s, &.{});
     try t.expectEqual(10, b.closed.?);
 }
+
+test "attempt budget carries across runs and excludes expired and dropped requests" {
+    var workload: Scheduler.Workload = .{ .pending_max = 4, .unresolved_max = 1, .attempts_max = 2 };
+    var config: Scheduler.Config = .{
+        .capacity = 1,
+        .response_bytes = 2,
+        .model = .closed,
+        .drain_index = 1,
+        .phases = &.{ phase(10, 1, &.{limit(1, 4)}), phase(100, 0, &.{limit(1, 4)}) },
+        .workload = &workload,
+    };
+    {
+        var b = try http.Backend.scripted(t.allocator, 8, &.{reply(get, 2)});
+        defer b.deinit();
+        var s = try Scheduler.init(t.allocator, &b, &config);
+        defer s.deinit();
+        try Scenario.check(&s, &.{
+            .{ .id = 0, .at = 0, .kind = .arrival, .action = send_attempt(0, get, 50) },
+            .{ .id = 0, .at = 2, .kind = .completion, .route = 0, .dispatched = 0 },
+        });
+        try t.expectEqual(1, workload.attempts);
+        try t.expectEqual(.profile_complete, s.stop_reason);
+    }
+    config.capacity = 4;
+    config.phases = &.{ phase(10, 4, &.{limit(1, 4)}), phase(100, 0, &.{limit(1, 4)}) };
+    {
+        var b = try http.Backend.scripted(t.allocator, 8, &.{reply(get, 7)});
+        defer b.deinit();
+        var s = try Scheduler.init(t.allocator, &b, &config);
+        defer s.deinit();
+        try Scenario.check(&s, &.{
+            .{ .id = 0, .at = 0, .kind = .arrival, .action = send_attempt(0, get, 0) },
+            .{ .id = 1, .at = 0, .kind = .arrival, .action = send_attempt(0, get, 50) },
+            .{ .id = 2, .at = 0, .kind = .arrival, .action = send_attempt(0, get, 50) },
+            .{ .id = 3, .at = 0, .kind = .arrival, .action = send_attempt(0, post, 50) },
+            .{ .id = 0, .at = 0, .kind = .expired, .route = 0 },
+            .{ .id = 1, .at = 7, .kind = .completion, .route = 0, .dispatched = 0, .phase_index = 1 },
+            .{ .id = 2, .at = 7, .kind = .shutdown, .phase_index = 1 },
+            .{ .id = 3, .at = 7, .kind = .shutdown, .phase_index = 1 },
+        });
+        try t.expectEqual(2, workload.attempts);
+        try t.expectEqual(1, s.routes[0].stats.dispatched);
+        try t.expectEqual(1, s.routes[0].stats.expired);
+        try t.expectEqual(2, s.routes[0].stats.unsent_at_shutdown);
+        try t.expectEqual(.attempt_limit, s.stop_reason);
+    }
+    {
+        var b = try http.Backend.scripted(t.allocator, 8, &.{});
+        defer b.deinit();
+        var s = try Scheduler.init(t.allocator, &b, &config);
+        defer s.deinit();
+        try Scenario.check(&s, &.{});
+        try t.expectEqual(2, workload.attempts);
+        try t.expectEqual(.attempt_limit, s.stop_reason);
+    }
+}

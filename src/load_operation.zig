@@ -212,7 +212,7 @@ pub const PendingOperation = struct {
                 return self.stop(.unsent);
         }
         switch (event.kind) {
-            .arrival, .timer => return self.plan(self.phase.ready, event.now),
+            .arrival, .timer, .pending_ready => return self.plan(self.phase.ready, event.now),
             .expired => |route_index| {
                 const kind = self.phase.queued;
                 assert(route_index == self.route(kind));
