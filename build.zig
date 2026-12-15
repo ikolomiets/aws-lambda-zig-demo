@@ -1370,6 +1370,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/seat_simulator_cli.zig"),
         .imports = &.{
             .{ .name = "load_http", .module = load_http },
+            .{ .name = "load_operation", .module = load_operation },
             .{ .name = "operation", .module = host_operation },
             .{ .name = "paseto", .module = host_paseto },
             .{ .name = "seat_reservation", .module = host_seat_reservation },
@@ -1413,6 +1414,25 @@ pub fn build(b: *std.Build) void {
     const run_seat_simulator_interrupt = b.addRunArtifact(seat_simulator_interrupt);
     run_seat_simulator_interrupt.has_side_effects = true;
     runtime_test_step.dependOn(&run_seat_simulator_interrupt.step);
+    const seat_simulator_live = b.addExecutable(.{
+        .name = "seat-simulator-live-test",
+        .root_module = b.createModule(.{
+            .target = b.graph.host,
+            .optimize = .safe,
+            .root_source_file = b.path("tests/seat_simulator.zig"),
+            .imports = &.{
+                .{ .name = "seat_simulator_cli", .module = seat_simulator_cli },
+                .{ .name = "load_http", .module = load_http },
+                .{ .name = "operation", .module = host_operation },
+                .{ .name = "paseto", .module = host_paseto },
+                .{ .name = "seat_reservation", .module = host_seat_reservation },
+                .{ .name = "seat_simulator", .module = seat_simulator },
+            },
+        }),
+    });
+    const run_seat_simulator_live = b.addRunArtifact(seat_simulator_live);
+    run_seat_simulator_live.has_side_effects = true;
+    runtime_test_step.dependOn(&run_seat_simulator_live.step);
     test_step.dependOn(&run_log_tests.step);
     test_step.dependOn(&run_seat_metrics_tests.step);
     test_step.dependOn(&run_seat_reservation_tests.step);

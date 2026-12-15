@@ -10,9 +10,9 @@ thousands of participants can share a small connection pool.
 The [HTTP module](../src/load_http.zig) and
 [`PendingOperation`](../src/load_operation.zig) drive
 [concurrent Seat Reservation Visits](#proposed-seat-reservation-scenario)
-against shared virtual inventory. The [host CLI](#run-settings-and-shutdown)
-runs configurable open and closed workloads offline and validates live inputs
-with [a redacted plan](#live-plan).
+against shared virtual inventory or a prepared HTTPS origin. The
+[host CLI](#run-settings-and-shutdown) runs configurable open and closed
+workloads in either mode and offers [a redacted live plan](#live-plan).
 
 ### What is implemented today
 
@@ -23,20 +23,17 @@ with [a redacted plan](#live-plan).
 | [Scheduler](#running-a-profile) | Drive open or closed workloads with timers, per-route rates and bursts, and [timed load profiles](#dynamic-load). |
 | [Operations API lifecycle](#operations-api-lifecycle) | Submit, validate and poll an Operation at a fixed interval with optional jitter. Back off on transient failures and support bounded recovery after an uncertain POST. |
 | [Seat Reservation Visit](../src/seat_simulator.zig) | Choose an allowlisted Seat Event, Party Size and Seat Class, then decide whether to refresh Seat Availability, reserve seats, confirm a Seat Reservation or leave. Use exact-request scripts or shared virtual inventory, with [query-first Reserve recovery](#reservation-specific-recovery-deadline). |
-| [Seat simulator CLI](#run-settings-and-shutdown) | Validate [scripted](#plan-and-preflight) and [live](#live-plan) plans offline. Run [phased open or closed scripted workloads](#workload-profile) with preflight, warm-up, workload limits, GET-only drain, [progress output](#progress-output), [private run files](#private-run-files), configurable Eventgoer decisions, shared inventory, Operation policy and deterministic [scripted faults](#reproduce-a-lost-reserve-reply). |
+| [Seat simulator CLI](#run-settings-and-shutdown) | Run [phased open or closed workloads](#workload-profile) with preflight, warm-up, workload limits, GET-only drain, [progress](#progress-output) and [private run files](#private-run-files). Plan either mode offline. Scripted mode supports shared virtual inventory and [deterministic faults](#reproduce-a-lost-reserve-reply). |
 | [Timings and counters](#built-in-timings-and-counters) | Track admission delay, HTTP latency, queue depth, slot use, completions and failures. |
 | [Tests](#validation) | Exercise scripted Operation lifecycles and loopback HTTP and HTTPS. A virtual-time test drives 10,000 participants through seven slots with one GET each. |
 
 ### Remaining work
 
-The following work extends the scripted visits to a measurable workload.
-
 | Order | Component | Work remaining |
 |---|---|---|
-| 1 | [Simulator CLI](#run-settings-and-shutdown) | Run live workloads. |
-| 2 | [Statistical reporting](#proposed-experiment-report) | Produce per-Eventgoer summaries, histograms, percentiles, confirmation rates and business outcomes by command and Visit. |
-| 3 | [Progressive polling](#compare-two-policies) | Vary the delay after healthy pending responses and compare query traffic, observation latency and confirmation rates against fixed polling. |
-| 4 | [Integration and benchmarking](#proposed-experiments) | Exercise complete visits at scale, calibrate against local HTTPS and measure live capacity for a stated host, request mix and rate. |
+| 1 | [Statistical reporting](#proposed-experiment-report) | Produce per-Eventgoer summaries, histograms, percentiles, confirmation rates and business outcomes by command and Visit. |
+| 2 | [Progressive polling](#compare-two-policies) | Vary the delay after healthy pending responses and compare query traffic, observation latency and confirmation rates against fixed polling. |
+| 3 | [Integration and benchmarking](#proposed-experiments) | Exercise complete Visits at scale, calibrate against local HTTPS and measure live capacity for a stated host, request mix and rate. |
 
 [Adaptive load control](#applying-the-profile) remains an optional experiment.
 
@@ -1139,7 +1136,8 @@ be zero to leave at that step. A delay takes one duration or an inclusive
 #### Interrupting a run
 
 The first Ctrl-C or SIGINT stops new Visits and POST dispatch, including POSTs
-queued for retry. During preflight or the workload, the simulator uses the full
+queued for retry. During live preparation, it cancels connection setup. During
+preflight or the workload, the simulator uses the full
 configured `--drain` interval and its GET budget to observe Operations already
 submitted. A drain in progress keeps its original deadline. The drain can finish
 early when the simulator has nothing left to observe.
@@ -1168,18 +1166,19 @@ JSON string. Run directories have mode `0700` and files have mode `0600`.
 `--help` and `--plan` create no run files.
 
 - `settings.json` records schema version 3, the effective workload and
-  Operation controls, progress interval, fixture settings, seed, participant offset
-  and Zig version.
+  Operation controls, progress interval, seed, participant offset and Zig version.
+  Scripted runs record fixture settings. Live runs record transport settings and
+  the Event allowlist with the origin redacted.
   The `started_at_unix_ms` field records the wall-clock run start in Unix
   milliseconds. The CLI replaces the snapshot after preflight with the observed
   Reservation Time Limits, Seat Sale Windows and Seat Availability. If Event
   details succeed and availability is unverified, the availability fields
-  are `null`. The snapshot also records counters and inventory observed at
-  the end of warm-up when that boundary is reached.
+  are `null`. The snapshot also records counters at the end of warm-up when
+  that boundary is reached. Scripted runs include a virtual inventory snapshot.
 - `recovery.jsonl` contains at most one record per Operation UUID. Each line
   includes the non-secret credential reference, participant ID and Visit
   number when applicable, and the start, first POST and recording timestamps
-  in nanoseconds from the run's virtual clock origin. Decode
+  in nanoseconds on the backend clock. Decode
   `original_input_base64` to recover the exact original submission bytes.
   `delivery_unresolved` means the lifecycle ended without a usable terminal
   observation of publication or completion. `invalid_result` means the CLI
@@ -1225,7 +1224,7 @@ Results and reports `initial_inventory` with observed availability and total
 capacity. A future sale can pass preflight. Visits start their profile clock
 after setup, read fresh Event details and apply UTC sale cutoffs when acting.
 Failed, unresolved and unauthorized setup ends the invocation before warm-up.
-The scripted CLI reports the failed command and reason. When the Result is
+The CLI reports the failed command and reason. When the Result is
 unusable or delivery is unresolved, it saves the Operation identity and
 original input in [the run's recovery file](#private-run-files).
 
@@ -1242,7 +1241,7 @@ zig-out/bin/seat-simulator live --plan \
 
 Supply a hostname or IPv4 address, with an optional port and trailing slash.
 The CLI rejects credentials in the URL, other paths, queries and fragments.
-Event preferences and workload options also apply in live plans. Virtual clock,
+Event preferences and workload options also apply in live mode. Virtual clock,
 fixture inventory, simulated delays and fault options belong to scripted mode.
 
 Use a pre-issued Operations PASETO for the tenant that owns the Events. Local
@@ -1259,10 +1258,30 @@ public key, sign-in or AWS configuration.
 | `--dns-refresh DURATION` | `60s` | Refresh interval. Zero disables periodic DNS discovery. |
 
 The plan reports the allowlist, transport settings and workload with the origin
-and credential details redacted. It opens no sockets, sends no requests, and
-creates no run files. The CLI currently rejects `live` execution without
-`--plan`. An executing live workload can consume real test inventory through
-confirmed reservations.
+and credential details redacted. Planning uses no sockets, requests or run files.
+
+#### Live execution
+
+Use a dedicated test origin and Events with inventory for the workload.
+Confirmations consume seats on those Events.
+
+```sh
+zig-out/bin/seat-simulator live \
+  --api-url "$OPERATIONS_API_URL" --event-id "$EVENT_ID" --slots 4 \
+  --connect-timeout 2s --warm-connections 2 --dns-refresh 60s
+```
+
+The client prepares the selected origin with system certificate roots and
+verifies TLS against the original hostname. It sends the PASETO bearer header
+on submissions and polls at that origin. Redirect responses end the affected
+Operation and the client never follows them.
+
+The client checks remaining token lifetime after connection preparation and
+again after preflight. Live Visits use real UTC for sale windows and a monotonic
+clock for deadlines. The seed controls Eventgoer decisions, while fresh random
+Operation UUIDs cover preflight and every Visit. The API authenticates each
+request. A `401` stops the run and the simulator saves any Operations that
+still need recovery.
 
 #### Workload profile
 
@@ -1347,8 +1366,8 @@ zig-out/bin/seat-simulator scripted --model open --capacity 8 --slots 2 \
 ```
 
 Warm-up uses the same inventory, unfinished Visits and rate credit as the active
-phases. The CLI prints warm-up totals and the available and configured seat
-counts per class at the transition. The active totals count arrivals and HTTP
+phases. The CLI prints warm-up totals at the transition. Scripted runs also show
+the available and configured seat counts per class. The active totals count arrivals and HTTP
 dispatches after warm-up, including drain GETs, and outcomes observed through
 shutdown. A Visit that straddles the transition contributes to each period
 as its events occur. The final line also reports peak occupied participants and
@@ -1411,9 +1430,10 @@ random streams for decisions and think times independent.
 #### Progress output
 
 The CLI flushes the run directory at startup, preflight status, each workload
-phase transition, drain entry and one final outcome to stdout. Phase indexes
+phase transition, drain entry and one final outcome to stdout. Live runs also
+announce connection preparation. Phase indexes
 start at 1 and include warm-up. Preflight uses index 0. `elapsed_ns` measures
-time since startup on the backend clock, which is virtual in scripted mode.
+time from the start of preflight on the backend clock, which is virtual in scripted mode.
 Warnings and failure diagnostics go to stderr.
 
 `--progress-interval` accepts an explicit duration, defaults to `1s` and
@@ -1458,12 +1478,6 @@ Retries and polls add attempts to the same Operation.
 A completed simulation exits zero, including Visits that end by leaving or
 with a business failure. Invalid invocations and failed preflight write a
 diagnostic to stderr and exit nonzero.
-
-Future live runs require an explicit test origin and credentials. Save a
-redacted copy of versioned settings with the run seed, process identifier,
-compiler and source revision. Validate weights, fixture access, deadlines,
-rates, bursts, slot count and total attempt ceiling before starting.
-
 
 ## Measurements
 
@@ -1582,7 +1596,7 @@ root with the pinned packages provisioned in `zig-pkg`.
 | `zig build build-seat-simulator --system zig-pkg` | Install the host executable at `zig-out/bin/seat-simulator`. |
 | `zig build test-seat-simulator --system zig-pkg` | [Exact-request and virtual peer tests](../tests/seat_simulator.zig) cover discovery, fresh refreshes, class switches, timed decisions, repeat visits, limits, Result validation, Reserve recovery and shutdown, plus listing limits, concurrent visits, contention, expiry and replay after a lost Reserve reply. [CLI tests](../tests/seat_simulator_cli.zig) cover deterministic runs, fixture configuration, Visit Policy, open and closed admission, slot and route limits, and warm-up counters and inventory. |
 | `zig build test --system zig-pkg` | The aggregate offline suite includes the scripted suites and the [backend and scheduler tests](../tests/load_http.zig), including rate ramps, missed arrivals, deadlines and shutdown. |
-| `zig build test-runtime --system zig-pkg` | The [runtime suite](agents/local-checks.md#runtime-integration-checks) includes [loopback HTTP and HTTPS tests](../tests/load_http_runtime.zig) and [SIGINT subprocess tests](../tests/seat_simulator_interrupt.zig) for graceful shutdown and forced exit with blocked setup or output. It needs loopback socket access and OpenSSL 3 or 4. |
+| `zig build test-runtime --system zig-pkg` | The [runtime suite](agents/local-checks.md#runtime-integration-checks) exercises [loopback HTTP and HTTPS](../tests/load_http_runtime.zig), [live Visits and live interruption](../tests/seat_simulator.zig#L1795), and [SIGINT subprocess shutdown](../tests/seat_simulator_interrupt.zig). It needs loopback socket access and OpenSSL 3 or 4. |
 
 The [10,000-participant case](../tests/load_http.zig#L471-L510) issues one
 synthetic GET per participant through seven slots. It checks each delivery,

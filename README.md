@@ -885,13 +885,15 @@ and response bodies, query strings, and client IP addresses are excluded. See
 ## Seat Reservation simulator
 
 The host-native `seat-simulator` CLI runs phased open and closed Seat Reservation
-workloads offline. Build it with `zig build build-seat-simulator --system zig-pkg` and
+workloads against virtual inventory or a prepared HTTPS test origin.
+Build it with `zig build build-seat-simulator --system zig-pkg` and
 run `zig-out/bin/seat-simulator`. The [simulator guide](docs/LOAD_SIMULATOR.md#run-settings-and-shutdown)
 shows how to configure warm-up, participant capacity, HTTP slots, route budgets,
 Eventgoer decisions, fixture inventory and Operation timing. Each run writes
 [private settings and recovery files](docs/LOAD_SIMULATOR.md#private-run-files).
 Use [`live --plan`](docs/LOAD_SIMULATOR.md#live-plan) to validate an HTTPS origin,
-Event allowlist and owner PASETO locally. Live execution is currently unavailable.
+Event allowlist and owner PASETO locally. Use explicit `live` execution to send
+Operations to the selected test origin.
 
 ## Development and Validation
 

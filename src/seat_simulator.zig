@@ -791,6 +791,7 @@ pub const Preflight = struct {
         tenant: []const u8,
         policy: PendingOperation.Policy,
         seed: u64,
+        uuid_random: ?std.Random = null,
     };
 
     pub const Observation = struct {
@@ -850,7 +851,8 @@ pub const Preflight = struct {
             var policy = self.options.policy;
             policy.recovery = null;
             policy.clock = self.options.clock;
-            self.pending = try start_command(&self.arena, &self.command(), self.uuid_random.random(), .{
+            const uuid_random = self.options.uuid_random orelse self.uuid_random.random();
+            self.pending = try start_command(&self.arena, &self.command(), uuid_random, .{
                 .submission_url = self.options.submission_url,
                 .headers = self.options.headers,
                 .tenant = self.options.tenant,

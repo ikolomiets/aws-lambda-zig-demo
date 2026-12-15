@@ -2,6 +2,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const http = @import("load_http");
+const PendingOperation = @import("load_operation").PendingOperation;
 const operation = @import("operation");
 const paseto = @import("paseto");
 const seat = @import("seat_reservation");
@@ -47,24 +48,24 @@ const default_phase: PhaseSpec = .{
 const usage =
     \\Usage
     \\  seat-simulator [scripted] [options]
-    \\  seat-simulator live --plan --api-url HTTPS_ORIGIN --event-id UUID [options]
+    \\  seat-simulator live --api-url HTTPS_ORIGIN --event-id UUID [options]
     \\  seat-simulator [scripted|live] --help
     \\
-    \\Simulate Seat Reservation visits with virtual time and shared inventory.
+    \\Simulate Seat Reservation Visits against virtual inventory or an HTTPS test origin.
     \\  --plan                       Validate and print configured assumptions without requests.
     \\  --output-dir PATH            Run-file parent (default current working directory).
     \\  --progress-interval DURATION Report progress every 1s by default (minimum 100ms).
     \\  --seed N                     Eventgoer seed (default 1)
     \\  --user-id-offset N           Synthetic user ID (default 0)
     \\
-    \\Live plan options
+    \\Live options
     \\  --api-url HTTPS_ORIGIN       Operations API origin, with optional port and trailing slash.
     \\  --connect-timeout DURATION   Positive connection timeout (default 2s).
     \\  --warm-connections N         Connections to warm, up to --slots (default 0).
     \\  --dns-refresh DURATION       DNS refresh interval (default 60s, 0s disables).
     \\  Provide one unscoped owner token via PASETO_TOKEN and at least one --event-id.
     \\  Live plans inspect unverified claims. The Operations API authenticates requests.
-    \\  Live execution is unavailable. A live run can consume real test inventory.
+    \\  Live execution can consume real test inventory.
     \\
     \\Scripted timing options
     \\  --start-unix N               Virtual start in UTC Unix seconds (default 1700000000)
@@ -158,13 +159,14 @@ const LiveSettings = struct {
 /// The simulator uses the subject as its expected Operation Tenant.
 const UnverifiedOwnerHints = struct {
     claims: paseto.UnverifiedClaims,
+    token: []const u8,
 
     fn read(allocator: Allocator, environ: std.process.Environ) !UnverifiedOwnerHints {
         const token = environ.getPosix("PASETO_TOKEN") orelse return error.MissingPasetoToken;
         if (token.len == 0) return error.MissingPasetoToken;
         const claims = try paseto.inspect_unverified_claims(allocator, token);
         if (claims.processor_grants == .non_null) return error.ProcessorGrantsNotAllowed;
-        return .{ .claims = claims };
+        return .{ .claims = claims, .token = token };
     }
 };
 
@@ -370,7 +372,7 @@ fn run_host(init: std.process.Init.Minimal) u8 {
     var stderr_buffer: [256]u8 = undefined;
     var stderr = std.Io.File.stderr().writerStreaming(io, &stderr_buffer);
     const output: Output = .{ .stdout = &stdout.interface, .stderr = &stderr.interface };
-    return exit_status(execute(io, allocator, init, output), output.stderr);
+    return exit_status(execute(&threaded, allocator, init, output), output.stderr);
 }
 
 pub fn exit_status(result: anyerror!void, stderr: *Writer) u8 {
@@ -385,7 +387,7 @@ pub fn exit_status(result: anyerror!void, stderr: *Writer) u8 {
     return if (SignalHandler.level() != .none) 130 else status;
 }
 
-fn execute(io: std.Io, allocator: Allocator, init: std.process.Init.Minimal, output: Output) !void {
+fn execute(runtime: *std.Io.Threaded, allocator: Allocator, init: std.process.Init.Minimal, output: Output) !void {
     var arguments: std.ArrayList([]const u8) = .empty;
     defer arguments.deinit(allocator);
     var iterator = std.process.Args.Iterator.init(init.args);
@@ -395,8 +397,9 @@ fn execute(io: std.Io, allocator: Allocator, init: std.process.Init.Minimal, out
         if (arguments.items.len == argument_count_max) return error.TooManyArguments;
         try arguments.append(allocator, argument);
     }
-    try run_with_options(io, allocator, arguments.items, output, .{
+    try run_with_options(runtime.io(), allocator, arguments.items, output, .{
         .environ = init.environ,
+        .live_runtime = runtime,
         .interrupt = SignalHandler.level,
         .on_drain_budget = SignalHandler.set_drain_budget,
     });
@@ -566,6 +569,10 @@ pub fn run_with_peer(
 pub const RunOptions = struct {
     environ: std.process.Environ = .empty,
     peer: ?http.ReplyProvider = null,
+    /// Borrow the host's Threaded runtime. The allocator must also be thread-safe.
+    live_runtime: ?*std.Io.Threaded = null,
+    /// The loopback fixture adds its own trust root before preparation starts.
+    configure_live_backend: ?*const fn (*http.Backend) anyerror!void = null,
     interrupt: ?http.InterruptSource = null,
     on_drain_budget: ?Scheduler.DrainBudget.Observer = null,
 
@@ -642,14 +649,12 @@ fn run_configured(
     try settings.preferences.validate();
     try settings.visit_policy.validate();
     const setup = try prepare_setup(&settings, &profile, event_count);
-    if (settings.live) |*live| {
+    const owner: ?UnverifiedOwnerHints = if (settings.live) |*live| owner: {
         if (live.transport.warm_connections > settings.slots) return error.WarmPoolTooLarge;
         const hints = try UnverifiedOwnerHints.read(allocator, run_options.environ);
-        const now = std.Io.Clock.real.now(io);
-        if (@as(i128, now.nanoseconds) + profile.duration_ns >= hints.claims.deadline.nanoseconds)
-            return error.InsufficientTokenLifetime;
-        if (!settings.plan) return error.LiveExecutionUnavailable;
-    }
+        try check_lifetime(std.Io.Clock.real.now(io), hints.claims.deadline, profile.duration_ns);
+        break :owner hints;
+    } else null;
     const events: []const seat.Event = if (mode == .scripted)
         try prepare_events(arena.allocator(), &settings)
     else
@@ -661,7 +666,7 @@ fn run_configured(
         try write_plan(output.stdout, &settings, &profile, &setup, events);
         return output.stdout.flush();
     }
-    assert(mode == .scripted);
+    if (owner != null and run_options.live_runtime == null) return error.MissingLiveRuntime;
     var snapshot: RunSettings = .{
         .started_at_unix_ms = undefined,
         .settings = &settings,
@@ -669,15 +674,22 @@ fn run_configured(
         .setup = &setup,
         .events = events,
     };
-    try run_scripted_configured(io, allocator, &snapshot, progress, run_options);
+    try run_with_files(io, allocator, &snapshot, progress, run_options, if (owner) |*hint| hint else null);
 }
 
-fn run_scripted_configured(
+fn check_lifetime(now: std.Io.Timestamp, deadline: std.Io.Timestamp, profile_duration_ns: u64) !void {
+    if (@as(i128, now.nanoseconds) + profile_duration_ns >= deadline.nanoseconds) {
+        return error.InsufficientTokenLifetime;
+    }
+}
+
+fn run_with_files(
     io: std.Io,
     allocator: Allocator,
     snapshot: *RunSettings,
     progress: *Progress,
     run_options: *const RunOptions,
+    owner: ?*const UnverifiedOwnerHints,
 ) !void {
     const output = progress.output;
     var files = try RunFiles.create(io, allocator, snapshot.settings.output_dir);
@@ -691,7 +703,10 @@ fn run_scripted_configured(
     try output.stdout.writeByte('\n');
     try output.stdout.flush();
     progress.started = true;
-    const result = run_scripted(allocator, snapshot, &files, progress, run_options);
+    const result = if (owner) |hint|
+        run_live(allocator, snapshot, &files, progress, run_options, hint)
+    else
+        run_scripted(allocator, snapshot, &files, progress, run_options);
     progress.recovery_count = files.recorded.count();
     try files.finish();
     try result;
@@ -1439,12 +1454,12 @@ const RunSettings = struct {
         try json.beginObject();
         const controls = .{
             .version = @as(u32, 3),
-            .mode = "scripted",
+            .mode = if (settings.live == null) "scripted" else "live",
             .started_at_unix_ms = snapshot.started_at_unix_ms,
             .zig_version = builtin.zig_version_string,
             .seed = settings.seed,
             .participant_offset = settings.user_id_offset,
-            .start_unix = settings.start_unix,
+            .start_unix = if (settings.live == null) settings.start_unix else null,
             .model = settings.model,
             .capacity = settings.capacity,
             .slots = settings.slots,
@@ -1470,6 +1485,20 @@ const RunSettings = struct {
             try json.objectField(name);
             try json.write(@field(controls, name));
         }
+        if (settings.live) |*live| {
+            try json.objectField("live_transport");
+            try json.write(live.transport);
+            try json.objectField("event_allowlist");
+            try json.beginArray();
+            for (settings.preferences.events) |weight| {
+                var uuid: [operation.uuid_string_size]u8 = undefined;
+                try json.write(.{
+                    .event_id = operation.uuidToString(weight.event_id, &uuid),
+                    .weight = weight.weight,
+                });
+            }
+            try json.endArray();
+        }
         try json.objectField("class_weights");
         try json.beginObject();
         var weights = settings.preferences.classes.iterator();
@@ -1485,11 +1514,11 @@ const RunSettings = struct {
     fn write_inventory(snapshot: *const RunSettings, json: *std.json.Stringify) !void {
         try json.objectField("configured_events");
         try json.beginArray();
-        for (snapshot.events, snapshot.settings.preferences.events) |*event, *weight| {
+        for (snapshot.events, 0..) |*event, index| {
             var uuid: [operation.uuid_string_size]u8 = undefined;
             try json.write(.{
                 .event_id = operation.uuidToString(event.event_id, &uuid),
-                .weight = weight.weight,
+                .weight = snapshot.settings.preferences.events[index].weight,
                 .timeout_seconds = event.timeout_seconds,
                 .sale_window = event.sale_window,
                 .classes = inventory_classes(event.classes, null),
@@ -1692,6 +1721,92 @@ const Progress = struct {
     }
 };
 
+const RunTarget = struct {
+    clock: PendingOperation.ClockAnchor,
+    submission_url: []const u8,
+    tenant: []const u8,
+    credential_ref: []const u8,
+    headers: []const std.http.Header = &.{},
+    uuid_random: ?std.Random = null,
+    token_deadline: ?std.Io.Timestamp = null,
+};
+
+fn run_live(
+    allocator: Allocator,
+    snapshot: *RunSettings,
+    files: *RunFiles,
+    progress: *Progress,
+    options: *const RunOptions,
+    owner: *const UnverifiedOwnerHints,
+) !void {
+    const live = &snapshot.settings.live.?;
+    const runtime = options.live_runtime.?;
+    const io = runtime.io();
+    try options.check();
+    const url = try std.fmt.allocPrint(allocator, "https://{s}/operations", .{live.authority.?});
+    defer allocator.free(url);
+    const authorization = try std.fmt.allocPrint(allocator, "Bearer {s}", .{owner.token});
+    defer {
+        std.crypto.secureZero(u8, authorization);
+        allocator.free(authorization);
+    }
+    var seed: [std.Random.DefaultCsprng.secret_seed_length]u8 = undefined;
+    try io.randomSecure(&seed);
+    var random: std.Random.DefaultCsprng = .init(seed);
+    std.crypto.secureZero(u8, &seed);
+    try progress.line("preparation status=started");
+    var backend = try http.Backend.network(allocator, snapshot.settings.slots, runtime);
+    defer backend.deinit();
+    defer backend.close();
+    if (options.configure_live_backend) |configure| try configure(&backend);
+    try options.check();
+    try prepare_live(io, &backend, url, live.transport, options);
+    const now = std.Io.Clock.real.now(files.io);
+    try check_lifetime(now, owner.claims.deadline, snapshot.profile.duration_ns);
+    try run_workload(allocator, snapshot, files, progress, options, &backend, null, &.{
+        .clock = .{ .unix_ns = now.nanoseconds, .monotonic = backend.now() },
+        .submission_url = url,
+        .tenant = owner.claims.subject(),
+        .headers = &.{
+            .{ .name = "authorization", .value = authorization },
+            .{ .name = "content-type", .value = "application/json" },
+        },
+        .credential_ref = "live-owner",
+        .uuid_random = random.random(),
+        .token_deadline = owner.claims.deadline,
+    });
+}
+
+fn prepare_live(
+    io: std.Io,
+    backend: *http.Backend,
+    url: []const u8,
+    transport: http.Backend.PrepareOptions,
+    options: *const RunOptions,
+) !void {
+    const interrupt = options.interrupt orelse return backend.prepare(url, transport);
+    const Result = union(enum) { prepared: anyerror!void, interrupted: std.Io.Cancelable!void };
+    var results: [2]Result = undefined;
+    var select: std.Io.Select(Result) = .init(io, &results);
+    defer select.cancelDiscard();
+    try select.concurrent(.prepared, http.Backend.prepare, .{ backend, url, transport });
+    try select.concurrent(.interrupted, wait_for_interrupt, .{ io, interrupt });
+    switch (try select.await()) {
+        .prepared => |result| {
+            try options.check();
+            try result;
+        },
+        .interrupted => |result| {
+            try result;
+            return error.Interrupted;
+        },
+    }
+}
+
+fn wait_for_interrupt(io: std.Io, interrupt: http.InterruptSource) std.Io.Cancelable!void {
+    while (interrupt() == .none) try io.sleep(.fromMilliseconds(10), .awake);
+}
+
 fn run_scripted(
     allocator: Allocator,
     snapshot: *RunSettings,
@@ -1720,6 +1835,27 @@ fn run_scripted(
         backend.close();
         backend.deinit();
     }
+    try run_workload(allocator, snapshot, files, progress, options, &backend, &peer, &.{
+        .clock = .{ .unix_ns = @as(i96, settings.start_unix) * ns_per_s, .monotonic = 0 },
+        .submission_url = submission_url,
+        .tenant = tenant,
+        .credential_ref = credential_ref,
+    });
+}
+
+fn run_workload(
+    allocator: Allocator,
+    snapshot: *RunSettings,
+    files: *RunFiles,
+    progress: *Progress,
+    options: *const RunOptions,
+    backend: *http.Backend,
+    peer: ?*VirtualOperations,
+    target: *const RunTarget,
+) !void {
+    const settings = snapshot.settings;
+    assert((peer == null) == (settings.live != null));
+    const event_count = settings.preferences.events.len;
     var workload: Scheduler.Workload = .{
         .pending_max = settings.pending_max orelse settings.capacity,
         .unresolved_max = settings.unresolved_max,
@@ -1738,16 +1874,20 @@ fn run_scripted(
         allocator,
         snapshot,
         files,
-        observations[0..events.len],
-        &backend,
+        observations[0..event_count],
+        backend,
         &workload,
         progress,
         &observer,
         options,
+        target,
     );
+    if (target.token_deadline) |deadline| {
+        try check_lifetime(std.Io.Clock.real.now(files.io), deadline, snapshot.profile.duration_ns);
+    }
     progress.setup_posts = progress.posts;
     progress.setup_gets = progress.gets;
-    try run_profile(allocator, snapshot, files, &peer, &backend, &workload, &credit, progress, &observer, options);
+    try run_profile(allocator, snapshot, files, peer, backend, &workload, &credit, progress, &observer, options, target);
 }
 
 fn run_preflight(
@@ -1760,10 +1900,11 @@ fn run_preflight(
     progress: *Progress,
     observer: *Scheduler.Observer,
     options: *const RunOptions,
+    target: *const RunTarget,
 ) ![2]u128 {
     const settings = snapshot.settings;
     const setup = snapshot.setup;
-    for (snapshot.events, observations) |*event, *observation| {
+    for (settings.preferences.events, observations) |*event, *observation| {
         observation.* = .{ .event_id = event.event_id };
     }
     const phases = [_]Scheduler.Phase{
@@ -1772,9 +1913,11 @@ fn run_preflight(
     };
     var preflight = Preflight.init(allocator, &.{
         .observations = observations,
-        .clock = .{ .unix_ns = @as(i96, settings.start_unix) * ns_per_s, .monotonic = 0 },
-        .submission_url = submission_url,
-        .tenant = tenant,
+        .clock = target.clock,
+        .submission_url = target.submission_url,
+        .tenant = target.tenant,
+        .headers = target.headers,
+        .uuid_random = target.uuid_random,
         .policy = settings.operation_policy,
         .seed = settings.seed,
     });
@@ -1803,7 +1946,7 @@ fn run_preflight(
     const scheduler_failed = if (result) |_| false else |_| true;
     progress.failures += @intFromBool(scheduler_failed or
         (preflight.failure != null and scheduler.stop_reason != .interrupted));
-    try save_preflight_recovery(files, &preflight, &scheduler, backend.now(), result);
+    try save_preflight_recovery(files, &preflight, &scheduler, backend.now(), result, target.credential_ref);
     const details_count = preflight.checked + @intFromBool(!preflight.reading_details);
     snapshot.observations = observations[0..details_count];
     try files.write_settings(snapshot);
@@ -1844,6 +1987,7 @@ fn save_preflight_recovery(
     scheduler: *const Scheduler,
     now: http.Time,
     result: anyerror!void,
+    run_credential_ref: []const u8,
 ) !void {
     if (preflight.needs_recovery()) {
         const reason: Visit.RecoveryRecord.Reason = switch (preflight.failure.?) {
@@ -1851,13 +1995,13 @@ fn save_preflight_recovery(
             .invalid_result => |err| .{ .invalid_result = err },
             else => unreachable,
         };
-        const record = Visit.RecoveryRecord.init(&preflight.pending.?, credential_ref, now, reason, null);
+        const record = Visit.RecoveryRecord.init(&preflight.pending.?, run_credential_ref, now, reason, null);
         try RunFiles.write_recovery(files, &record);
     } else if (result) |_| {} else |err| {
         const pending = if (preflight.pending) |*value| value else return;
         const record = Visit.RecoveryRecord.interrupted(
             pending,
-            credential_ref,
+            run_credential_ref,
             now,
             scheduler.interrupted_post_at(0),
             err,
@@ -1912,13 +2056,14 @@ fn run_profile(
     allocator: Allocator,
     snapshot: *RunSettings,
     files: *RunFiles,
-    peer: *VirtualOperations,
+    peer: ?*VirtualOperations,
     backend: *http.Backend,
     workload: *Scheduler.Workload,
     credit: *const [2]u128,
     progress: *Progress,
     observer: *Scheduler.Observer,
     options: *const RunOptions,
+    target: *const RunTarget,
 ) !void {
     const setup_attempts = workload.attempts;
     const settings = snapshot.settings;
@@ -1929,11 +2074,11 @@ fn run_profile(
     defer for (participants[0..initialized]) |*participant| participant.visit.deinit();
     for (participants, 0..) |*participant, id| {
         try options.check();
-        try init_participant(allocator, settings, id, participant, files);
+        try init_participant(allocator, settings, id, participant, files, target);
         initialized += 1;
     }
     const inventory = try allocator.alloc([seat.class_count_max]u32, if (profile.warmup_count > 0)
-        peer.options.events.len
+        snapshot.events.len
     else
         0);
     defer allocator.free(inventory);
@@ -1997,6 +2142,7 @@ fn init_participant(
     id: usize,
     participant: *Participant,
     files: *RunFiles,
+    target: *const RunTarget,
 ) !void {
     // Keep the UUID generator in its final location and independent of decision streams.
     var user_seed: std.Random.SplitMix64 = .init(settings.user_id_offset + @as(u64, @intCast(id)));
@@ -2005,11 +2151,12 @@ fn init_participant(
         .id = id,
         .seed = settings.seed,
         .user_id_offset = settings.user_id_offset,
-        .clock = .{ .unix_ns = @as(i96, settings.start_unix) * ns_per_s, .monotonic = 0 },
-        .uuid_random = participant.uuid_random.random(),
-        .submission_url = submission_url,
-        .tenant = tenant,
-        .credential_ref = credential_ref,
+        .clock = target.clock,
+        .uuid_random = target.uuid_random orelse participant.uuid_random.random(),
+        .submission_url = target.submission_url,
+        .tenant = target.tenant,
+        .headers = target.headers,
+        .credential_ref = target.credential_ref,
         .preferences = settings.preferences,
         .visit_policy = settings.visit_policy,
         .repeat_visits = true,
@@ -2021,7 +2168,7 @@ fn init_participant(
 
 const Report = struct {
     participants: []Participant,
-    peer: *VirtualOperations,
+    peer: ?*VirtualOperations,
     warmup_count: usize,
     warmup_inventory: [][seat.class_count_max]u32,
     progress: *Progress,
@@ -2063,8 +2210,9 @@ const Report = struct {
         self.warmup_at_ns = scheduler.phase_start;
         self.warmup_captured = true;
         self.warmup_pending = true;
-        const inventory = self.peer.inventory(scheduler.phase_start);
-        for (self.peer.options.events, inventory, self.warmup_inventory) |*event, *available, *saved| {
+        const peer = self.peer orelse return;
+        const inventory = peer.inventory(scheduler.phase_start);
+        for (peer.options.events, inventory, self.warmup_inventory) |*event, *available, *saved| {
             const count = event.classes.len;
             @memcpy(saved[0..count], available[0..count]);
         }
@@ -2076,7 +2224,7 @@ const Report = struct {
         const stdout = self.progress.output.stdout;
         errdefer self.progress.stdout_failed = true;
         try self.warmup.write(stdout, "warmup");
-        for (self.peer.options.events, self.warmup_inventory) |*event, *available| {
+        for (self.snapshot.events, self.warmup_inventory) |*event, *available| {
             var uuid_buffer: [operation.uuid_string_size]u8 = undefined;
             const event_id = operation.uuidToString(event.event_id, &uuid_buffer);
             for (event.classes, available[0..event.classes.len]) |*class, count| {
@@ -2113,18 +2261,28 @@ const Report = struct {
         const action = try visit.step(event);
         self.progress.reservations += @intFromBool(!had_reservation and
             visit.reservation_active_until != null);
-        if (!had_outcome and visit.outcome != null) {
+        const ended = !had_outcome and visit.outcome != null;
+        if (ended) {
             self.progress.end_visit(visit, event);
         }
         try self.write_warmup();
-        if (!had_outcome and visit.outcome != null) {
-            errdefer self.progress.stdout_failed = true;
-            try write_outcome(
+        if (ended) {
+            write_outcome(
                 self.progress.output.stdout,
                 visit,
                 &participant.attempts,
                 if (event.phase_index < self.warmup_count) "warmup" else "active",
-            );
+            ) catch |err| {
+                self.progress.stdout_failed = true;
+                return err;
+            };
+            const outcome = visit.outcome.?;
+            if (outcome == .operation_stopped and
+                outcome.operation_stopped.reason == .authentication_failed)
+            {
+                // A single credential is shared by every Eventgoer.
+                return error.AuthenticationFailed;
+            }
         }
         return action;
     }

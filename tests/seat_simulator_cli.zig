@@ -525,10 +525,10 @@ test "live plan redacts owner inputs and reports settings without external effec
     try expect_live_redacted(streams, null_grants);
 
     stdout = .fixed(&stdout_buffer);
-    const disabled = run_live_test(&(.{"live"} ++ live_options ++ .{ "--output-dir", path }), null_grants, streams, peer.provider());
-    try testing.expectError(error.LiveExecutionUnavailable, disabled);
-    try testing.expectEqual(@as(u8, 2), cli.exit_status(disabled, &stderr));
-    try contains(stderr.buffered(), "LiveExecutionUnavailable");
+    const missing_runtime = run_live_test(&(.{"live"} ++ live_options ++ .{ "--output-dir", path }), null_grants, streams, peer.provider());
+    try testing.expectError(error.MissingLiveRuntime, missing_runtime);
+    try testing.expectEqual(@as(u8, 2), cli.exit_status(missing_runtime, &stderr));
+    try contains(stderr.buffered(), "MissingLiveRuntime");
     try testing.expectEqualStrings("", stdout.buffered());
     try expect_live_redacted(streams, null_grants);
     try testing.expectEqual(0, peer.calls);
@@ -1382,12 +1382,12 @@ test "help lists scripted options and the live plan interface" {
         "--max-unresolved",
         "--max-attempts",
         "--plan",
-        "live --plan --api-url HTTPS_ORIGIN --event-id UUID",
+        "live --api-url HTTPS_ORIGIN --event-id UUID",
         "--connect-timeout",
         "--warm-connections",
         "--dns-refresh",
         "PASETO_TOKEN",
-        "Live execution is unavailable",
+        "Live execution can consume real test inventory",
         "--warmup-phase",
         "--phase",
         "--drain DURATION",

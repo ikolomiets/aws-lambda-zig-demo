@@ -1790,3 +1790,770 @@ test "dispatch provider owns distinct response writes and preserves slot and dea
     try testing.expectEqual(200, delivered.outcome.status);
     try testing.expectEqual(4, b[0]);
 }
+
+/// Entry point for the subprocess suite built by `test-runtime`.
+pub const main = Live.main;
+
+const Live = struct {
+    const cli = @import("seat_simulator_cli");
+    const paseto = @import("paseto");
+    const Io = std.Io;
+    const Allocator = std.mem.Allocator;
+    const event_uuid = "00000000-0000-0000-0000-000000000001";
+    const owner = "local-fixture-owner";
+    const expiry_text = "2099-01-01T00:00:00Z";
+    const loopback: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+
+    const Case = enum {
+        visit,
+        redirect,
+        unauthorized,
+        untrusted,
+        expired_after_prepare,
+        expired_after_preflight,
+        preparation,
+        idle,
+        stalled_post,
+        active_drain,
+        blocked_refresh,
+
+        fn interrupted(case: Case) bool {
+            return switch (case) {
+                .preparation, .idle, .stalled_post, .active_drain, .blocked_refresh => true,
+                else => false,
+            };
+        }
+
+        fn exit_code(case: Case) u8 {
+            if (case.interrupted()) return 130;
+            return if (case == .visit) 0 else 2;
+        }
+    };
+
+    pub fn main(init: std.process.Init) !u8 {
+        var args = std.process.Args.Iterator.init(init.minimal.args);
+        _ = args.next().?;
+        if (args.next()) |name| {
+            const case = std.meta.stringToEnum(Case, name).?;
+            return run_client(init, case, args.next().?, args.next().?);
+        }
+
+        const io = init.io;
+        const allocator = init.arena.allocator();
+        const executable = try std.process.executablePathAlloc(io, allocator);
+        var nonce: [16]u8 = undefined;
+        try io.randomSecure(&nonce);
+        const path = try std.fmt.allocPrint(allocator, "/tmp/seat-live-{x}", .{&nonce});
+        const cwd = Io.Dir.cwd();
+        try cwd.createDir(io, path, .fromMode(0o700));
+        defer cwd.deleteTree(io, path) catch {};
+        const dir = try cwd.openDir(io, path, .{ .iterate = true });
+        defer dir.close(io);
+        try generate_certificate(io, dir);
+        const token = try create_token(allocator);
+        var env: std.process.Environ.Map = .init(allocator);
+        try env.put("PASETO_TOKEN", token);
+
+        const first = try verify_with_timeout(init, executable, path, dir, &env, token, .visit);
+        for (std.enums.values(Case)) |case| {
+            const first_uuid = try verify_with_timeout(init, executable, path, dir, &env, token, case);
+            if (case == .visit) try testing.expect(first != first_uuid);
+        }
+        return 0;
+    }
+
+    fn generate_certificate(io: Io, dir: Io.Dir) !void {
+        var generate = try std.process.spawn(io, .{
+            .cwd = .{ .dir = dir },
+            .argv = &.{
+                "openssl", "req",          "-x509",   "-newkey",                     "rsa:2048", "-nodes",
+                "-keyout", "key.pem",      "-out",    "cert.pem",                    "-days",    "1",
+                "-subj",   "/CN=api.test", "-addext", "subjectAltName=DNS:api.test",
+            },
+            .stderr = .ignore,
+        });
+        defer generate.kill(io);
+        try testing.expectEqualDeep(std.process.Child.Term{ .exited = 0 }, try generate.wait(io));
+    }
+
+    fn create_token(allocator: Allocator) ![]const u8 {
+        const keys = try paseto.Ed25519.KeyPair.generateDeterministic(@splat(7));
+        var claims: paseto.PreparedClaims = undefined;
+        const expiry = try paseto.parse_expiration(expiry_text);
+        try claims.init(owner, &expiry, .null);
+        var random: std.Random.DefaultPrng = .init(7);
+        return claims.sign(allocator, random.random(), &keys.secret_key);
+    }
+
+    const LiveFixture = struct {
+        io: Io,
+        allocator: Allocator,
+        executable: []const u8,
+        path: []const u8,
+        dir: Io.Dir,
+        env: *const std.process.Environ.Map,
+        token: []const u8,
+        case: Case,
+
+        fn spawn_client(fixture: *const LiveFixture, port: u16) !std.process.Child {
+            var buffer: [64]u8 = undefined;
+            const origin = try std.fmt.bufPrint(&buffer, "https://api.test:{d}/", .{port});
+            return std.process.spawn(fixture.io, .{
+                .argv = &.{ fixture.executable, @tagName(fixture.case), origin, fixture.path },
+                .cwd = .{ .dir = fixture.dir },
+                .environ_map = fixture.env,
+                .stdout = .pipe,
+                .stderr = .pipe,
+            });
+        }
+    };
+
+    fn verify_with_timeout(
+        init: std.process.Init,
+        exe: []const u8,
+        path: []const u8,
+        dir: Io.Dir,
+        env: *const std.process.Environ.Map,
+        token: []const u8,
+        case: Case,
+    ) !u128 {
+        const output_dir = try std.fmt.allocPrint(init.gpa, "{s}/{s}-{d}", .{
+            path, @tagName(case), Io.Clock.awake.now(init.io).nanoseconds,
+        });
+        defer init.gpa.free(output_dir);
+        const fixture: LiveFixture = .{
+            .io = init.io,
+            .allocator = init.gpa,
+            .executable = exe,
+            .path = output_dir,
+            .dir = dir,
+            .env = env,
+            .token = token,
+            .case = case,
+        };
+        const Result = union(enum) { ran: anyerror!u128, timeout: Io.Cancelable!void };
+        var results: [2]Result = undefined;
+        var select: Io.Select(Result) = .init(init.io, &results);
+        defer select.cancelDiscard();
+        try select.concurrent(.ran, verify_case, .{&fixture});
+        const timeout: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(15) } };
+        try select.concurrent(.timeout, Io.Timeout.sleep, .{ timeout, init.io });
+        return switch (try select.await()) {
+            .ran => |result| result catch |err| {
+                std.log.err("live case {s}: {s}", .{ @tagName(case), @errorName(err) });
+                return err;
+            },
+            .timeout => {
+                std.log.err("live case {s} timed out", .{@tagName(case)});
+                return error.ProcessTimeout;
+            },
+        };
+    }
+
+    fn verify_case(fixture: *const LiveFixture) !u128 {
+        const io = fixture.io;
+        if (fixture.case == .preparation) {
+            var listener = try loopback.listen(io, .{});
+            defer listener.deinit(io);
+            var child = try fixture.spawn_client(listener.socket.address.getPort());
+            defer child.kill(io);
+            // The probe closes before the TLS connection. Leave that handshake stalled.
+            const probe = try listener.accept(io);
+            probe.close(io);
+            const handshake = try listener.accept(io);
+            defer handshake.close(io);
+            var bytes: [1]u8 = undefined;
+            var vectors = [_][]u8{&bytes};
+            try testing.expectEqual(@as(usize, 1), try handshake.read(io, &vectors));
+            try testing.expectEqual(@as(u8, 22), bytes[0]); // TLS handshake record.
+            const signaled_at = try interrupt(&child, io);
+            try verify_exit(fixture, &child, "", signaled_at);
+            return 0;
+        }
+
+        const port = try free_port(io);
+        var server = try start_server(io, fixture.dir, port);
+        defer server.kill(io);
+        try wait_for_server(io, port);
+        var child = try fixture.spawn_client(port);
+        defer child.kill(io);
+        var input: [8192]u8 = undefined;
+        var stream = server.stdout.?.readerStreaming(io, &input);
+
+        if (fixture.case == .untrusted or fixture.case == .expired_after_prepare) {
+            try verify_exit(fixture, &child, "", null);
+            try expect_no_input(server.stdout.?.handle);
+            return 0;
+        }
+
+        // Copy selected progress lines out of the pipe before wait consumes process state.
+        var lines: [4096]u8 = undefined;
+        var progress = child.stdout.?.readerStreaming(io, &lines);
+        var peer = try HttpsPeer.init(fixture, port);
+        defer peer.deinit();
+        const signaled_at = try peer.exercise(&stream.interface, server.stdin.?, &child, &progress.interface);
+        const output = try progress.interface.allocRemaining(fixture.allocator, .limited(64 * 1024));
+        defer fixture.allocator.free(output);
+        try verify_exit(fixture, &child, output, signaled_at);
+        try testing.expectEqual(@as(usize, 0), stream.interface.buffered().len);
+        try expect_no_input(server.stdout.?.handle);
+        try peer.verify_files();
+        return peer.first_uuid;
+    }
+
+    fn free_port(io: Io) !u16 {
+        var listener = try loopback.listen(io, .{});
+        defer listener.deinit(io);
+        return listener.socket.address.getPort();
+    }
+
+    fn start_server(io: Io, dir: Io.Dir, port: u16) !std.process.Child {
+        var buffer: [32]u8 = undefined;
+        const address = try std.fmt.bufPrint(&buffer, "127.0.0.1:{d}", .{port});
+        return std.process.spawn(io, .{
+            .cwd = .{ .dir = dir },
+            .argv = &.{
+                "openssl", "s_server", "-accept", address,   "-quiet", "-ign_eof",
+                "-cert",   "cert.pem", "-key",    "key.pem",
+            },
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .ignore,
+        });
+    }
+
+    fn wait_for_server(io: Io, port: u16) !void {
+        const address: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
+        for (0..100) |_| {
+            const connection = address.connect(io, .{ .mode = .stream }) catch |err| switch (err) {
+                error.ConnectionRefused => {
+                    try io.sleep(.fromMilliseconds(10), .awake);
+                    continue;
+                },
+                else => return err,
+            };
+            connection.close(io);
+            return;
+        }
+        return error.NoLoopbackServer;
+    }
+
+    fn interrupt(child: *const std.process.Child, io: Io) !i96 {
+        const now = Io.Clock.awake.now(io).nanoseconds;
+        try std.posix.kill(child.id.?, .INT);
+        return now;
+    }
+
+    fn expect_no_input(fd: std.posix.fd_t) !void {
+        var poll: [1]std.posix.pollfd = .{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        try testing.expectEqual(@as(c_int, 0), std.c.poll(&poll, poll.len, 20));
+    }
+
+    fn verify_exit(fixture: *const LiveFixture, child: *std.process.Child, output: []const u8, signaled_at: ?i96) !void {
+        const io = fixture.io;
+        var buffer: [1024]u8 = undefined;
+        var reader = child.stderr.?.readerStreaming(io, &buffer);
+        const diagnostics = try reader.interface.allocRemaining(fixture.allocator, .limited(8192));
+        defer fixture.allocator.free(diagnostics);
+        const term = try child.wait(io);
+        const expected: std.process.Child.Term = .{ .exited = fixture.case.exit_code() };
+        if (!std.meta.eql(expected, term)) std.log.err("live diagnostic: {s}", .{diagnostics});
+        try testing.expectEqualDeep(expected, term);
+        switch (fixture.case) {
+            .visit => {
+                try contains(output, "confirmed=1");
+                try contains(output, "posts=7 gets=7");
+                try contains(output, "attempts=14");
+                try contains(output, "stop_reason=attempt_limit");
+            },
+            .untrusted => try contains(diagnostics, "TlsInitializationFailed"),
+            .redirect => try contains(diagnostics, "unexpected_status"),
+            .unauthorized => {
+                try contains(diagnostics, "AuthenticationFailed");
+                try contains(output, "posts=5 gets=5");
+            },
+            .expired_after_prepare, .expired_after_preflight => {
+                try contains(diagnostics, "InsufficientTokenLifetime");
+            },
+            .idle => try contains(output, "fixture refresh joined"),
+            .stalled_post => try contains(output, "posts=5 gets=4"),
+            .active_drain => try contains(output, "posts=5 gets=6"),
+            .blocked_refresh => try contains(diagnostics, "cleanup deadline exceeded"),
+            else => {},
+        }
+        if (signaled_at) |at| {
+            const elapsed = Io.Clock.awake.now(io).nanoseconds - at;
+            if (fixture.case == .blocked_refresh) {
+                try testing.expect(elapsed >= 5 * ns_per_s);
+                try testing.expect(elapsed < 6 * ns_per_s);
+            } else {
+                try testing.expect(elapsed < 2 * ns_per_s);
+            }
+        }
+        for ([_][]const u8{ output, diagnostics }) |bytes| {
+            try testing.expect(std.mem.indexOf(u8, bytes, fixture.token) == null);
+        }
+    }
+
+    fn contains(haystack: []const u8, needle: []const u8) !void {
+        if (std.mem.indexOf(u8, haystack, needle) == null) {
+            std.log.err("expected {s} in {s}", .{ needle, haystack });
+            return error.ExpectedText;
+        }
+    }
+
+    const HttpsPeer = struct {
+        fixture: *const LiveFixture,
+        arena: std.heap.ArenaAllocator,
+        backend: simulator.VirtualOperations,
+        authority: []const u8,
+        first_uuid: u128 = 0,
+        reserve_uuid: u128 = 0,
+        latest_uuid: u128 = 0,
+        request_body: [1024]u8 = undefined,
+        request_length: usize = 0,
+        response_body: [4096]u8 = undefined,
+        now: http.Time = 0,
+
+        fn init(fixture: *const LiveFixture, port: u16) !HttpsPeer {
+            var arena: std.heap.ArenaAllocator = .init(fixture.allocator);
+            errdefer arena.deinit();
+            const allocator = arena.allocator();
+            const now_unix = Io.Clock.real.now(fixture.io).toSeconds();
+            const events = try allocator.dupe(seat.Event, &.{.{
+                .tenant = owner,
+                .event_id = 1,
+                .ledger = 1,
+                .timeout_seconds = 30,
+                .description = "Local fixture",
+                .created_at = now_unix - 60,
+                .sale_window = .{ .starts_at = now_unix - 30, .ends_at = now_unix + 60 },
+                .capacity_account_id = 1,
+                .allocation_account_id = 2,
+                .classes = &.{.{ .tag = try seat.Tag.init("general"), .total = 5, .tb_account_id = 3 }},
+                .state = .ready,
+            }});
+            return .{
+                .arena = arena,
+                .fixture = fixture,
+                .authority = try std.fmt.allocPrint(allocator, "api.test:{d}", .{port}),
+                .backend = try simulator.VirtualOperations.init(fixture.allocator, &.{
+                    .submission_url = "/operations",
+                    .tenant = owner,
+                    .events = events,
+                    .epoch_seconds = now_unix,
+                    .operation_count_max = 12,
+                    .terminal_delay_ns = 1,
+                }),
+            };
+        }
+
+        fn deinit(peer: *HttpsPeer) void {
+            peer.backend.deinit();
+            peer.arena.deinit();
+        }
+
+        fn exercise(peer: *HttpsPeer, reader: *Io.Reader, writer: Io.File, child: *std.process.Child, progress: *Io.Reader) !?i96 {
+            const fixture = peer.fixture;
+            const case = fixture.case;
+            const io = fixture.io;
+            try peer.read_post(reader, .get_event);
+            if (case == .redirect) {
+                var redirect_target = try loopback.listen(io, .{});
+                defer redirect_target.deinit(io);
+                var location: [128]u8 = undefined;
+                const header = try std.fmt.bufPrint(&location, "Location: http://127.0.0.1:{d}/trap\r\n", .{
+                    redirect_target.socket.address.getPort(),
+                });
+                try peer.reply(writer, "307 Temporary Redirect", header, "");
+                // The caller must finish immediately even though the redirect target never replies.
+                try read_until(progress, "final ");
+                try expect_no_input(redirect_target.socket.handle);
+                return null;
+            }
+            try peer.respond(writer, .POST, "/operations", peer.request_body[0..peer.request_length], false);
+            try peer.poll(reader, writer, true);
+            try peer.command(reader, writer, .check_seats);
+            if (case == .expired_after_preflight) return null;
+            if (case == .idle or case == .blocked_refresh) {
+                try wait_for_refresh(progress);
+                return try interrupt(child, io);
+            }
+
+            try peer.command(reader, writer, .get_event);
+            try peer.command(reader, writer, .check_seats);
+            try peer.read_post(reader, .reserve_seats);
+            if (case == .stalled_post) return try interrupt(child, io);
+            if (case == .visit) {
+                try peer.recover_reserve(reader, writer);
+                try peer.command(reader, writer, .confirm_seats);
+                try testing.expectEqual(@as(u32, 4), peer.backend.inventory(peer.now)[0][0]);
+                return null;
+            }
+            try peer.respond(writer, .POST, "/operations", peer.request_body[0..peer.request_length], false);
+            if (case == .unauthorized) {
+                try peer.read_poll(reader);
+                try peer.reply(writer, "401 Unauthorized", "", "");
+                return null;
+            }
+            if (case == .active_drain) {
+                try peer.read_poll(reader);
+                _ = try interrupt(child, io);
+                try peer.send_poll(writer, false);
+                try read_until(progress, "drain phase=drain");
+                try peer.read_poll(reader);
+                return try interrupt(child, io);
+            }
+
+            unreachable;
+        }
+
+        fn recover_reserve(peer: *HttpsPeer, reader: *Io.Reader, writer: Io.File) !void {
+            // Apply the original Reserve before reporting an ambiguous reply.
+            const original = peer.request_body[0..peer.request_length];
+            const original_reply = try peer.operation_reply(.POST, "/operations", original, false);
+            try testing.expectEqual(@as(u16, 200), original_reply.outcome.status);
+            try peer.reply(writer, "503 Service Unavailable", "", "");
+            for (0..2) |_| {
+                try peer.read_poll(reader);
+                try peer.reply(writer, "404 Not Found", "", "");
+            }
+            try testing.expectEqualStrings("POST /operations HTTP/1.1", try read_line(reader));
+            const length = try peer.headers(reader, true);
+            try testing.expectEqual(original.len, length);
+            var replay: [1024]u8 = undefined;
+            try reader.readSliceAll(replay[0..length]);
+            try testing.expectEqualStrings(original, replay[0..length]);
+            try peer.respond(writer, .POST, "/operations", replay[0..length], false);
+        }
+
+        fn command(peer: *HttpsPeer, reader: *Io.Reader, writer: Io.File, expected: std.meta.Tag(seat.Command)) !void {
+            try peer.read_post(reader, expected);
+            try peer.respond(writer, .POST, "/operations", peer.request_body[0..peer.request_length], false);
+            try peer.poll(reader, writer, true);
+        }
+
+        fn read_post(peer: *HttpsPeer, reader: *Io.Reader, expected: std.meta.Tag(seat.Command)) !void {
+            try testing.expectEqualStrings("POST /operations HTTP/1.1", try read_line(reader));
+            peer.request_length = try peer.headers(reader, true);
+            try reader.readSliceAll(peer.request_body[0..peer.request_length]);
+            var scratch: std.heap.ArenaAllocator = .init(peer.fixture.allocator);
+            defer scratch.deinit();
+            const input = try operation.parseInputJSON(scratch.allocator(), peer.request_body[0..peer.request_length], .{
+                .tenant = owner,
+                .now = 0,
+            });
+            try testing.expectEqualStrings("SeatReservation", input.name);
+            const command_body = try seat.command_from_value(scratch.allocator(), &input.body.?);
+            try testing.expectEqual(expected, std.meta.activeTag(command_body));
+            try testing.expectEqual(@as(u4, 4), @as(u4, @truncate(input.id >> 76)));
+            try testing.expectEqual(@as(u2, 2), @as(u2, @truncate(input.id >> 62)));
+            try testing.expect(input.id != peer.latest_uuid);
+            if (peer.first_uuid == 0) peer.first_uuid = input.id;
+            peer.latest_uuid = input.id;
+            switch (command_body) {
+                .get_event, .check_seats => |id| try testing.expectEqual(@as(u128, 1), id),
+                .reserve_seats => |reserve| {
+                    try testing.expectEqual(@as(u128, 1), reserve.event_id);
+                    try testing.expectEqualStrings("general", reserve.class.slice());
+                    try testing.expectEqual(@as(u32, 1), reserve.quantity);
+                    peer.reserve_uuid = input.id;
+                },
+                .confirm_seats => |confirm| {
+                    try testing.expectEqual(@as(u128, 1), confirm.event_id);
+                    try testing.expectEqual(peer.reserve_uuid, confirm.reservation_id);
+                },
+                else => unreachable,
+            }
+        }
+
+        fn poll(peer: *HttpsPeer, reader: *Io.Reader, writer: Io.File, terminal: bool) !void {
+            try peer.read_poll(reader);
+            try peer.send_poll(writer, terminal);
+        }
+
+        fn read_poll(peer: *HttpsPeer, reader: *Io.Reader) !void {
+            var uuid: [operation.uuid_string_size]u8 = undefined;
+            var line: [64]u8 = undefined;
+            const expected = try std.fmt.bufPrint(&line, "GET /operations/{s} HTTP/1.1", .{
+                operation.uuidToString(peer.latest_uuid, &uuid),
+            });
+            try testing.expectEqualStrings(expected, try read_line(reader));
+            try testing.expectEqual(@as(usize, 0), try peer.headers(reader, false));
+        }
+
+        fn send_poll(peer: *HttpsPeer, writer: Io.File, terminal: bool) !void {
+            var uuid: [operation.uuid_string_size]u8 = undefined;
+            var path: [64]u8 = undefined;
+            const query_path = try std.fmt.bufPrint(&path, "/operations/{s}", .{
+                operation.uuidToString(peer.latest_uuid, &uuid),
+            });
+            try peer.respond(writer, .GET, query_path, "", terminal);
+        }
+
+        fn headers(peer: *const HttpsPeer, reader: *Io.Reader, posting: bool) !usize {
+            var authorized = false;
+            var pinned = false;
+            var json_body = false;
+            var length: ?usize = null;
+            for (0..20) |_| {
+                const line = try read_line(reader);
+                if (line.len == 0) {
+                    try testing.expect(authorized);
+                    try testing.expect(pinned);
+                    try testing.expect(json_body);
+                    try testing.expectEqual(posting, length != null);
+                    return length orelse 0;
+                }
+                const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.BadHeader;
+                const name = line[0..colon];
+                const value = std.mem.trimStart(u8, line[colon + 1 ..], " ");
+                if (std.ascii.eqlIgnoreCase(name, "authorization")) {
+                    try testing.expect(!authorized);
+                    try testing.expect(std.mem.startsWith(u8, value, "Bearer "));
+                    try testing.expectEqualStrings(peer.fixture.token, value["Bearer ".len..]);
+                    authorized = true;
+                }
+                if (std.ascii.eqlIgnoreCase(name, "host")) {
+                    try testing.expect(!pinned);
+                    try testing.expectEqualStrings(peer.authority, value);
+                    pinned = true;
+                }
+                if (std.ascii.eqlIgnoreCase(name, "content-type")) {
+                    try testing.expect(!json_body);
+                    try testing.expectEqualStrings("application/json", value);
+                    json_body = true;
+                }
+                if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+                    try testing.expect(length == null);
+                    length = try std.fmt.parseInt(usize, value, 10);
+                    try testing.expect(length.? > 0 and length.? <= peer.request_body.len);
+                }
+            }
+            return error.TooManyHeaders;
+        }
+
+        fn operation_reply(peer: *HttpsPeer, method: @FieldType(http.Attempt, "method"), path: []const u8, body: []const u8, terminal: bool) !http.ProvidedReply {
+            peer.now += @intFromBool(terminal or method == .POST);
+            const provider = peer.backend.reply_provider();
+            return provider.provide(provider.context, &.{
+                .attempt = .{ .method = method, .url = path, .body = body },
+                .response = &peer.response_body,
+            }, peer.now);
+        }
+
+        fn respond(peer: *HttpsPeer, writer: Io.File, method: @FieldType(http.Attempt, "method"), path: []const u8, body: []const u8, terminal: bool) !void {
+            const reply_body = try peer.operation_reply(method, path, body, terminal);
+            try testing.expectEqual(@as(u16, 200), reply_body.outcome.status);
+            try peer.reply(writer, "200 OK", "Content-Type: application/json\r\n", peer.response_body[0..reply_body.length]);
+        }
+
+        fn reply(peer: *const HttpsPeer, writer: Io.File, status: []const u8, headers_text: []const u8, body: []const u8) !void {
+            var buffer: [4608]u8 = undefined;
+            const message = try std.fmt.bufPrint(&buffer, "HTTP/1.1 {s}\r\n{s}Content-Length: {d}\r\n\r\n{s}", .{
+                status, headers_text, body.len, body,
+            });
+            try writer.writeStreamingAll(peer.fixture.io, message);
+        }
+
+        fn verify_files(peer: *HttpsPeer) !void {
+            const fixture = peer.fixture;
+            const io = fixture.io;
+            const allocator = peer.arena.allocator();
+            const parent = try Io.Dir.cwd().openDir(io, fixture.path, .{ .iterate = true });
+            defer parent.close(io);
+            var entries = parent.iterate();
+            const entry = (try entries.next(io)) orelse return error.MissingRunDirectory;
+            const dir = try parent.openDir(io, entry.name, .{});
+            defer dir.close(io);
+            try testing.expect(try entries.next(io) == null);
+            const settings = try dir.readFileAlloc(io, "settings.json", allocator, .limited(64 * 1024));
+            const recovery = try dir.readFileAlloc(io, "recovery.jsonl", allocator, .limited(16 * 1024));
+            for ([_][]const u8{ settings, recovery }) |bytes| {
+                try testing.expect(std.mem.indexOf(u8, bytes, fixture.token) == null);
+                try testing.expect(std.mem.indexOf(u8, bytes, peer.authority) == null);
+            }
+            const effective = try parse_json(allocator, settings);
+            try testing.expectEqualStrings("live", effective.object.get("mode").?.string);
+            const inventory = effective.object.get("starting_inventory").?.array.items;
+            if (fixture.case == .redirect) {
+                try testing.expectEqual(@as(usize, 0), inventory.len);
+            } else {
+                try testing.expectEqual(@as(usize, 1), inventory.len);
+                const observed = inventory[0].object.get("observed_at_unix").?.integer;
+                try testing.expect(@abs(observed - Io.Clock.real.now(io).toSeconds()) < 30);
+            }
+
+            switch (fixture.case) {
+                .unauthorized, .stalled_post, .active_drain, .redirect => {
+                    var lines = std.mem.splitScalar(u8, recovery, '\n');
+                    const record = try parse_json(allocator, lines.next().?);
+                    try testing.expectEqualStrings("", lines.next().?);
+                    try testing.expect(lines.next() == null);
+                    const encoded = record.object.get("original_input_base64").?.string;
+                    const decoder = std.base64.standard.Decoder;
+                    const bytes = try allocator.alloc(u8, try decoder.calcSizeForSlice(encoded));
+                    try decoder.decode(bytes, encoded);
+                    try testing.expectEqualStrings(peer.request_body[0..peer.request_length], bytes);
+                    try testing.expectEqualStrings(owner, record.object.get("tenant").?.string);
+                    try testing.expectEqualStrings("live-owner", record.object.get("credential_ref").?.string);
+                    if (fixture.case == .unauthorized) {
+                        try testing.expectEqualStrings("authentication_failed", record.object.get("reason").?.string);
+                    }
+                },
+                else => try testing.expectEqualStrings("", recovery),
+            }
+        }
+    };
+
+    fn parse_json(allocator: Allocator, bytes: []const u8) !std.json.Value {
+        return std.json.parseFromSliceLeaky(std.json.Value, allocator, bytes, .{ .allocate = .alloc_always });
+    }
+
+    fn read_line(reader: *Io.Reader) ![]const u8 {
+        const line = try reader.takeDelimiter('\n') orelse return error.MissingRequest;
+        if (!std.mem.endsWith(u8, line, "\r")) return error.BadHttpLine;
+        return line[0 .. line.len - 1];
+    }
+
+    fn read_until(reader: *Io.Reader, marker: []const u8) !void {
+        for (0..100) |_| {
+            const line = try reader.takeDelimiter('\n') orelse return error.MissingProgress;
+            if (std.mem.startsWith(u8, line, marker)) return;
+        }
+        return error.MissingProgress;
+    }
+
+    fn wait_for_refresh(reader: *Io.Reader) !void {
+        var active = false;
+        var refreshing = false;
+        for (0..100) |_| {
+            const line = try reader.takeDelimiter('\n') orelse return error.MissingProgress;
+            active = active or std.mem.startsWith(u8, line, "phase phase=active");
+            refreshing = refreshing or std.mem.eql(u8, line, "fixture refresh waiting");
+            if (active and refreshing) return;
+        }
+        return error.MissingProgress;
+    }
+
+    fn run_client(init: std.process.Init, case: Case, authority: []const u8, path: []const u8) !u8 {
+        const signal = try cli.SignalHandler.install();
+        defer signal.restore();
+        var runtime: Io.Threaded = .init(init.gpa, .{});
+        defer runtime.deinit();
+        var out_buffer: [1024]u8 = undefined;
+        var err_buffer: [256]u8 = undefined;
+        var stdout = Io.File.stdout().writerStreaming(init.io, &out_buffer);
+        var stderr = Io.File.stderr().writerStreaming(init.io, &err_buffer);
+        FixtureNetwork.case = case;
+        const phase = switch (case) {
+            .idle, .blocked_refresh => "30s,0,10,20,50,100",
+            .visit => "3s,1,10,20,50,100",
+            else => "30s,1,10,20,50,100",
+        };
+        FixtureClock.io = init.io;
+        FixtureClock.expires_on_read = switch (case) {
+            .expired_after_prepare => 3,
+            .expired_after_preflight => 4,
+            else => null,
+        };
+        var vtable = init.io.vtable.*;
+        vtable.now = FixtureClock.now;
+        const cli_io: Io = .{ .userdata = init.io.userdata, .vtable = &vtable };
+        return cli.exit_status(cli.run_with_options(cli_io, init.gpa, &.{
+            "live",               "--api-url",                                                                    authority,         "--event-id",                                                     event_uuid,          "--output-dir",        path,
+            "--warm-connections", if (case == .visit or case == .preparation or case == .untrusted) "1" else "0", "--dns-refresh",   if (case == .blocked_refresh or case == .idle) "200ms" else "0s", "--connect-timeout", "30s",                 "--attempt-timeout",
+            "30s",                "--entry-weights",                                                              "0,1",             "--browse-delay",                                                 "0ns",               "--available-weights", "1,0,0",
+            "--reserved-weights", "1,0,0",                                                                        "--confirm-delay", "0ns",                                                            "--idle-delay",      "30s",                 "--poll-interval",
+            "100ms",              "--phase",                                                                      phase,             "--drain",                                                        "500ms",             "--backoff-initial",   "20ms",
+            "--warmup-phase",     "100ms,0,10,20,50,100",                                                         "--max-attempts",  if (case == .visit) "14" else "1000",                             "--recovery-grace",  "20ms",
+        }, .{ .stdout = &stdout.interface, .stderr = &stderr.interface }, .{
+            .environ = init.minimal.environ,
+            .live_runtime = &runtime,
+            .configure_live_backend = FixtureNetwork.configure,
+            .interrupt = cli.SignalHandler.level,
+            .on_drain_budget = cli.SignalHandler.set_drain_budget,
+        }), &stderr.interface);
+    }
+
+    const FixtureClock = struct {
+        var io: Io = undefined;
+        var expires_on_read: ?u32 = null;
+        var utc_reads: u32 = 0;
+
+        fn now(_: ?*anyopaque, clock: Io.Clock) Io.Timestamp {
+            if (clock == .real) {
+                // The first two reads validate inputs and timestamp settings.
+                // Move only the CLI clock. TLS still verifies at real UTC.
+                utc_reads += 1;
+                if (utc_reads == expires_on_read) {
+                    return (paseto.parse_expiration(expiry_text) catch unreachable).deadline;
+                }
+            }
+            return clock.now(io);
+        }
+    };
+
+    const FixtureNetwork = struct {
+        var case: Case = undefined;
+        var original: *const Io.VTable = undefined;
+        var vtable: Io.VTable = undefined;
+        var lookups: std.atomic.Value(u32) = .init(0);
+
+        fn configure(backend: *http.Backend) !void {
+            const client = &backend.live.?.client;
+            if (case != .untrusted) try client.ca_bundle.addCertsFromFilePath(
+                client.allocator,
+                client.io,
+                client.now.?,
+                Io.Dir.cwd(),
+                "cert.pem",
+            );
+            original = client.io.vtable;
+            vtable = original.*;
+            vtable.netLookup = lookup;
+            client.io.vtable = &vtable;
+        }
+
+        fn lookup(
+            userdata: ?*anyopaque,
+            host: Io.net.HostName,
+            queue: *Io.Queue(Io.net.HostName.LookupResult),
+            options: Io.net.HostName.LookupOptions,
+        ) Io.net.HostName.LookupError!void {
+            const io: Io = .{ .userdata = userdata, .vtable = original };
+            defer queue.close(io);
+            const fixture_host = std.mem.eql(u8, host.bytes, "api.test");
+            if (!fixture_host and !std.mem.eql(u8, host.bytes, "127.0.0.1")) {
+                return error.NameServerFailure;
+            }
+            if (fixture_host and (case == .blocked_refresh or case == .idle) and
+                lookups.fetchAdd(1, .monotonic) != 0)
+            {
+                const stdout = Io.File.stdout();
+                stdout.writeStreamingAll(io, "fixture refresh waiting\n") catch unreachable;
+                if (case == .idle) {
+                    defer {
+                        const protection = io.swapCancelProtection(.blocked);
+                        defer _ = io.swapCancelProtection(protection);
+                        stdout.writeStreamingAll(io, "fixture refresh joined\n") catch unreachable;
+                    }
+                    try io.sleep(.fromSeconds(30), .awake);
+                    return error.NameServerFailure;
+                }
+                // Model a system resolver call that the Threaded runtime cannot cancel.
+                var duration: std.posix.timespec = .{ .sec = 30, .nsec = 0 };
+                for (0..16) |_| {
+                    var remaining: std.posix.timespec = undefined;
+                    if (std.c.nanosleep(&duration, &remaining) == 0) break;
+                    duration = remaining;
+                }
+                return error.NameServerFailure;
+            }
+            queue.putOne(io, .{ .address = .{ .ip4 = .loopback(options.port) } }) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                error.Closed => unreachable,
+            };
+        }
+    };
+};
