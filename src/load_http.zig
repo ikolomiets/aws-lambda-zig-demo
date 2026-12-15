@@ -117,6 +117,10 @@ const Live = struct {
     ready: Io.Condition = .init,
 };
 
+pub const Interrupt = enum { none, drain, cancel };
+/// The source advances monotonically for the duration of a run.
+pub const InterruptSource = *const fn () Interrupt;
+
 pub const Backend = struct {
     allocator: std.mem.Allocator,
     slots: []Slot,
@@ -133,6 +137,11 @@ pub const Backend = struct {
     };
 
     const AttemptDeadline = union(enum) { absolute: Time, from_dispatch_ns: u64 };
+    const AdmissionGuard = struct {
+        cutoff: Time,
+        interrupt: ?InterruptSource,
+        observed: Interrupt,
+    };
 
     fn init(allocator: std.mem.Allocator, capacity: usize) !Backend {
         if (capacity == 0) return error.EmptyPool;
@@ -218,7 +227,12 @@ pub const Backend = struct {
 
     // The scheduler must recheck eligibility after taking the live mutex.
     // A missed cutoff leaves the attempt queued without consuming a handle.
-    fn submit(b: *Backend, request: Request, timing: AttemptDeadline, cutoff: ?Time) !?Submission {
+    fn submit(
+        b: *Backend,
+        request: Request,
+        timing: AttemptDeadline,
+        guard: ?AdmissionGuard,
+    ) !?Submission {
         if (b.closed != null) return error.Closed;
         if (b.live) |*l| l.mutex.lockUncancelable(l.client.io);
         defer if (b.live) |*l| l.mutex.unlock(l.client.io);
@@ -230,8 +244,11 @@ pub const Backend = struct {
         if (b.live) |*l| try l.origin.check(request.attempt.url);
         const handle = try std.math.add(u64, b.last, 1);
         const start = b.now();
-        if (cutoff) |time| {
-            if (start >= time) return null;
+        if (guard) |g| {
+            if (start >= g.cutoff) return null;
+            if (g.interrupt) |read| {
+                if (read() != g.observed) return null;
+            }
         }
         const deadline = switch (timing) {
             .absolute => |time| time,
@@ -526,6 +543,8 @@ pub const Scheduler = struct {
     stats: Stats = .{},
     stop_reason: StopReason = .profile_complete,
     observer_error: ?anyerror = null,
+    interrupt_observed: Interrupt = .none,
+    interrupt_drain_active: bool = false,
 
     pub const Config = struct {
         capacity: u32,
@@ -541,9 +560,13 @@ pub const Scheduler = struct {
         initial_route_credit: ?[]const u128 = null,
         /// Return with the backend open if every participant retires before shutdown.
         keep_backend_open_on_retirement: bool = false,
+        interrupt: ?InterruptSource = null,
+        /// Override the early drain for setup, which has its own scheduled settle phase.
+        interrupt_drain: ?Phase = null,
     };
 
-    pub const StopReason = enum { profile_complete, unresolved_limit, attempt_limit };
+    pub const StopReason = enum { profile_complete, unresolved_limit, attempt_limit, interrupted };
+    const interrupt_poll_ns = 20 * std.time.ns_per_ms;
 
     pub const Workload = struct {
         pending_max: u32,
@@ -770,6 +793,15 @@ pub const Scheduler = struct {
         }
         const count = config.phases[0].routes.len;
         if (count == 0) return error.InvalidProfile;
+        if (config.interrupt != null and config.drain_index == null) return error.InvalidProfile;
+        if (config.interrupt_drain) |phase| {
+            if (config.interrupt == null or config.drain_index.? == config.phases.len or
+                phase.demand.start != 0 or phase.demand.finish() != 0 or phase.routes.len != count)
+                return error.InvalidProfile;
+            for (phase.routes) |budget| {
+                if (budget.burst == 0) return error.InvalidProfile;
+            }
+        }
         if (config.initial_route_credit) |credit| {
             if (credit.len != count) return error.InvalidProfile;
         }
@@ -878,6 +910,10 @@ pub const Scheduler = struct {
     }
 
     fn current_phase(s: *const Scheduler) *const Phase {
+        if (s.interrupt_drain_active) {
+            assert(s.phase_index == s.config.drain_index.?);
+            return &s.config.interrupt_drain.?;
+        }
         return &s.config.phases[s.phase_index];
     }
 
@@ -926,6 +962,7 @@ pub const Scheduler = struct {
             }
             s.phase_start = s.updated;
             s.phase_index += 1;
+            s.interrupt_drain_active = false;
             if (s.phase_index == s.config.phases.len) {
                 if (s.phase_index == s.config.drain_index) s.observe_phase();
                 break;
@@ -963,6 +1000,7 @@ pub const Scheduler = struct {
             current.demand.population(s.phase_elapsed(), current.duration_ns);
         const count = target -| (if (open) s.phase_starts else s.stats.active);
         for (0..@min(count, batch)) |_| {
+            if (s.interrupt_pending()) break;
             const id = s.idle.first orelse {
                 if (open) {
                     s.stats.missed += target - s.phase_starts;
@@ -990,6 +1028,7 @@ pub const Scheduler = struct {
 
     fn check_workload(s: *Scheduler) void {
         const workload = s.config.workload orelse return;
+        if (s.interrupt_observed != .none) return;
         if (workload.attempts == workload.attempts_max) {
             s.stop_reason = .attempt_limit;
         } else if (!s.draining() and workload.unresolved >= workload.unresolved_max) {
@@ -1001,6 +1040,39 @@ pub const Scheduler = struct {
         s.phase_index = s.config.drain_index.?;
         s.phase_start = s.updated;
         s.observe_phase();
+    }
+
+    fn interrupt_level(s: *const Scheduler) Interrupt {
+        const read = s.config.interrupt orelse return .none;
+        return read();
+    }
+
+    fn interrupt_pending(s: *const Scheduler) bool {
+        return s.interrupt_level() != s.interrupt_observed;
+    }
+
+    fn update_interrupt(s: *Scheduler) bool {
+        const running = s.update(s.backend.now());
+        const level = s.interrupt_level();
+        if (level == s.interrupt_observed) return running;
+        assert(@backingInt(level) > @backingInt(s.interrupt_observed));
+        s.stop_reason = .interrupted;
+        if (!s.draining()) {
+            assert(s.interrupt_observed == .none);
+            s.phase_index = s.config.drain_index.?;
+            s.phase_start = s.updated;
+            s.interrupt_drain_active = s.config.interrupt_drain != null;
+            if (level == .drain) s.observe_phase();
+        }
+        // The owner may receive another interrupt during the drain announcement.
+        s.interrupt_observed = s.interrupt_level();
+        return running and s.interrupt_observed != .cancel and
+            s.phase_index < s.config.phases.len and s.current_phase().duration_ns > 0;
+    }
+
+    fn attempt_limit_reached(s: *const Scheduler) bool {
+        const workload = s.config.workload orelse return false;
+        return workload.attempts == workload.attempts_max;
     }
 
     fn observe_phase(s: *Scheduler) void {
@@ -1021,12 +1093,16 @@ pub const Scheduler = struct {
     }
 
     fn receive(s: *Scheduler, wake_at: Time) !?Completion {
-        const observer = s.config.observer orelse return s.backend.next(wake_at);
+        const observer = s.config.observer;
+        const poll_interrupt = s.config.interrupt != null and s.backend.live != null;
         while (true) {
-            const done = try s.backend.next(@min(wake_at, observer.next_at));
+            if (s.interrupt_pending()) return null;
+            var wait_until = @min(wake_at, if (observer) |o| o.next_at else wake_at);
+            if (poll_interrupt) wait_until = @min(wait_until, s.backend.now() +| interrupt_poll_ns);
+            const done = try s.backend.next(wait_until);
             if (done != null) return done;
             const now = s.backend.now();
-            if (now >= wake_at or observer.next_at >= wake_at or s.backend.closed != null) {
+            if (now >= wake_at or s.interrupt_pending() or s.backend.closed != null) {
                 return null;
             }
             // A progress-only wake leaves rate credit, timers and dispatch ordering untouched.
@@ -1049,6 +1125,7 @@ pub const Scheduler = struct {
     fn begin_drain(s: *Scheduler, scenario: anytype) !void {
         assert(s.draining());
         for (s.participants, 0..) |*p, id| {
+            if (s.interrupt_level() == .cancel) break;
             switch (p.state) {
                 .ready => {
                     if (p.attempt.method == .GET) continue;
@@ -1149,6 +1226,7 @@ pub const Scheduler = struct {
 
     fn wake(s: *Scheduler, scenario: anytype) !void {
         for (0..batch) |_| {
+            if (s.interrupt_pending()) break;
             if (s.timers == 0) break;
             const id = s.heap[0];
             const p = &s.participants[id];
@@ -1175,6 +1253,7 @@ pub const Scheduler = struct {
     fn wake_pending(s: *Scheduler, scenario: anytype) !void {
         const workload = s.config.workload orelse return;
         for (0..batch) |_| {
+            if (s.interrupt_pending()) break;
             if (workload.pending == workload.pending_max) break;
             const id = s.pending_waiters.first orelse break;
             // The timer batch can leave expired waiters for the next turn.
@@ -1203,10 +1282,11 @@ pub const Scheduler = struct {
     }
 
     fn dispatch(s: *Scheduler) !void {
-        assert(s.stop_reason != .attempt_limit);
+        assert(!s.attempt_limit_reached());
         var submitted: usize = 0;
         for (s.flights, 0..) |*flight, index| {
             if (submitted == batch) break;
+            if (s.interrupt_pending()) break;
             if (flight.handle != 0) continue;
             const now = s.backend.now();
             const boundary = s.phase_start + s.current_phase().duration_ns;
@@ -1224,7 +1304,11 @@ pub const Scheduler = struct {
             const admission = try s.backend.submit(.{
                 .attempt = p.attempt,
                 .response = s.buffer(index),
-            }, timing, @min(boundary, p.alarm)) orelse break;
+            }, timing, .{
+                .cutoff = @min(boundary, p.alarm),
+                .interrupt = s.config.interrupt,
+                .observed = s.interrupt_observed,
+            }) orelse break;
             if (admission == .busy) break;
             const accepted = admission.accepted;
             assert(accepted.dispatched >= now);
@@ -1385,18 +1469,18 @@ pub const Scheduler = struct {
             const previous = s.updated;
             for (0..batch) |_| {
                 const done = try s.receive(wake_at) orelse break;
-                if (!s.update(s.backend.now())) s.backend.close();
+                if (!s.update_interrupt()) s.backend.close();
                 try s.complete(&done, scenario);
                 if (s.observer_error) |err| return err;
                 if (s.backend.closed != null) return s.shutdown(scenario);
                 wake_at = s.updated;
             }
-            if (s.retired()) return;
-            const running = s.update(s.backend.now());
+            if (!s.interrupt_pending() and s.retired()) return;
+            const running = s.update_interrupt();
             if (s.observer_error) |err| return err;
             if (!running) return s.shutdown(scenario);
             try s.observe_progress(s.updated);
-            if (s.stop_reason == .attempt_limit) {
+            if (s.attempt_limit_reached()) {
                 // Allow accepted attempts to complete without extending the drain cutoff.
                 if (s.stats.in_flight == 0) return s.shutdown(scenario);
                 wake_at = s.phase_start + s.current_phase().duration_ns;
@@ -1410,6 +1494,10 @@ pub const Scheduler = struct {
             }
             try s.wake(scenario);
             if (!s.draining()) try s.wake_pending(scenario);
+            if (s.interrupt_pending()) {
+                wake_at = s.updated;
+                continue;
+            }
             if (s.retired()) return;
             if (s.draining() and !drain_started) {
                 wake_at = s.updated;
@@ -1418,7 +1506,7 @@ pub const Scheduler = struct {
             if (drain_started and s.stats.active == 0) return s.shutdown(scenario);
             try s.dispatch();
             if (s.observer_error) |err| return err;
-            wake_at = if (s.stop_reason == .attempt_limit) s.updated else s.next_wake();
+            wake_at = if (s.attempt_limit_reached()) s.updated else s.next_wake();
 
             // Bound zero-delay feedback loops even on a frozen virtual clock.
             same_time_turns = if (s.updated == previous) same_time_turns + 1 else 0;
@@ -1427,6 +1515,7 @@ pub const Scheduler = struct {
     }
 
     fn retired(s: *const Scheduler) bool {
+        if (s.interrupt_observed != .none) return false;
         if (!s.config.keep_backend_open_on_retirement or s.idle.first != null or s.stats.active > 0)
             return false;
         assert(s.stats.in_flight == 0);

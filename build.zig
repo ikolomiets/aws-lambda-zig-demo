@@ -1395,6 +1395,21 @@ pub fn build(b: *std.Build) void {
     const run_seat_simulator_cli_tests = b.addRunArtifact(seat_simulator_cli_tests);
     seat_simulator_test_step.dependOn(&run_seat_simulator_cli_tests.step);
     test_step.dependOn(seat_simulator_test_step);
+    const seat_simulator_interrupt = b.addExecutable(.{
+        .name = "seat-simulator-interrupt-test",
+        .root_module = b.createModule(.{
+            .target = b.graph.host,
+            .optimize = .safe,
+            .root_source_file = b.path("tests/seat_simulator_interrupt.zig"),
+            .imports = &.{
+                .{ .name = "seat_simulator_cli", .module = seat_simulator_cli },
+                .{ .name = "load_http", .module = load_http },
+            },
+        }),
+    });
+    const run_seat_simulator_interrupt = b.addRunArtifact(seat_simulator_interrupt);
+    run_seat_simulator_interrupt.has_side_effects = true;
+    runtime_test_step.dependOn(&run_seat_simulator_interrupt.step);
     test_step.dependOn(&run_log_tests.step);
     test_step.dependOn(&run_seat_metrics_tests.step);
     test_step.dependOn(&run_seat_reservation_tests.step);

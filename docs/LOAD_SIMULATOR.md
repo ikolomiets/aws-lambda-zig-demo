@@ -34,7 +34,7 @@ The following work extends the scripted visits to a measurable workload.
 |---|---|---|
 | 1 | [Seat Reservation scenario](#proposed-seat-reservation-scenario) | Manage live credentials. |
 | 2 | [Statistical reporting](#proposed-experiment-report) | Produce per-Eventgoer summaries, histograms, percentiles, confirmation rates and business outcomes by command and Visit. |
-| 3 | [Simulator CLI](#run-settings-and-shutdown) | Run live workloads, drain on interruption and write private run reports and recovery records. |
+| 3 | [Simulator CLI](#run-settings-and-shutdown) | Run live workloads and bound cleanup if a system call stalls. |
 | 4 | [Progressive polling](#compare-two-policies) | Vary the delay after healthy pending responses and compare query traffic, observation latency and confirmation rates against fixed polling. |
 | 5 | [Integration and benchmarking](#proposed-experiments) | Exercise complete visits at scale, calibrate against local HTTPS and measure live capacity for a stated host, request mix and rate. |
 
@@ -1134,6 +1134,20 @@ sum must fit in 64 bits. The available and reserved decision weights may all
 be zero to leave at that step. A delay takes one duration or an inclusive
 `MIN..MAX` range, such as `200ms..1s`. Use a unit on each endpoint.
 
+#### Interrupting a run
+
+The first Ctrl-C or SIGINT stops new Visits and POST dispatch, including POSTs
+queued for retry. During preflight or the workload, the simulator uses the full
+configured `--drain` interval and its GET budget to observe Operations already
+submitted. A drain in progress keeps its original deadline. The drain can finish
+early when the simulator has nothing left to observe.
+
+A second SIGINT cancels outstanding attempts and skips the remaining drain.
+The simulator collects accepted attempts, finalizes interrupted Visits and
+flushes [recovery records](#private-run-files) before reporting
+`stop_reason=interrupted` and exiting 130. Cleanup failures still produce a
+diagnostic. A stalled system call can delay cleanup.
+
 #### Private run files
 
 Every run creates a fresh owner-only directory in the current working directory
@@ -1404,9 +1418,6 @@ redacted copy of versioned settings with the run seed, process identifier,
 compiler and source revision. Validate weights, fixture access, deadlines,
 rates, bursts, slot count and total attempt ceiling before starting.
 
-Planned signal handling stops new commands, bounds the drain, cancels
-remaining attempts, joins workers and flushes recovery records on interruption.
-
 
 ## Measurements
 
@@ -1525,7 +1536,7 @@ root with the pinned packages provisioned in `zig-pkg`.
 | `zig build build-seat-simulator --system zig-pkg` | Install the host executable at `zig-out/bin/seat-simulator`. |
 | `zig build test-seat-simulator --system zig-pkg` | [Exact-request and virtual peer tests](../tests/seat_simulator.zig) cover discovery, fresh refreshes, class switches, timed decisions, repeat visits, limits, Result validation, Reserve recovery and shutdown, plus listing limits, concurrent visits, contention, expiry and replay after a lost Reserve reply. [CLI tests](../tests/seat_simulator_cli.zig) cover deterministic runs, fixture configuration, Visit Policy, open and closed admission, slot and route limits, and warm-up counters and inventory. |
 | `zig build test --system zig-pkg` | The aggregate offline suite includes the scripted suites and the [backend and scheduler tests](../tests/load_http.zig), including rate ramps, missed arrivals, deadlines and shutdown. |
-| `zig build test-runtime --system zig-pkg` | The [runtime suite](agents/local-checks.md#runtime-integration-checks) includes [loopback HTTP and HTTPS tests](../tests/load_http_runtime.zig) for connection reuse, verification, address failover, refresh, framing and cancellation. It needs loopback socket access and OpenSSL 3 or 4. |
+| `zig build test-runtime --system zig-pkg` | The [runtime suite](agents/local-checks.md#runtime-integration-checks) includes [loopback HTTP and HTTPS tests](../tests/load_http_runtime.zig) and [SIGINT subprocess tests](../tests/seat_simulator_interrupt.zig). It needs loopback socket access and OpenSSL 3 or 4. |
 
 The [10,000-participant case](../tests/load_http.zig#L471-L510) issues one
 synthetic GET per participant through seven slots. It checks each delivery,

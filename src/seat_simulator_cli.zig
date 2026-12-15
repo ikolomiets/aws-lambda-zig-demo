@@ -73,6 +73,7 @@ const usage =
     \\  --drain DURATION            Observe pending Operations for up to 60s by default (0s skips).
     \\  --drain-get-rate N          GETs per second during drain (default 50, 0 pauses).
     \\  --drain-get-burst N         Positive GET burst during drain (default 100).
+    \\  Ctrl-C starts GET-only drain. A second Ctrl-C cancels outstanding attempts.
     \\
     \\Repeatable fixture options
     \\  --event-id UUID              Declare and allow a Seat Event.
@@ -283,19 +284,63 @@ const OptionsIterator = struct {
 
 pub const Output = struct { stdout: *Writer, stderr: *Writer };
 
+/// One host invocation owns the process-wide SIGINT disposition.
+pub const SignalHandler = struct {
+    previous: std.posix.Sigaction,
+    var count: u32 = 0;
+
+    pub fn install() SignalHandler {
+        @atomicStore(u32, &count, 0, .monotonic);
+        var previous: std.posix.Sigaction = undefined;
+        std.posix.sigaction(.INT, &.{
+            .handler = .{ .handler = on_signal },
+            .mask = std.posix.sigemptyset(),
+            .flags = std.posix.SA.RESTART,
+        }, &previous);
+        return .{ .previous = previous };
+    }
+
+    pub fn restore(handler: *const SignalHandler) void {
+        std.posix.sigaction(.INT, &handler.previous, null);
+    }
+
+    fn on_signal(_: std.posix.SIG) callconv(.c) void {
+        // A saturating count preserves cancellation when signals arrive on different threads.
+        if (@cmpxchgStrong(u32, &count, 0, 1, .monotonic, .monotonic) != null) {
+            @atomicStore(u32, &count, 2, .monotonic);
+        }
+    }
+
+    pub fn level() http.Interrupt {
+        return switch (@atomicLoad(u32, &count, .monotonic)) {
+            0 => .none,
+            1 => .drain,
+            2 => .cancel,
+            else => unreachable,
+        };
+    }
+};
+
 pub fn main(init: std.process.Init) u8 {
+    const signal = SignalHandler.install();
+    defer signal.restore();
     var stdout_buffer: [1024]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(init.io, &stdout_buffer);
     var stderr_buffer: [256]u8 = undefined;
     var stderr = std.Io.File.stderr().writerStreaming(init.io, &stderr_buffer);
-    execute(init, .{ .stdout = &stdout.interface, .stderr = &stderr.interface }) catch |err| {
-        stderr.interface.print("seat-simulator: {s}. See --help for usage.\n", .{
-            @errorName(err),
-        }) catch return 2;
-        stderr.interface.flush() catch return 2;
-        return 2;
+    return exit_status(execute(init, .{ .stdout = &stdout.interface, .stderr = &stderr.interface }), &stderr.interface);
+}
+
+pub fn exit_status(result: anyerror!void, stderr: *Writer) u8 {
+    var status: u8 = 0;
+    result catch |err| {
+        status = 2;
+        if (err != error.Interrupted) {
+            stderr.print("seat-simulator: {s}. See --help for usage.\n", .{@errorName(err)}) catch {};
+            stderr.flush() catch {};
+        }
     };
-    return 0;
+    return if (SignalHandler.level() != .none) 130 else status;
 }
 
 fn execute(init: std.process.Init, output: Output) !void {
@@ -304,10 +349,13 @@ fn execute(init: std.process.Init, output: Output) !void {
     var iterator = std.process.Args.Iterator.init(init.minimal.args);
     _ = iterator.next();
     while (iterator.next()) |argument| {
+        if (SignalHandler.level() != .none) break;
         if (arguments.items.len == argument_count_max) return error.TooManyArguments;
         try arguments.append(init.gpa, argument);
     }
-    try run(init.io, init.gpa, arguments.items, output);
+    try run_with_options(init.io, init.gpa, arguments.items, output, .{
+        .interrupt = SignalHandler.level,
+    });
 }
 
 /// Run the CLI with arguments after the executable name.
@@ -323,6 +371,57 @@ pub fn run_with_peer(
     output: Output,
     peer: ?http.ReplyProvider,
 ) !void {
+    try run_with_options(io, allocator, arguments, output, .{ .peer = peer });
+}
+
+pub const RunOptions = struct {
+    peer: ?http.ReplyProvider = null,
+    interrupt: ?http.InterruptSource = null,
+
+    fn check(options: *const RunOptions) error{Interrupted}!void {
+        const read = options.interrupt orelse return;
+        if (read() != .none) return error.Interrupted;
+    }
+};
+
+pub fn run_with_options(
+    io: std.Io,
+    allocator: Allocator,
+    arguments: []const []const u8,
+    output: Output,
+    options: RunOptions,
+) !void {
+    var progress: Progress = .{ .output = output };
+    const result = run_configured(io, allocator, arguments, &progress, &options);
+    const interrupted = if (options.check()) |_| false else |_| true;
+    const failure: ?anyerror = if (result) |_| null else |err| if (err == error.Interrupted) null else err;
+    if (progress.started or interrupted) {
+        if (!progress.stdout_failed) {
+            progress.write_final(failure, interrupted) catch |err| {
+                if (interrupted) try write_interruption(output.stderr);
+                return err;
+            };
+        } else if (interrupted) {
+            try write_interruption(output.stderr);
+        }
+    }
+    return result;
+}
+
+fn write_interruption(stderr: *Writer) !void {
+    try stderr.writeAll("seat-simulator: stop_reason=interrupted\n");
+    try stderr.flush();
+}
+
+fn run_configured(
+    io: std.Io,
+    allocator: Allocator,
+    arguments: []const []const u8,
+    progress: *Progress,
+    run_options: *const RunOptions,
+) !void {
+    const output = progress.output;
+    try run_options.check();
     if (arguments.len > argument_count_max) return error.TooManyArguments;
     const options = if (arguments.len > 0 and std.mem.eql(u8, arguments[0], "scripted"))
         arguments[1..]
@@ -350,6 +449,7 @@ pub fn run_with_peer(
     try settings.preferences.validate();
     try settings.visit_policy.validate();
     const setup = try prepare_setup(&settings, &profile, events.len);
+    try run_options.check();
     try warn_get_sweep(output.stderr, &settings, &profile, &setup);
     try output.stderr.flush();
     if (settings.plan) {
@@ -372,18 +472,11 @@ pub fn run_with_peer(
     try std.json.Stringify.value(path[0..path_len], .{}, output.stdout);
     try output.stdout.writeByte('\n');
     try output.stdout.flush();
-    var progress: Progress = .{ .output = output };
-    var failure: ?anyerror = null;
-    run_scripted(allocator, &snapshot, &files, &progress, peer) catch |err| {
-        failure = err;
-    };
-    files.finish() catch |err| {
-        failure = err;
-    };
-    if (!progress.stdout_failed) {
-        try progress.write_final(failure, files.recorded.count());
-    }
-    if (failure) |err| return err;
+    progress.started = true;
+    const result = run_scripted(allocator, &snapshot, &files, progress, run_options);
+    progress.recovery_count = files.recorded.count();
+    try files.finish();
+    try result;
 }
 
 fn parse_settings(arena: Allocator, arguments: []const []const u8) !Settings {
@@ -1193,6 +1286,8 @@ fn inventory_classes(
 
 const Progress = struct {
     output: Output,
+    started: bool = false,
+    recovery_count: usize = 0,
     started_at: http.Time = 0,
     elapsed_ns: http.Time = 0,
     phase: enum { startup, preflight, warmup, active, drain } = .startup,
@@ -1223,7 +1318,13 @@ const Progress = struct {
         event: Scheduler.Observation,
     ) !void {
         const self: *Progress = @ptrCast(@alignCast(context));
-        if (event == .phase) return;
+        if (event == .phase) {
+            if (scheduler.stop_reason == .interrupted) {
+                self.capture(scheduler, scheduler.phase_start);
+                try self.line("drain");
+            }
+            return;
+        }
         self.capture(scheduler, event.progress);
         try self.line("progress");
     }
@@ -1267,9 +1368,11 @@ const Progress = struct {
         errdefer self.stdout_failed = true;
         const stdout = self.output.stdout;
         try self.write_counts(label);
-        try stdout.print(" unresolved={d} stop_reason={s}\n", .{
-            self.unresolved, @tagName(self.stop_reason),
-        });
+        try stdout.print(" unresolved={d}", .{self.unresolved});
+        if (self.stop_reason != .interrupted) {
+            try stdout.print(" stop_reason={s}", .{@tagName(self.stop_reason)});
+        }
+        try stdout.writeByte('\n');
         try stdout.flush();
     }
 
@@ -1285,15 +1388,23 @@ const Progress = struct {
         });
     }
 
-    fn write_final(self: *Progress, failure: ?anyerror, unresolved: usize) !void {
+    fn write_final(self: *Progress, failure: ?anyerror, interrupted: bool) !void {
         self.active_eventgoers = 0;
         self.pending = 0;
         const stdout = self.output.stdout;
-        try self.write_counts(if (failure == null) "final status=completed" else "final status=failed");
+        const status = if (failure != null) "final status=failed" else if (interrupted)
+            "final status=interrupted"
+        else
+            "final status=completed";
+        try self.write_counts(status);
         try stdout.print(" peak_participants={d} peak_slots={d} peak_pending={d}" ++
             " attempts={d} unresolved={d} stop_reason={s}\n", .{
-            self.peak_participants, self.peak_slots,                                                            self.peak_pending, self.posts + self.gets,
-            unresolved,             if (failure != null) @errorName(failure.?) else @tagName(self.stop_reason),
+            self.peak_participants, self.peak_slots, self.peak_pending, self.posts + self.gets,
+            self.recovery_count,
+            if (interrupted) "interrupted" else if (failure) |err|
+                @errorName(err)
+            else
+                @tagName(self.stop_reason),
         });
         try stdout.flush();
     }
@@ -1304,8 +1415,9 @@ fn run_scripted(
     snapshot: *RunSettings,
     files: *RunFiles,
     progress: *Progress,
-    peer_override: ?http.ReplyProvider,
+    options: *const RunOptions,
 ) !void {
+    try options.check();
     const settings = snapshot.settings;
     const events = snapshot.events;
     assert(events.len > 0);
@@ -1320,7 +1432,7 @@ fn run_scripted(
         .faults = settings.faults.items,
     });
     defer peer.deinit();
-    var backend = try http.Backend.scripted_provider(allocator, settings.slots, peer_override orelse
+    var backend = try http.Backend.scripted_provider(allocator, settings.slots, options.peer orelse
         peer.reply_provider());
     defer {
         backend.close();
@@ -1348,10 +1460,11 @@ fn run_scripted(
         &workload,
         progress,
         &observer,
+        options,
     );
     progress.setup_posts = progress.posts;
     progress.setup_gets = progress.gets;
-    try run_profile(allocator, snapshot, files, &peer, &backend, &workload, &credit, progress, &observer);
+    try run_profile(allocator, snapshot, files, &peer, &backend, &workload, &credit, progress, &observer, options);
 }
 
 fn run_preflight(
@@ -1363,6 +1476,7 @@ fn run_preflight(
     workload: *Scheduler.Workload,
     progress: *Progress,
     observer: *Scheduler.Observer,
+    options: *const RunOptions,
 ) ![2]u128 {
     const settings = snapshot.settings;
     const setup = snapshot.setup;
@@ -1391,6 +1505,12 @@ fn run_preflight(
         .workload = workload,
         .keep_backend_open_on_retirement = true,
         .observer = observer,
+        .interrupt = options.interrupt,
+        .interrupt_drain = if (options.interrupt != null) .{
+            .duration_ns = settings.drain_ns,
+            .demand = .{ .start = 0 },
+            .routes = &settings.drain_routes,
+        } else null,
     });
     defer scheduler.deinit();
     progress.phase = .preflight;
@@ -1398,12 +1518,14 @@ fn run_preflight(
     const result = scheduler.run(&preflight);
     progress.capture(&scheduler, backend.now());
     const scheduler_failed = if (result) |_| false else |_| true;
-    progress.failures += @intFromBool(preflight.failure != null or scheduler_failed);
+    progress.failures += @intFromBool(scheduler_failed or
+        (preflight.failure != null and scheduler.stop_reason != .interrupted));
     try save_preflight_recovery(files, &preflight, &scheduler, backend.now(), result);
     const details_count = preflight.checked + @intFromBool(!preflight.reading_details);
     snapshot.observations = observations[0..details_count];
     try files.write_settings(snapshot);
     try result;
+    try options.check();
 
     {
         const stdout = progress.output.stdout;
@@ -1513,6 +1635,7 @@ fn run_profile(
     credit: *const [2]u128,
     progress: *Progress,
     observer: *Scheduler.Observer,
+    options: *const RunOptions,
 ) !void {
     const setup_attempts = workload.attempts;
     const settings = snapshot.settings;
@@ -1522,6 +1645,7 @@ fn run_profile(
     var initialized: usize = 0;
     defer for (participants[0..initialized]) |*participant| participant.visit.deinit();
     for (participants, 0..) |*participant, id| {
+        try options.check();
         try init_participant(allocator, settings, id, participant, files);
         initialized += 1;
     }
@@ -1550,6 +1674,7 @@ fn run_profile(
         .workload = workload,
         .initial_route_credit = credit,
         .observer = observer,
+        .interrupt = options.interrupt,
     });
     defer scheduler.deinit();
     const result = scheduler.run(&report);
