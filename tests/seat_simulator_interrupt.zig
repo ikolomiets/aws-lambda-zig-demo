@@ -12,13 +12,36 @@ const Case = enum {
     scheduled_drain,
     cleanup_failure,
     live_wait,
+    blocked_setup,
+    blocked_cleanup,
+    blocked_drain,
+    blocked_scheduled_drain,
+    blocked_cancel,
+    blocked_empty_drain,
+    slow_normal_run,
+
+    fn watchdog_case(case: Case) bool {
+        return switch (case) {
+            .blocked_setup,
+            .blocked_cleanup,
+            .blocked_drain,
+            .blocked_scheduled_drain,
+            .blocked_cancel,
+            .blocked_empty_drain,
+            .slow_normal_run,
+            => true,
+            else => false,
+        };
+    }
 
     fn at_gate(case: Case, line: []const u8) bool {
         const prefix = switch (case) {
             .preflight => "progress phase=preflight phase_index=0 elapsed_ns=1500000000 ",
-            .queued_reserve => "progress phase=active phase_index=1 elapsed_ns=3200000000 ",
-            .drain, .cancel, .cleanup_failure => "progress phase=active phase_index=1 elapsed_ns=8700000000 ",
+            .queued_reserve, .blocked_empty_drain => "progress phase=active phase_index=1 elapsed_ns=3200000000 ",
+            .drain, .cancel, .cleanup_failure, .blocked_cleanup, .blocked_drain, .blocked_cancel => "progress phase=active phase_index=1 elapsed_ns=8700000000 ",
             .scheduled_drain => "progress phase=drain phase_index=2 elapsed_ns=8700000000 ",
+            .blocked_scheduled_drain => "drain phase=drain ",
+            .blocked_setup, .slow_normal_run => "startup phase=startup ",
             .live_wait => "ready live_wait",
         };
         return std.mem.startsWith(u8, line, prefix);
@@ -66,9 +89,10 @@ fn verify_child(io: Io, allocator: std.mem.Allocator, exe: []const u8, parent: [
         .argv = &.{ exe, @tagName(case), parent },
         .stdin = .pipe,
         .stdout = .pipe,
-        .stderr = if (case == .cleanup_failure) .pipe else .inherit,
+        .stderr = if (case == .cleanup_failure or case.watchdog_case()) .pipe else .inherit,
     });
     defer child.kill(io);
+    if (case.watchdog_case()) return verify_watchdog(io, allocator, &child, case);
     var buffer: [1024]u8 = undefined;
     var output = child.stdout.?.readerStreaming(io, &buffer);
     var arena: std.heap.ArenaAllocator = .init(allocator);
@@ -76,9 +100,11 @@ fn verify_child(io: Io, allocator: std.mem.Allocator, exe: []const u8, parent: [
     var report: Io.Writer.Allocating = .init(arena.allocator());
     var run_path: ?[]const u8 = null;
     var signals: u8 = 0;
+    var first_signal: ?Io.Timestamp = null;
     while (try output.interface.takeDelimiter('\n')) |line| {
         if (case.at_gate(line)) {
             if (signals != 0) return error.DuplicateReadiness;
+            first_signal = Io.Clock.awake.now(io);
             try std.posix.kill(child.id.?, .INT);
             signals += 1;
             if (case != .live_wait) try child.stdin.?.writeStreamingAll(io, "\n");
@@ -113,6 +139,8 @@ fn verify_child(io: Io, allocator: std.mem.Allocator, exe: []const u8, parent: [
     }
     try std.testing.expectEqual(@as(u8, if (case == .cancel) 2 else 1), signals);
     try std.testing.expectEqualDeep(std.process.Child.Term{ .exited = 130 }, try child.wait(io));
+    const exit_ms = first_signal.?.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
+    try std.testing.expect(exit_ms < 4000);
     if (case == .live_wait) return;
     const dir = try Io.Dir.openDirAbsolute(io, run_path orelse return error.MissingRunDirectory, .{});
     defer dir.close(io);
@@ -143,7 +171,7 @@ fn verify_child(io: Io, allocator: std.mem.Allocator, exe: []const u8, parent: [
             try contains(report.written(), "dispositions=success,success,unresolved");
         },
         .cleanup_failure => {},
-        .live_wait => unreachable,
+        else => unreachable,
     }
     if (case != .cleanup_failure) try contains(final, "unresolved=1 stop_reason=interrupted");
     try std.testing.expectEqual(1, std.mem.count(u8, recovery, "\n"));
@@ -153,6 +181,65 @@ fn verify_child(io: Io, allocator: std.mem.Allocator, exe: []const u8, parent: [
     const request = try arena.allocator().alloc(u8, try decoder.calcSizeForSlice(original));
     try decoder.decode(request, original);
     try contains(request, if (case == .preflight) "get_event" else "reserve_seats");
+}
+
+fn verify_watchdog(io: Io, allocator: std.mem.Allocator, child: *std.process.Child, case: Case) !void {
+    var buffer: [1024]u8 = undefined;
+    var output = child.stdout.?.readerStreaming(io, &buffer);
+    const stdin = child.stdin.?;
+    var started: ?Io.Timestamp = null;
+    var final = false;
+    var reported_drain = false;
+    while (try output.interface.takeDelimiter('\n')) |line| {
+        if (case.at_gate(line)) {
+            try std.testing.expect(started == null);
+            if (case == .blocked_scheduled_drain) try Io.sleep(io, .fromMilliseconds(900), .awake);
+            started = Io.Clock.awake.now(io);
+            if (case == .slow_normal_run) {
+                try Io.sleep(io, .fromMilliseconds(5300), .awake);
+            } else {
+                try std.posix.kill(child.id.?, .INT);
+            }
+            if (case != .blocked_setup and case != .blocked_scheduled_drain) {
+                try stdin.writeStreamingAll(io, "\n");
+            }
+        }
+        if (std.mem.startsWith(u8, line, "drain phase=")) {
+            reported_drain = true;
+            if (case == .blocked_cancel) {
+                try Io.sleep(io, .fromMilliseconds(500), .awake);
+                started = Io.Clock.awake.now(io);
+                try std.posix.kill(child.id.?, .INT);
+                try Io.sleep(io, .fromMilliseconds(600), .awake);
+                try std.posix.kill(child.id.?, .INT);
+            }
+        }
+        if (std.mem.startsWith(u8, line, "final status=")) final = true;
+    }
+    const from = started orelse return error.MissingReadiness;
+    const elapsed_ms = from.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
+    const normal = case == .slow_normal_run;
+    try std.testing.expectEqual(normal or case == .blocked_cleanup, final);
+    if (case == .blocked_cancel) try std.testing.expect(reported_drain);
+    if (normal) return std.testing.expectEqualDeep(std.process.Child.Term{ .exited = 0 }, try child.wait(io));
+
+    const expected_ms: i64 = switch (case) {
+        .blocked_drain => 7000,
+        .blocked_scheduled_drain => 6100,
+        else => 5000,
+    };
+    if (elapsed_ms < expected_ms - 100 or elapsed_ms > expected_ms + 450) {
+        std.log.err("expected exit after {d} ms, observed {d} ms", .{ expected_ms, elapsed_ms });
+        return error.UnexpectedExitTime;
+    }
+    if (case != .blocked_cleanup) {
+        var stderr_buffer: [256]u8 = undefined;
+        var stderr = child.stderr.?.readerStreaming(io, &stderr_buffer);
+        const diagnostics = try stderr.interface.allocRemaining(allocator, .limited(2048));
+        defer allocator.free(diagnostics);
+        try contains(diagnostics, "interrupted cleanup deadline exceeded");
+    }
+    try std.testing.expectEqualDeep(std.process.Child.Term{ .exited = 130 }, try child.wait(io));
 }
 
 fn last_line(output: []const u8) []const u8 {
@@ -168,7 +255,7 @@ fn contains(haystack: []const u8, needle: []const u8) !void {
 }
 
 fn run_child(init: std.process.Init, case: Case, parent: []const u8) !u8 {
-    const handler = cli.SignalHandler.install();
+    const handler = try cli.SignalHandler.install();
     defer handler.restore();
     if (case == .live_wait) return live_wait(init);
     var buffer: [1024]u8 = undefined;
@@ -179,20 +266,53 @@ fn run_child(init: std.process.Init, case: Case, parent: []const u8) !u8 {
     var stderr_buffer: [256]u8 = undefined;
     var stderr = Io.File.stderr().writerStreaming(init.io, &stderr_buffer);
     const phase = switch (case) {
-        .queued_reserve => "6s,1,1,1,50,100",
-        .scheduled_drain => "5s,1,10,20,50,100",
+        .queued_reserve, .blocked_empty_drain => "6s,1,1,1,50,100",
+        .scheduled_drain, .blocked_scheduled_drain => "5s,1,10,20,50,100",
         else => "6s,1,10,20,50,100",
     };
+    const fast = case == .queued_reserve or case == .blocked_empty_drain;
     const args = [_][]const u8{
-        "--output-dir",        parent,                                          "--entry-weights",    "0,1",                                           "--browse-delay",      "0ns",
-        "--available-weights", "1,0,0",                                         "--reserved-weights", "1,0,0",                                         "--confirm-delay",     "30s",
-        "--phase",             phase,                                           "--drain",            "200ms",                                         "--progress-interval", "100ms",
-        "--completion-delay",  if (case == .queued_reserve) "0ns" else "500ms", "--http-delay",       if (case == .queued_reserve) "0ns" else "400ms",
+        "--output-dir",        parent,                       "--entry-weights",    "0,1",                                       "--browse-delay",      "0ns",
+        "--available-weights", "1,0,0",                      "--reserved-weights", "1,0,0",                                     "--confirm-delay",     "30s",
+        "--phase",             phase,                        "--drain",            if (case.watchdog_case()) "2s" else "200ms", "--progress-interval", "100ms",
+        "--completion-delay",  if (fast) "0ns" else "500ms", "--http-delay",       if (fast) "0ns" else "400ms",
     };
     return cli.exit_status(cli.run_with_options(init.io, init.gpa, &args, .{
         .stdout = &gate.writer,
         .stderr = &stderr.interface,
-    }, .{ .interrupt = cli.SignalHandler.level }), &stderr.interface);
+    }, .{
+        .interrupt = cli.SignalHandler.level,
+        .on_drain_budget = cli.SignalHandler.set_drain_budget,
+    }), &stderr.interface);
+}
+
+// Leave no space for the watchdog diagnostic when final stdout also stalls.
+fn fill_stderr() !void {
+    const fd = std.posix.STDERR_FILENO;
+    const flags = std.c.fcntl(fd, std.posix.F.GETFL);
+    if (flags == -1) return error.GetStderrFlags;
+    const nonblocking: c_int = @bitCast(std.posix.O{ .NONBLOCK = true });
+    if (std.c.fcntl(fd, std.posix.F.SETFL, flags | nonblocking) == -1) {
+        return error.SetStderrFlags;
+    }
+    const buffer: [4096]u8 = @splat(' ');
+    for (0..1024) |_| {
+        const result = std.c.write(fd, &buffer, buffer.len);
+        switch (std.posix.errno(result)) {
+            .SUCCESS => continue,
+            .AGAIN => break,
+            else => return error.FillStderr,
+        }
+    } else return error.StderrPipeTooLarge;
+    for (0..buffer.len) |_| {
+        const result = std.c.write(fd, &buffer, 1);
+        switch (std.posix.errno(result)) {
+            .SUCCESS => continue,
+            .AGAIN => break,
+            else => return error.FillStderr,
+        }
+    } else return error.StderrPipeTooLarge;
+    if (std.c.fcntl(fd, std.posix.F.SETFL, flags) == -1) return error.RestoreStderrFlags;
 }
 
 const Gate = struct {
@@ -209,11 +329,21 @@ const Gate = struct {
         const stdout = Io.File.stdout();
         stdout.writeStreamingAll(gate.io, bytes) catch return error.WriteFailed;
         writer.end = 0;
+        if (gate.case.watchdog_case()) {
+            const blocked = switch (gate.case) {
+                .blocked_cleanup => std.mem.indexOf(u8, bytes, "final status=") != null,
+                .blocked_drain, .blocked_cancel, .blocked_empty_drain => std.mem.startsWith(u8, bytes, "drain phase="),
+                else => false,
+            };
+            if (blocked) {
+                if (gate.case == .blocked_cleanup) fill_stderr() catch return error.WriteFailed;
+                try gate.read_release();
+            }
+            if (gate.case == .slow_normal_run and gate.case.at_gate(bytes)) try gate.read_release();
+        }
         const cancel = gate.case == .cancel and std.mem.startsWith(u8, bytes, "drain phase=");
-        if (gate.case.at_gate(bytes) or cancel) {
-            var storage: [1]u8 = undefined;
-            var input = Io.File.stdin().readerStreaming(gate.io, &storage);
-            _ = input.interface.takeByte() catch return error.WriteFailed;
+        if ((gate.case != .slow_normal_run and gate.case.at_gate(bytes)) or cancel) {
+            try gate.read_release();
             // The signal may still be pending when the parent releases the pipe.
             const expected: http.Interrupt = if (cancel) .cancel else .drain;
             for (0..100) |_| {
@@ -229,6 +359,12 @@ const Gate = struct {
         const last = data[data.len - 1];
         for (0..splat) |_| stdout.writeStreamingAll(gate.io, last) catch return error.WriteFailed;
         return written + splat * last.len;
+    }
+
+    fn read_release(gate: *const Gate) Io.Writer.Error!void {
+        var storage: [1]u8 = undefined;
+        var input = Io.File.stdin().readerStreaming(gate.io, &storage);
+        _ = input.interface.takeByte() catch return error.WriteFailed;
     }
 };
 

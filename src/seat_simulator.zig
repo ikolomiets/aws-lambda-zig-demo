@@ -363,6 +363,9 @@ pub const Visit = struct {
         const now = event.now;
         // Completion, queue expiry and shutdown return the attempt bytes before this callback.
         assert(self.operations_finished < self.options.visit_policy.steps_max);
+        if (event.workload) |workload| {
+            if (self.pending.?.first_post_at != null) workload.finish_observation();
+        }
         const disposition: Disposition = switch (decision.*) {
             .action => if (self.pending.?.first_post_at == null) .unsent else .stopped,
             .stopped => |stop| if (stop.unresolved)
@@ -867,6 +870,7 @@ pub const Preflight = struct {
             else
                 .{ .stopped = stopped },
         }
+        if (self.pending.?.first_post_at != null) workload.finish_observation();
         workload.finish_operation(self.needs_recovery());
         // Preserve the submitted identity and original bytes until the caller reports failure.
         if (self.failure != null) return .stop;

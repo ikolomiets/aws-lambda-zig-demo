@@ -268,6 +268,7 @@ pub const PendingOperation = struct {
                     .deadline = queue_deadline,
                     // The observation clock for the first POST starts at dispatch.
                     .timeout_from_dispatch_ns = if (awaiting_first_post) timeout_ns else null,
+                    .starts_observation = awaiting_first_post,
                     .due = self.next_attempt_at,
                     .attempt = .{
                         .method = if (kind == .query) .GET else .POST,

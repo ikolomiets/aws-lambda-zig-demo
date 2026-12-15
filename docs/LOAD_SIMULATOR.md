@@ -34,7 +34,7 @@ The following work extends the scripted visits to a measurable workload.
 |---|---|---|
 | 1 | [Seat Reservation scenario](#proposed-seat-reservation-scenario) | Manage live credentials. |
 | 2 | [Statistical reporting](#proposed-experiment-report) | Produce per-Eventgoer summaries, histograms, percentiles, confirmation rates and business outcomes by command and Visit. |
-| 3 | [Simulator CLI](#run-settings-and-shutdown) | Run live workloads and bound cleanup if a system call stalls. |
+| 3 | [Simulator CLI](#run-settings-and-shutdown) | Run live workloads. |
 | 4 | [Progressive polling](#compare-two-policies) | Vary the delay after healthy pending responses and compare query traffic, observation latency and confirmation rates against fixed polling. |
 | 5 | [Integration and benchmarking](#proposed-experiments) | Exercise complete visits at scale, calibrate against local HTTPS and measure live capacity for a stated host, request mix and rate. |
 
@@ -317,7 +317,8 @@ require no setup.
 
 The setup timeout applies separately to each connection. System DNS can
 block independently, especially on macOS. Cancellation joins outstanding
-work before releasing its storage.
+work before releasing its storage. The Seat Simulator's
+[SIGINT deadline](#interrupting-a-run) also covers blocked setup.
 
 #### During measurement
 
@@ -1146,7 +1147,16 @@ A second SIGINT cancels outstanding attempts and skips the remaining drain.
 The simulator collects accepted attempts, finalizes interrupted Visits and
 flushes [recovery records](#private-run-files) before reporting
 `stop_reason=interrupted` and exiting 130. Cleanup failures still produce a
-diagnostic. A stalled system call can delay cleanup.
+diagnostic when output is available.
+
+An independent watchdog starts before setup and uses monotonic elapsed time.
+The first SIGINT allows the remaining drain time plus five seconds for cleanup.
+The five seconds start sooner when the drain finishes early, when no Operation
+can be observed, or when a second SIGINT cancels the drain. Further signals
+cannot extend the deadline. At expiry the watchdog forces exit 130 even if a
+system call or output write is blocked. Forced termination can omit recovery
+records, leave a partial final record, or prevent the final report from reaching
+stdout. Normal runs run without a watchdog deadline.
 
 #### Private run files
 
@@ -1536,7 +1546,7 @@ root with the pinned packages provisioned in `zig-pkg`.
 | `zig build build-seat-simulator --system zig-pkg` | Install the host executable at `zig-out/bin/seat-simulator`. |
 | `zig build test-seat-simulator --system zig-pkg` | [Exact-request and virtual peer tests](../tests/seat_simulator.zig) cover discovery, fresh refreshes, class switches, timed decisions, repeat visits, limits, Result validation, Reserve recovery and shutdown, plus listing limits, concurrent visits, contention, expiry and replay after a lost Reserve reply. [CLI tests](../tests/seat_simulator_cli.zig) cover deterministic runs, fixture configuration, Visit Policy, open and closed admission, slot and route limits, and warm-up counters and inventory. |
 | `zig build test --system zig-pkg` | The aggregate offline suite includes the scripted suites and the [backend and scheduler tests](../tests/load_http.zig), including rate ramps, missed arrivals, deadlines and shutdown. |
-| `zig build test-runtime --system zig-pkg` | The [runtime suite](agents/local-checks.md#runtime-integration-checks) includes [loopback HTTP and HTTPS tests](../tests/load_http_runtime.zig) and [SIGINT subprocess tests](../tests/seat_simulator_interrupt.zig). It needs loopback socket access and OpenSSL 3 or 4. |
+| `zig build test-runtime --system zig-pkg` | The [runtime suite](agents/local-checks.md#runtime-integration-checks) includes [loopback HTTP and HTTPS tests](../tests/load_http_runtime.zig) and [SIGINT subprocess tests](../tests/seat_simulator_interrupt.zig) for graceful shutdown and forced exit with blocked setup or output. It needs loopback socket access and OpenSSL 3 or 4. |
 
 The [10,000-participant case](../tests/load_http.zig#L471-L510) issues one
 synthetic GET per participant through seven slots. It checks each delivery,

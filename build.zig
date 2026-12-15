@@ -1366,6 +1366,7 @@ pub fn build(b: *std.Build) void {
     const seat_simulator_cli = b.createModule(.{
         .target = b.graph.host,
         .optimize = optimize,
+        .link_libc = true,
         .root_source_file = b.path("src/seat_simulator_cli.zig"),
         .imports = &.{
             .{ .name = "load_http", .module = load_http },

@@ -284,51 +284,35 @@ const OptionsIterator = struct {
 
 pub const Output = struct { stdout: *Writer, stderr: *Writer };
 
-/// One host invocation owns the process-wide SIGINT disposition.
-pub const SignalHandler = struct {
-    previous: std.posix.Sigaction,
-    var count: u32 = 0;
+pub fn main(init: std.process.Init.Minimal) u8 {
+    const signal = SignalHandler.install() catch |err| {
+        std.log.err("seat-simulator: failed to start shutdown watchdog: {s}", .{@errorName(err)});
+        return 2;
+    };
+    const status = run_host(init);
+    signal.restore();
+    return if (SignalHandler.level() != .none) 130 else status;
+}
 
-    pub fn install() SignalHandler {
-        @atomicStore(u32, &count, 0, .monotonic);
-        var previous: std.posix.Sigaction = undefined;
-        std.posix.sigaction(.INT, &.{
-            .handler = .{ .handler = on_signal },
-            .mask = std.posix.sigemptyset(),
-            .flags = std.posix.SA.RESTART,
-        }, &previous);
-        return .{ .previous = previous };
-    }
-
-    pub fn restore(handler: *const SignalHandler) void {
-        std.posix.sigaction(.INT, &handler.previous, null);
-    }
-
-    fn on_signal(_: std.posix.SIG) callconv(.c) void {
-        // A saturating count preserves cancellation when signals arrive on different threads.
-        if (@cmpxchgStrong(u32, &count, 0, 1, .monotonic, .monotonic) != null) {
-            @atomicStore(u32, &count, 2, .monotonic);
-        }
-    }
-
-    pub fn level() http.Interrupt {
-        return switch (@atomicLoad(u32, &count, .monotonic)) {
-            0 => .none,
-            1 => .drain,
-            2 => .cancel,
-            else => unreachable,
-        };
-    }
-};
-
-pub fn main(init: std.process.Init) u8 {
-    const signal = SignalHandler.install();
-    defer signal.restore();
+fn run_host(init: std.process.Init.Minimal) u8 {
+    const use_safe_allocator = builtin.mode == .debug or builtin.mode == .safe;
+    var safe_allocator: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    const allocator = if (use_safe_allocator) safe_allocator.allocator() else std.heap.c_allocator;
+    defer if (use_safe_allocator) {
+        _ = safe_allocator.deinit();
+    };
+    var threaded: std.Io.Threaded = .init(allocator, .{
+        .argv0 = .init(init.args),
+        .environ = init.environ,
+    });
+    defer threaded.deinit();
+    const io = threaded.io();
     var stdout_buffer: [1024]u8 = undefined;
-    var stdout = std.Io.File.stdout().writerStreaming(init.io, &stdout_buffer);
+    var stdout = std.Io.File.stdout().writerStreaming(io, &stdout_buffer);
     var stderr_buffer: [256]u8 = undefined;
-    var stderr = std.Io.File.stderr().writerStreaming(init.io, &stderr_buffer);
-    return exit_status(execute(init, .{ .stdout = &stdout.interface, .stderr = &stderr.interface }), &stderr.interface);
+    var stderr = std.Io.File.stderr().writerStreaming(io, &stderr_buffer);
+    const output: Output = .{ .stdout = &stdout.interface, .stderr = &stderr.interface };
+    return exit_status(execute(io, allocator, init.args, output), output.stderr);
 }
 
 pub fn exit_status(result: anyerror!void, stderr: *Writer) u8 {
@@ -343,20 +327,166 @@ pub fn exit_status(result: anyerror!void, stderr: *Writer) u8 {
     return if (SignalHandler.level() != .none) 130 else status;
 }
 
-fn execute(init: std.process.Init, output: Output) !void {
+fn execute(io: std.Io, allocator: Allocator, args: std.process.Args, output: Output) !void {
     var arguments: std.ArrayList([]const u8) = .empty;
-    defer arguments.deinit(init.gpa);
-    var iterator = std.process.Args.Iterator.init(init.minimal.args);
+    defer arguments.deinit(allocator);
+    var iterator = std.process.Args.Iterator.init(args);
     _ = iterator.next();
     while (iterator.next()) |argument| {
         if (SignalHandler.level() != .none) break;
         if (arguments.items.len == argument_count_max) return error.TooManyArguments;
-        try arguments.append(init.gpa, argument);
+        try arguments.append(allocator, argument);
     }
-    try run_with_options(init.io, init.gpa, arguments.items, output, .{
+    try run_with_options(io, allocator, arguments.items, output, .{
         .interrupt = SignalHandler.level,
+        .on_drain_budget = SignalHandler.set_drain_budget,
     });
 }
+
+/// Owns the process-wide SIGINT handler and shutdown watchdog.
+pub const SignalHandler = struct {
+    const posix = std.posix;
+
+    const cleanup_ms = 5 * std.time.ms_per_s;
+    const poll_ms = 10;
+    const unarmed = std.math.maxInt(u64);
+    const State = enum(u8) { watching, finished, expired };
+
+    previous: posix.Sigaction,
+    watchdog: std.Thread,
+    reporter: std.Thread,
+
+    var state: State = .finished;
+    var deadline_ms: u64 = unarmed;
+    var cancelled: bool = false;
+    // Positive values hold a drain allowance. Negative values hold an absolute drain cutoff.
+    var drain_ms: i64 = 0;
+
+    pub fn install() !@This() {
+        std.debug.assert(@atomicLoad(State, &state, .monotonic) == .finished);
+        @atomicStore(u64, &deadline_ms, unarmed, .monotonic);
+        @atomicStore(bool, &cancelled, false, .monotonic);
+        @atomicStore(i64, &drain_ms, 0, .monotonic);
+        @atomicStore(State, &state, .watching, .monotonic);
+        var previous: posix.Sigaction = undefined;
+        posix.sigaction(.INT, &.{
+            .handler = .{ .handler = on_signal },
+            .mask = posix.sigemptyset(),
+            .flags = posix.SA.RESTART,
+        }, &previous);
+        errdefer posix.sigaction(.INT, &previous, null);
+        const watchdog = std.Thread.spawn(.{}, watch, .{}) catch |err| {
+            @atomicStore(State, &state, .finished, .monotonic);
+            return err;
+        };
+        errdefer stop(watchdog);
+        const reporter = try std.Thread.spawn(.{}, report, .{});
+        return .{ .previous = previous, .watchdog = watchdog, .reporter = reporter };
+    }
+
+    pub fn restore(handler: *const @This()) void {
+        stop(handler.watchdog);
+        handler.reporter.join();
+        posix.sigaction(.INT, &handler.previous, null);
+    }
+
+    fn stop(watchdog: std.Thread) void {
+        _ = @cmpxchgStrong(State, &state, .watching, .finished, .monotonic, .monotonic);
+        watchdog.join();
+    }
+
+    pub fn level() http.Interrupt {
+        if (@atomicLoad(bool, &cancelled, .monotonic)) return .cancel;
+        return if (@atomicLoad(u64, &deadline_ms, .monotonic) == unarmed) .none else .drain;
+    }
+
+    pub fn set_drain_budget(budget: http.Scheduler.DrainBudget) void {
+        const window: i64 = switch (budget) {
+            .none => 0,
+            .available => |ns| @intCast(to_ms(ns)),
+            .remaining => |ns| cutoff: {
+                const previous_budget = @atomicLoad(i64, &drain_ms, .seq_cst);
+                const cutoff: i64 = @intCast(monotonic_ms() + to_ms(ns));
+                break :cutoff if (previous_budget < 0) @max(previous_budget, -cutoff) else -cutoff;
+            },
+        };
+        // Publish the budget before checking for SIGINT. The handler publishes the deadline before
+        // rechecking the budget, so at least one side applies a concurrent reduction.
+        @atomicStore(i64, &drain_ms, window, .seq_cst);
+        if (@atomicLoad(u64, &deadline_ms, .seq_cst) != unarmed) {
+            tighten_deadline(monotonic_ms(), window);
+        }
+    }
+
+    fn on_signal(_: posix.SIG) callconv(.c) void {
+        // The monotonic clock and lock-free atomics are safe in a signal handler.
+        const now = monotonic_ms();
+        const window = @atomicLoad(i64, &drain_ms, .seq_cst);
+        const deadline = drain_end_ms(now, window) + cleanup_ms;
+        if (@cmpxchgStrong(u64, &deadline_ms, unarmed, deadline, .seq_cst, .seq_cst) == null) {
+            tighten_deadline(now, @atomicLoad(i64, &drain_ms, .seq_cst));
+        } else {
+            tighten_deadline(now, 0);
+            @atomicStore(bool, &cancelled, true, .monotonic);
+        }
+    }
+
+    fn tighten_deadline(now: u64, window: i64) void {
+        _ = @atomicRmw(u64, &deadline_ms, .Min, drain_end_ms(now, window) + cleanup_ms, .seq_cst);
+    }
+
+    fn drain_end_ms(now: u64, window: i64) u64 {
+        return if (window < 0) @max(now, @as(u64, @intCast(-window))) else now + @as(u64, @intCast(window));
+    }
+
+    fn to_ms(ns: u64) u64 {
+        return @intCast(@divFloor(@as(u65, ns) + std.time.ns_per_ms - 1, std.time.ns_per_ms));
+    }
+
+    fn monotonic_ms() u64 {
+        var time: posix.timespec = undefined;
+        const result = std.c.clock_gettime(.MONOTONIC, &time);
+        std.debug.assert(result == 0);
+        return @as(u64, @intCast(time.sec)) * std.time.ms_per_s +
+            @as(u64, @intCast(time.nsec)) / std.time.ns_per_ms;
+    }
+
+    fn sleep_ms(ms: u64) void {
+        _ = std.c.nanosleep(&.{ .sec = 0, .nsec = @intCast(ms * std.time.ns_per_ms) }, null);
+    }
+
+    fn watch() void {
+        // A normal run can last indefinitely. Only SIGINT arms the deadline.
+        while (@atomicLoad(State, &state, .monotonic) == .watching) {
+            const deadline = @atomicLoad(u64, &deadline_ms, .monotonic);
+            if (deadline != unarmed and monotonic_ms() >= deadline) {
+                if (@cmpxchgStrong(State, &state, .watching, .expired, .monotonic, .monotonic) != null) return;
+                // Give the independent writer a chance to report the overrun, even if stderr blocks.
+                sleep_ms(2 * poll_ms);
+                std.c._exit(130);
+            }
+            sleep_ms(poll_ms);
+        }
+    }
+
+    fn report() void {
+        var mask = posix.sigemptyset();
+        posix.sigaddset(&mask, .PIPE);
+        var previous_mask: posix.sigset_t = undefined;
+        if (std.c.pthread_sigmask(posix.SIG.BLOCK, &mask, &previous_mask) != 0) return;
+        while (true) {
+            switch (@atomicLoad(State, &state, .monotonic)) {
+                .watching => sleep_ms(poll_ms),
+                .finished => return,
+                .expired => {
+                    const message = "seat-simulator: interrupted cleanup deadline exceeded\n";
+                    _ = std.c.write(posix.STDERR_FILENO, message.ptr, message.len);
+                    return;
+                },
+            }
+        }
+    }
+};
 
 /// Run the CLI with arguments after the executable name.
 pub fn run(io: std.Io, allocator: Allocator, arguments: []const []const u8, output: Output) !void {
@@ -377,6 +507,7 @@ pub fn run_with_peer(
 pub const RunOptions = struct {
     peer: ?http.ReplyProvider = null,
     interrupt: ?http.InterruptSource = null,
+    on_drain_budget: ?Scheduler.DrainBudget.Observer = null,
 
     fn check(options: *const RunOptions) error{Interrupted}!void {
         const read = options.interrupt orelse return;
@@ -1442,6 +1573,7 @@ fn run_scripted(
         .pending_max = settings.pending_max orelse settings.capacity,
         .unresolved_max = settings.unresolved_max,
         .attempts_max = settings.attempts_max,
+        .on_drain_budget = options.on_drain_budget,
     };
     var observations: [seat.events_count_max]Preflight.Observation = undefined;
     progress.started_at = backend.now();

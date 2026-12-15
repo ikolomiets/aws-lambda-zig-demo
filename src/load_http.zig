@@ -568,6 +568,15 @@ pub const Scheduler = struct {
     pub const StopReason = enum { profile_complete, unresolved_limit, attempt_limit, interrupted };
     const interrupt_poll_ns = 20 * std.time.ns_per_ms;
 
+    /// The time available for GET-only observation if the host is interrupted now.
+    pub const DrainBudget = union(enum) {
+        none,
+        available: u64,
+        remaining: u64,
+
+        pub const Observer = *const fn (DrainBudget) void;
+    };
+
     pub const Workload = struct {
         pending_max: u32,
         unresolved_max: u64,
@@ -576,6 +585,9 @@ pub const Scheduler = struct {
         peak_pending: u32 = 0,
         unresolved: u64 = 0,
         attempts: u64 = 0,
+        on_drain_budget: ?DrainBudget.Observer = null,
+        observing: u32 = 0,
+        drain_budget: DrainBudget = .none,
 
         pub fn start_operation(workload: *Workload) void {
             assert(workload.pending < workload.pending_max);
@@ -586,7 +598,33 @@ pub const Scheduler = struct {
         pub fn finish_operation(workload: *Workload, unresolved: bool) void {
             assert(workload.pending > 0);
             workload.pending -= 1;
+            assert(workload.observing <= workload.pending);
             workload.unresolved += @intFromBool(unresolved);
+        }
+
+        fn start_observation(workload: *Workload) void {
+            if (workload.on_drain_budget == null) return;
+            assert(workload.observing < workload.pending);
+            workload.observing += 1;
+            if (workload.observing == 1) workload.publish_drain_budget();
+        }
+
+        pub fn finish_observation(workload: *Workload) void {
+            if (workload.on_drain_budget == null) return;
+            assert(workload.observing > 0);
+            workload.observing -= 1;
+            if (workload.observing == 0) workload.publish_drain_budget();
+        }
+
+        fn set_drain_budget(workload: *Workload, budget: DrainBudget) void {
+            if (std.meta.eql(workload.drain_budget, budget)) return;
+            workload.drain_budget = budget;
+            if (workload.observing > 0) workload.publish_drain_budget();
+        }
+
+        fn publish_drain_budget(workload: *const Workload) void {
+            const report = workload.on_drain_budget orelse return;
+            report(if (workload.observing == 0) .none else workload.drain_budget);
         }
     };
 
@@ -667,6 +705,8 @@ pub const Scheduler = struct {
             deadline: Time,
             /// Give the accepted exchange a separate timeout measured from dispatch.
             timeout_from_dispatch_ns: ?u64 = null,
+            /// An accepted first POST makes this Operation eligible for drain observation.
+            starts_observation: bool = false,
             /// Override the due time used to measure admission delay.
             due: ?Time = null,
         },
@@ -742,6 +782,7 @@ pub const Scheduler = struct {
         route: usize = undefined,
         attempt: Attempt = undefined,
         timeout_from_dispatch_ns: ?u64 = null,
+        starts_observation: bool = false,
         post_in_flight_at: ?Time = null,
     };
 
@@ -944,6 +985,7 @@ pub const Scheduler = struct {
                 route.credit = @min(route.credit + added, @as(u128, budget.burst) * token);
             }
             if (to < duration) {
+                s.report_drain_budget(now);
                 if (s.config.model == .open and s.idle.first == null and to > 0) {
                     // Count overdue starts while the pool is still full. A start due
                     // now can use an ID released by a completion on this turn.
@@ -963,6 +1005,7 @@ pub const Scheduler = struct {
             s.phase_start = s.updated;
             s.phase_index += 1;
             s.interrupt_drain_active = false;
+            s.report_drain_budget(now);
             if (s.phase_index == s.config.phases.len) {
                 if (s.phase_index == s.config.drain_index) s.observe_phase();
                 break;
@@ -1026,6 +1069,34 @@ pub const Scheduler = struct {
         return s.phase_index >= (s.config.drain_index orelse return false);
     }
 
+    fn report_drain_budget(s: *const Scheduler, now: Time) void {
+        const workload = s.config.workload orelse return;
+        if (workload.on_drain_budget == null) return;
+        const drain_index = s.config.drain_index orelse return;
+        if (s.phase_index == s.config.phases.len or
+            (s.attempt_limit_reached() and s.stats.in_flight == 0))
+        {
+            return workload.set_drain_budget(.none);
+        }
+        if (s.draining()) {
+            const end = s.phase_start + s.current_phase().duration_ns;
+            return workload.set_drain_budget(if (now >= end) .none else .{
+                .remaining = @intCast(end - now),
+            });
+        }
+        const duration_ns = if (s.config.interrupt_drain) |phase|
+            phase.duration_ns
+        else if (drain_index < s.config.phases.len)
+            s.config.phases[drain_index].duration_ns
+        else
+            0;
+        workload.set_drain_budget(.{ .available = duration_ns });
+    }
+
+    fn clear_drain_budget(s: *const Scheduler) void {
+        if (s.config.workload) |workload| workload.set_drain_budget(.none);
+    }
+
     fn check_workload(s: *Scheduler) void {
         const workload = s.config.workload orelse return;
         if (s.interrupt_observed != .none) return;
@@ -1039,6 +1110,7 @@ pub const Scheduler = struct {
         // Spend only the configured drain interval, starting at the early cutoff.
         s.phase_index = s.config.drain_index.?;
         s.phase_start = s.updated;
+        s.report_drain_budget(s.updated);
         s.observe_phase();
     }
 
@@ -1062,6 +1134,7 @@ pub const Scheduler = struct {
             s.phase_index = s.config.drain_index.?;
             s.phase_start = s.updated;
             s.interrupt_drain_active = s.config.interrupt_drain != null;
+            s.report_drain_budget(s.updated);
             if (level == .drain) s.observe_phase();
         }
         // The owner may receive another interrupt during the drain announcement.
@@ -1193,6 +1266,7 @@ pub const Scheduler = struct {
                 p.route = request.route;
                 p.attempt = request.attempt;
                 p.timeout_from_dispatch_ns = request.timeout_from_dispatch_ns;
+                p.starts_observation = request.starts_observation;
                 if (request.due) |due| {
                     assert(due <= event.now);
                     p.due = due;
@@ -1332,6 +1406,10 @@ pub const Scheduler = struct {
             submitted += 1;
             if (s.config.workload) |workload| {
                 // Only a successful admission spends the shared budget.
+                if (p.starts_observation) {
+                    assert(p.attempt.method == .POST);
+                    workload.start_observation();
+                }
                 assert(workload.attempts < workload.attempts_max);
                 workload.attempts += 1;
                 if (workload.attempts == workload.attempts_max) {
@@ -1372,6 +1450,7 @@ pub const Scheduler = struct {
             flight.handle = 0;
             p.post_in_flight_at = null;
             s.stats.in_flight -= 1;
+            if (s.stats.in_flight == 0 and s.attempt_limit_reached()) s.clear_drain_budget();
             const stats = &s.routes[p.route].stats;
             stats.completed += 1;
             if (result.application_latency_ns()) |latency| {
@@ -1394,6 +1473,7 @@ pub const Scheduler = struct {
     }
 
     fn shutdown(s: *Scheduler, scenario: anytype) !void {
+        s.clear_drain_budget();
         s.backend.close();
         while (s.stats.in_flight > 0) {
             const done = try s.backend.next(s.backend.now() +| std.time.ns_per_s) orelse continue;
@@ -1424,6 +1504,7 @@ pub const Scheduler = struct {
     // Even after a scenario or I/O error, join workers before returning
     // borrowed request data and freeing the response pool.
     fn abort(s: *Scheduler) void {
+        s.clear_drain_budget();
         s.backend.close();
         const io = if (s.backend.live) |*live| live.client.io else null;
         const protection = if (io) |runtime| runtime.swapCancelProtection(.blocked) else null;
@@ -1457,8 +1538,10 @@ pub const Scheduler = struct {
             }
         }
         errdefer s.abort();
+        defer s.clear_drain_budget();
         s.phase_start = s.backend.now();
         s.updated = s.phase_start;
+        s.report_drain_budget(s.updated);
         s.observe_phase();
         s.check_workload();
         if (s.observer_error) |err| return err;
@@ -1469,7 +1552,10 @@ pub const Scheduler = struct {
             const previous = s.updated;
             for (0..batch) |_| {
                 const done = try s.receive(wake_at) orelse break;
-                if (!s.update_interrupt()) s.backend.close();
+                if (!s.update_interrupt()) {
+                    s.clear_drain_budget();
+                    s.backend.close();
+                }
                 try s.complete(&done, scenario);
                 if (s.observer_error) |err| return err;
                 if (s.backend.closed != null) return s.shutdown(scenario);
