@@ -3,6 +3,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const http = @import("load_http");
 const operation = @import("operation");
+const paseto = @import("paseto");
 const seat = @import("seat_reservation");
 const simulator = @import("seat_simulator");
 const Preferences = simulator.Preferences;
@@ -46,14 +47,26 @@ const default_phase: PhaseSpec = .{
 const usage =
     \\Usage
     \\  seat-simulator [scripted] [options]
-    \\  seat-simulator [scripted] --help
+    \\  seat-simulator live --plan --api-url HTTPS_ORIGIN --event-id UUID [options]
+    \\  seat-simulator [scripted|live] --help
     \\
     \\Simulate Seat Reservation visits with virtual time and shared inventory.
     \\  --plan                       Validate and print configured assumptions without requests.
     \\  --output-dir PATH            Run-file parent (default current working directory).
     \\  --progress-interval DURATION Report progress every 1s by default (minimum 100ms).
-    \\  --seed N                     Scripted seed (default 1)
+    \\  --seed N                     Eventgoer seed (default 1)
     \\  --user-id-offset N           Synthetic user ID (default 0)
+    \\
+    \\Live plan options
+    \\  --api-url HTTPS_ORIGIN       Operations API origin, with optional port and trailing slash.
+    \\  --connect-timeout DURATION   Positive connection timeout (default 2s).
+    \\  --warm-connections N         Connections to warm, up to --slots (default 0).
+    \\  --dns-refresh DURATION       DNS refresh interval (default 60s, 0s disables).
+    \\  Provide one unscoped owner token via PASETO_TOKEN and at least one --event-id.
+    \\  Live plans inspect unverified claims. The Operations API authenticates requests.
+    \\  Live execution is unavailable. A live run can consume real test inventory.
+    \\
+    \\Scripted timing options
     \\  --start-unix N               Virtual start in UTC Unix seconds (default 1700000000)
     \\  --http-delay DURATION        Delay each HTTP reply (default 0ns)
     \\  --completion-delay DURATION  Delay each terminal Operation Result (default 0ns)
@@ -75,8 +88,9 @@ const usage =
     \\  --drain-get-burst N         Positive GET burst during drain (default 100).
     \\  Ctrl-C starts GET-only drain. A second Ctrl-C cancels outstanding attempts.
     \\
-    \\Repeatable fixture options
-    \\  --event-id UUID              Declare and allow a Seat Event.
+    \\  --event-id UUID              Allow a Seat Event (repeatable in both modes).
+    \\
+    \\Repeatable scripted fixture options
     \\  --inventory UUID TAG COUNT   Set one Seat Class and its capacity. Quote tags with spaces.
     \\  --hold-seconds UUID N        Set the hold duration in seconds once per Event.
     \\  --sale-window UUID START END Set the sale window in UTC Unix seconds once per Event.
@@ -128,14 +142,35 @@ const usage =
     \\
     \\Use lowercase UUIDs and durations with ns, us, ms or s units.
     \\A delay accepts a fixed duration or an inclusive MIN..MAX range, with units on both ends.
-    \\Without --event-id, the Event ID is 00000000-0000-0000-0000-000000000001.
+    \\In scripted mode the default Event ID is 00000000-0000-0000-0000-000000000001.
     \\Each Event defaults to 100 general seats, a 30-second hold and the widest sale window.
     \\Inventory entries replace the default inventory for their Event.
     \\
 ;
 
+const Mode = enum { scripted, live };
+
+const LiveSettings = struct {
+    authority: ?[]const u8 = null,
+    transport: http.Backend.PrepareOptions = .{},
+};
+
+/// The simulator uses the subject as its expected Operation Tenant.
+const UnverifiedOwnerHints = struct {
+    claims: paseto.UnverifiedClaims,
+
+    fn read(allocator: Allocator, environ: std.process.Environ) !UnverifiedOwnerHints {
+        const token = environ.getPosix("PASETO_TOKEN") orelse return error.MissingPasetoToken;
+        if (token.len == 0) return error.MissingPasetoToken;
+        const claims = try paseto.inspect_unverified_claims(allocator, token);
+        if (claims.processor_grants == .non_null) return error.ProcessorGrantsNotAllowed;
+        return .{ .claims = claims };
+    }
+};
+
 const Settings = struct {
     plan: bool = false,
+    live: ?LiveSettings = null,
     output_dir: []const u8 = RunFiles.default_parent,
     progress_interval_ns: u64 = ns_per_s,
     seed: u64 = 1,
@@ -207,6 +242,10 @@ const Fixture = struct {
 
 const Option = enum {
     @"--plan",
+    @"--api-url",
+    @"--connect-timeout",
+    @"--warm-connections",
+    @"--dns-refresh",
     @"--output-dir",
     @"--progress-interval",
     @"--seed",
@@ -256,6 +295,25 @@ const Option = enum {
     @"--reserve-recovery",
     @"--recovery-grace",
     @"--fault",
+
+    fn supports(option: Option, mode: Mode) bool {
+        return switch (option) {
+            .@"--api-url",
+            .@"--connect-timeout",
+            .@"--warm-connections",
+            .@"--dns-refresh",
+            => mode == .live,
+            .@"--start-unix",
+            .@"--http-delay",
+            .@"--completion-delay",
+            .@"--inventory",
+            .@"--hold-seconds",
+            .@"--sale-window",
+            .@"--fault",
+            => mode == .scripted,
+            else => true,
+        };
+    }
 
     fn value_count(option: Option) usize {
         return switch (option) {
@@ -312,7 +370,7 @@ fn run_host(init: std.process.Init.Minimal) u8 {
     var stderr_buffer: [256]u8 = undefined;
     var stderr = std.Io.File.stderr().writerStreaming(io, &stderr_buffer);
     const output: Output = .{ .stdout = &stdout.interface, .stderr = &stderr.interface };
-    return exit_status(execute(io, allocator, init.args, output), output.stderr);
+    return exit_status(execute(io, allocator, init, output), output.stderr);
 }
 
 pub fn exit_status(result: anyerror!void, stderr: *Writer) u8 {
@@ -327,10 +385,10 @@ pub fn exit_status(result: anyerror!void, stderr: *Writer) u8 {
     return if (SignalHandler.level() != .none) 130 else status;
 }
 
-fn execute(io: std.Io, allocator: Allocator, args: std.process.Args, output: Output) !void {
+fn execute(io: std.Io, allocator: Allocator, init: std.process.Init.Minimal, output: Output) !void {
     var arguments: std.ArrayList([]const u8) = .empty;
     defer arguments.deinit(allocator);
-    var iterator = std.process.Args.Iterator.init(args);
+    var iterator = std.process.Args.Iterator.init(init.args);
     _ = iterator.next();
     while (iterator.next()) |argument| {
         if (SignalHandler.level() != .none) break;
@@ -338,6 +396,7 @@ fn execute(io: std.Io, allocator: Allocator, args: std.process.Args, output: Out
         try arguments.append(allocator, argument);
     }
     try run_with_options(io, allocator, arguments.items, output, .{
+        .environ = init.environ,
         .interrupt = SignalHandler.level,
         .on_drain_budget = SignalHandler.set_drain_budget,
     });
@@ -505,6 +564,7 @@ pub fn run_with_peer(
 }
 
 pub const RunOptions = struct {
+    environ: std.process.Environ = .empty,
     peer: ?http.ReplyProvider = null,
     interrupt: ?http.InterruptSource = null,
     on_drain_budget: ?Scheduler.DrainBudget.Observer = null,
@@ -554,10 +614,12 @@ fn run_configured(
     const output = progress.output;
     try run_options.check();
     if (arguments.len > argument_count_max) return error.TooManyArguments;
-    const options = if (arguments.len > 0 and std.mem.eql(u8, arguments[0], "scripted"))
-        arguments[1..]
+    const explicit_mode = arguments.len > 0 and !std.mem.startsWith(u8, arguments[0], "--");
+    const mode = if (explicit_mode)
+        std.meta.stringToEnum(Mode, arguments[0]) orelse return error.UnsupportedMode
     else
-        arguments;
+        .scripted;
+    const options = arguments[@intFromBool(explicit_mode)..];
     if (options.len == 1 and std.mem.eql(u8, options[0], "--help")) {
         try output.stdout.writeAll(usage);
         return output.stdout.flush();
@@ -566,10 +628,10 @@ fn run_configured(
 
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
-    var settings = try parse_settings(arena.allocator(), options);
+    var settings = try parse_settings(arena.allocator(), options, mode);
     const profile = try prepare_profile(arena.allocator(), &settings);
-    const events = try prepare_events(arena.allocator(), &settings);
-    const event_weights = try arena.allocator().alloc(Preferences.EventWeight, events.len);
+    const event_count = settings.fixtures.items.len;
+    const event_weights = try arena.allocator().alloc(Preferences.EventWeight, event_count);
     for (settings.fixtures.items, event_weights) |*fixture, *weight| {
         weight.* = .{ .event_id = fixture.id, .weight = fixture.weight orelse 1 };
     }
@@ -579,7 +641,19 @@ fn run_configured(
     }
     try settings.preferences.validate();
     try settings.visit_policy.validate();
-    const setup = try prepare_setup(&settings, &profile, events.len);
+    const setup = try prepare_setup(&settings, &profile, event_count);
+    if (settings.live) |*live| {
+        if (live.transport.warm_connections > settings.slots) return error.WarmPoolTooLarge;
+        const hints = try UnverifiedOwnerHints.read(allocator, run_options.environ);
+        const now = std.Io.Clock.real.now(io);
+        if (@as(i128, now.nanoseconds) + profile.duration_ns >= hints.claims.deadline.nanoseconds)
+            return error.InsufficientTokenLifetime;
+        if (!settings.plan) return error.LiveExecutionUnavailable;
+    }
+    const events: []const seat.Event = if (mode == .scripted)
+        try prepare_events(arena.allocator(), &settings)
+    else
+        &.{};
     try run_options.check();
     try warn_get_sweep(output.stderr, &settings, &profile, &setup);
     try output.stderr.flush();
@@ -587,16 +661,29 @@ fn run_configured(
         try write_plan(output.stdout, &settings, &profile, &setup, events);
         return output.stdout.flush();
     }
-    var files = try RunFiles.create(io, allocator, settings.output_dir);
-    defer files.deinit();
+    assert(mode == .scripted);
     var snapshot: RunSettings = .{
-        .started_at_unix_ms = std.Io.Clock.real.now(io).toMilliseconds(),
+        .started_at_unix_ms = undefined,
         .settings = &settings,
         .profile = &profile,
         .setup = &setup,
         .events = events,
     };
-    try files.write_settings(&snapshot);
+    try run_scripted_configured(io, allocator, &snapshot, progress, run_options);
+}
+
+fn run_scripted_configured(
+    io: std.Io,
+    allocator: Allocator,
+    snapshot: *RunSettings,
+    progress: *Progress,
+    run_options: *const RunOptions,
+) !void {
+    const output = progress.output;
+    var files = try RunFiles.create(io, allocator, snapshot.settings.output_dir);
+    defer files.deinit();
+    snapshot.started_at_unix_ms = std.Io.Clock.real.now(io).toMilliseconds();
+    try files.write_settings(snapshot);
     var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path_len = try files.dir.realPath(io, &path);
     try output.stdout.writeAll("startup phase=startup elapsed_ns=0 run_directory=");
@@ -604,18 +691,19 @@ fn run_configured(
     try output.stdout.writeByte('\n');
     try output.stdout.flush();
     progress.started = true;
-    const result = run_scripted(allocator, &snapshot, &files, progress, run_options);
+    const result = run_scripted(allocator, snapshot, &files, progress, run_options);
     progress.recovery_count = files.recorded.count();
     try files.finish();
     try result;
 }
 
-fn parse_settings(arena: Allocator, arguments: []const []const u8) !Settings {
-    var settings: Settings = .{};
+fn parse_settings(arena: Allocator, arguments: []const []const u8, mode: Mode) !Settings {
+    var settings: Settings = .{ .live = if (mode == .live) .{} else null };
     var seen: std.EnumSet(Option) = .empty;
     var faults: std.AutoHashMapUnmanaged(Fault, void) = .empty;
     var iterator: OptionsIterator = .{ .remaining = arguments };
     while (try iterator.next()) |entry| {
+        if (!entry.option.supports(mode)) return error.OptionNotSupportedInMode;
         switch (entry.option) {
             .@"--event-id" => {
                 if (settings.fixtures.items.len == seat.events_count_max) {
@@ -664,6 +752,10 @@ fn parse_settings(arena: Allocator, arguments: []const []const u8) !Settings {
     if (settings.drain_ns == 0 and
         (seen.contains(.@"--drain-get-rate") or seen.contains(.@"--drain-get-burst")))
         return error.ConflictingDrainOptions;
+    if (settings.live) |*live| {
+        if (live.authority == null) return error.MissingApiUrl;
+        if (settings.fixtures.items.len == 0) return error.MissingEventId;
+    }
     if (settings.fixtures.items.len == 0) {
         try settings.fixtures.append(arena, .{ .id = default_event_id });
     }
@@ -686,6 +778,14 @@ fn apply_singleton(settings: *Settings, option: Option, value: []const u8) !void
     const visit_policy = &settings.visit_policy;
     const policy = &settings.operation_policy;
     switch (option) {
+        .@"--api-url" => settings.live.?.authority = try parse_https_authority(value),
+        .@"--connect-timeout" => {
+            const timeout_ns = try duration_ns(value);
+            if (timeout_ns == 0) return error.InvalidConnectTimeout;
+            settings.live.?.transport.connect_timeout_ns = timeout_ns;
+        },
+        .@"--warm-connections" => settings.live.?.transport.warm_connections = try decimal(u32, value),
+        .@"--dns-refresh" => settings.live.?.transport.refresh_ns = try duration_ns(value),
         .@"--output-dir" => {
             if (value.len == 0) return error.InvalidOutputDirectory;
             settings.output_dir = value;
@@ -747,6 +847,32 @@ fn apply_singleton(settings: *Settings, option: Option, value: []const u8) !void
         .@"--recovery-grace" => policy.recovery.?.grace_ns = try duration_ns(value),
         else => unreachable,
     }
+}
+
+fn parse_https_authority(text: []const u8) ![]const u8 {
+    const prefix = "https://";
+    const Host = std.Io.net.HostName;
+    const port_digits_max = "65535".len;
+    if (text.len < prefix.len or text.len > prefix.len + Host.max_len + 1 + port_digits_max + 1)
+        return error.InvalidOrigin;
+    if (!std.ascii.eqlIgnoreCase(text[0..prefix.len], prefix)) return error.InvalidOrigin;
+    const uri = std.Uri.parse(text) catch return error.InvalidOrigin;
+    if (uri.user != null or uri.password != null) return error.InvalidOrigin;
+    if (uri.query != null or uri.fragment != null) return error.InvalidOrigin;
+    const path = uri.path.percent_encoded;
+    if (path.len != 0 and !std.mem.eql(u8, path, "/")) return error.InvalidOrigin;
+    const host = uri.host orelse return error.InvalidOrigin;
+    Host.validate(host.percent_encoded) catch return error.InvalidOrigin;
+    const authority = text[prefix.len .. text.len - path.len];
+    if (uri.port) |port| {
+        if (port == 0) return error.InvalidOrigin;
+        const digits = authority[host.percent_encoded.len + 1 ..];
+        if (digits.len > port_digits_max) return error.InvalidOrigin;
+        for (digits) |digit| {
+            if (!std.ascii.isDigit(digit)) return error.InvalidOrigin;
+        }
+    }
+    return authority;
 }
 
 fn parse_fault(value: []const u8) !Fault {
@@ -992,9 +1118,11 @@ fn prepare_profile(arena: Allocator, settings: *const Settings) !Profile {
         const rate = spec.routes[0].rate;
         post_area_twice += (@as(u128, rate.start) + (rate.end orelse rate.start)) * spec.duration_ns;
     }
-    const last_second = @divFloor(duration - 1, ns_per_s);
-    if (settings.start_unix + @as(i96, last_second) > seat.timestamp_max)
-        return error.ProfileTooLong;
+    if (settings.live == null) {
+        const last_second = @divFloor(duration - 1, ns_per_s);
+        if (settings.start_unix + @as(i96, last_second) > seat.timestamp_max)
+            return error.ProfileTooLong;
+    }
 
     // Distinct Operations and recovery records are bounded by the initial POST credit
     // plus the integral of all POST rates. Later phases carry credit without granting a burst.
@@ -1018,8 +1146,9 @@ const Participant = struct {
 
 fn prepare_setup(settings: *const Settings, profile: *const Profile, event_count: usize) !Setup {
     const commands: u64 = 2 * @as(u64, @intCast(event_count));
-    // A scripted POST may already return a Result. Delayed Results require polling.
-    const minimum_attempts = commands * @as(u64, if (settings.completion_delay_ns > 0) 2 else 1);
+    // Fresh live Operations and delayed scripted Operations need a GET to observe a Result.
+    const needs_poll = settings.live != null or settings.completion_delay_ns > 0;
+    const minimum_attempts = commands * @as(u64, if (needs_poll) 2 else 1);
     if (settings.attempts_max < minimum_attempts) return error.InsufficientSetupAttempts;
     var routes: [2]Scheduler.Budget = undefined;
     for (&routes, 0..) |*route, index| {
@@ -1035,9 +1164,11 @@ fn prepare_setup(settings: *const Settings, profile: *const Profile, event_count
     // Allow the final admitted exchange to report its disposition at the attempt ceiling.
     const settle_ns = @as(u128, @min(policy.attempt_timeout_ns, policy.observation_timeout_ns)) + 1;
     if (duration + settle_ns > std.math.maxInt(u64)) return error.SetupTooLong;
-    const last_second = @divFloor(duration + profile.duration_ns - 1, ns_per_s);
-    if (@as(u128, @intCast(settings.start_unix)) + last_second > seat.timestamp_max)
-        return error.ProfileTooLong;
+    if (settings.live == null) {
+        const last_second = @divFloor(duration + profile.duration_ns - 1, ns_per_s);
+        if (@as(u128, @intCast(settings.start_unix)) + last_second > seat.timestamp_max)
+            return error.ProfileTooLong;
+    }
     return .{
         .routes = routes,
         .duration_ns = @intCast(duration),
@@ -1070,12 +1201,25 @@ fn write_plan(
     setup: *const Setup,
     events: []const seat.Event,
 ) !void {
-    try stdout.print("plan mode=scripted model={s} capacity={d} slots={d} max_pending={d}" ++
+    try stdout.print("plan mode={s} model={s} capacity={d} slots={d} max_pending={d}" ++
         " max_unresolved={d} max_attempts={d} inventory=unobserved progress_interval_ns={d}\n", .{
-        @tagName(settings.model),                      settings.capacity,       settings.slots,
-        settings.pending_max orelse settings.capacity, settings.unresolved_max, settings.attempts_max,
+        if (settings.live == null) "scripted" else "live",
+        @tagName(settings.model),
+        settings.capacity,
+        settings.slots,
+        settings.pending_max orelse settings.capacity,
+        settings.unresolved_max,
+        settings.attempts_max,
         settings.progress_interval_ns,
     });
+    if (settings.live) |*live| {
+        assert(live.authority != null);
+        const transport = &live.transport;
+        try stdout.print("plan_live origin=redacted credential=unverified_owner_hints" ++
+            " connect_timeout_ns={d} warm_connections={d} dns_refresh_ns={d}\n", .{
+            transport.connect_timeout_ns, transport.warm_connections, transport.refresh_ns,
+        });
+    }
     try stdout.print("plan_setup minimum_attempts={d} post_rate={d} post_burst={d} get_rate={d}" ++
         " get_burst={d}\n", .{
         setup.minimum_attempts,     setup.routes[0].rate.start, setup.routes[0].burst,
@@ -1105,19 +1249,20 @@ fn write_plan_phases(stdout: *Writer, profile: *const Profile) !void {
 }
 
 fn write_plan_settings(stdout: *Writer, settings: *const Settings, events: []const seat.Event) !void {
+    const scripted = settings.live == null;
     try stdout.writeAll("plan_settings ");
     try std.json.Stringify.value(.{
         .seed = settings.seed,
         .user_id_offset = settings.user_id_offset,
-        .start_unix = settings.start_unix,
-        .http_delay_ns = settings.http_delay_ns,
-        .completion_delay_ns = settings.completion_delay_ns,
+        .start_unix = if (scripted) settings.start_unix else null,
+        .http_delay_ns = if (scripted) settings.http_delay_ns else null,
+        .completion_delay_ns = if (scripted) settings.completion_delay_ns else null,
         .entry_weights = settings.preferences.entry_weights,
         .party_weights = settings.preferences.parties,
         .max_class_switches = settings.preferences.class_switches_max,
         .visit = settings.visit_policy,
         .operation = settings.operation_policy,
-        .faults = settings.faults.items,
+        .faults = if (scripted) settings.faults.items else null,
     }, .{}, stdout);
     try stdout.writeByte('\n');
     var class_weights = settings.preferences.classes.iterator();
@@ -1126,13 +1271,19 @@ fn write_plan_settings(stdout: *Writer, settings: *const Settings, events: []con
         try std.json.Stringify.value(class.key_ptr.*, .{}, stdout);
         try stdout.print(" weight={d}\n", .{class.value_ptr.*});
     }
-    for (events, settings.preferences.events) |*event, weight| {
+    assert(events.len == if (scripted) settings.preferences.events.len else 0);
+    for (settings.preferences.events, 0..) |weight, index| {
         var uuid_buffer: [operation.uuid_string_size]u8 = undefined;
-        const event_id = operation.uuidToString(event.event_id, &uuid_buffer);
-        try stdout.print("plan_event event_id={s} weight={d} timeout_seconds={d}" ++
-            " sale_starts_at={d} sale_ends_at={d}\n", .{
-            event_id,                    weight.weight,             event.timeout_seconds,
-            event.sale_window.starts_at, event.sale_window.ends_at,
+        const event_id = operation.uuidToString(weight.event_id, &uuid_buffer);
+        try stdout.print("plan_event event_id={s} weight={d}", .{ event_id, weight.weight });
+        if (!scripted) {
+            try stdout.writeByte('\n');
+            continue;
+        }
+        const event = &events[index];
+        assert(event.event_id == weight.event_id);
+        try stdout.print(" timeout_seconds={d} sale_starts_at={d} sale_ends_at={d}\n", .{
+            event.timeout_seconds, event.sale_window.starts_at, event.sale_window.ends_at,
         });
         for (event.classes) |*class| {
             try stdout.print("planned_capacity event_id={s} class=", .{event_id});

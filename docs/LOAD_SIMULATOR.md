@@ -11,7 +11,8 @@ The [HTTP module](../src/load_http.zig) and
 [`PendingOperation`](../src/load_operation.zig) drive
 [concurrent Seat Reservation Visits](#proposed-seat-reservation-scenario)
 against shared virtual inventory. The [host CLI](#run-settings-and-shutdown)
-runs configurable open and closed workloads offline.
+runs configurable open and closed workloads offline and validates live inputs
+with [a redacted plan](#live-plan).
 
 ### What is implemented today
 
@@ -22,7 +23,7 @@ runs configurable open and closed workloads offline.
 | [Scheduler](#running-a-profile) | Drive open or closed workloads with timers, per-route rates and bursts, and [timed load profiles](#dynamic-load). |
 | [Operations API lifecycle](#operations-api-lifecycle) | Submit, validate and poll an Operation at a fixed interval with optional jitter. Back off on transient failures and support bounded recovery after an uncertain POST. |
 | [Seat Reservation Visit](../src/seat_simulator.zig) | Choose an allowlisted Seat Event, Party Size and Seat Class, then decide whether to refresh Seat Availability, reserve seats, confirm a Seat Reservation or leave. Use exact-request scripts or shared virtual inventory, with [query-first Reserve recovery](#reservation-specific-recovery-deadline). |
-| [Seat simulator CLI](#run-settings-and-shutdown) | Validate a [workload plan](#plan-and-preflight), observe starting inventory, and run [phased open or closed workloads](#workload-profile) with warm-up, workload limits, GET-only drain, [progress output](#progress-output), [private run files](#private-run-files), configurable Eventgoer decisions, shared inventory, Operation policy and deterministic [scripted faults](#reproduce-a-lost-reserve-reply). |
+| [Seat simulator CLI](#run-settings-and-shutdown) | Validate [scripted](#plan-and-preflight) and [live](#live-plan) plans offline. Run [phased open or closed scripted workloads](#workload-profile) with preflight, warm-up, workload limits, GET-only drain, [progress output](#progress-output), [private run files](#private-run-files), configurable Eventgoer decisions, shared inventory, Operation policy and deterministic [scripted faults](#reproduce-a-lost-reserve-reply). |
 | [Timings and counters](#built-in-timings-and-counters) | Track admission delay, HTTP latency, queue depth, slot use, completions and failures. |
 | [Tests](#validation) | Exercise scripted Operation lifecycles and loopback HTTP and HTTPS. A virtual-time test drives 10,000 participants through seven slots with one GET each. |
 
@@ -32,11 +33,10 @@ The following work extends the scripted visits to a measurable workload.
 
 | Order | Component | Work remaining |
 |---|---|---|
-| 1 | [Seat Reservation scenario](#proposed-seat-reservation-scenario) | Manage live credentials. |
+| 1 | [Simulator CLI](#run-settings-and-shutdown) | Run live workloads. |
 | 2 | [Statistical reporting](#proposed-experiment-report) | Produce per-Eventgoer summaries, histograms, percentiles, confirmation rates and business outcomes by command and Visit. |
-| 3 | [Simulator CLI](#run-settings-and-shutdown) | Run live workloads. |
-| 4 | [Progressive polling](#compare-two-policies) | Vary the delay after healthy pending responses and compare query traffic, observation latency and confirmation rates against fixed polling. |
-| 5 | [Integration and benchmarking](#proposed-experiments) | Exercise complete visits at scale, calibrate against local HTTPS and measure live capacity for a stated host, request mix and rate. |
+| 3 | [Progressive polling](#compare-two-policies) | Vary the delay after healthy pending responses and compare query traffic, observation latency and confirmation rates against fixed polling. |
+| 4 | [Integration and benchmarking](#proposed-experiments) | Exercise complete visits at scale, calibrate against local HTTPS and measure live capacity for a stated host, request mix and rate. |
 
 [Adaptive load control](#applying-the-profile) remains an optional experiment.
 
@@ -855,7 +855,8 @@ for the owning tenant. For delegated Visits, restrict actions to the
 [granted commands and Event](SEAT_RESERVATION.md#rejection-workflow).
 Listing and confirmation require an unscoped credential. Keep sign-in outside
 the measurement, verify credential lifetime through drain and keep tokens
-out of URLs, arguments, traces and reports.
+out of URLs, arguments, traces and reports. The [live plan](#live-plan) reads
+one owner credential from `PASETO_TOKEN`.
 
 Allowlist test Events. Prepare them separately through `create_event` and
 observe readiness, or use prearranged fixtures. The simulator uses fresh
@@ -1210,7 +1211,7 @@ each also needs at least two GETs. Zero dispatch rates throughout the profile
 for a required route, a ceiling below the setup minimum, and contradictory
 options fail validation. A pending sweep warning is advisory.
 
-Each run submits and resolves `get_event` and then `check_seats` for every
+Each scripted run submits and resolves `get_event` and then `check_seats` for every
 allowlisted Event, in declaration order. Setup uses one pending place and the
 workload's Operation policy. Each setup route uses the first positive rate and
 corresponding burst configured in the profile, including the drain GET budget
@@ -1227,6 +1228,41 @@ Failed, unresolved and unauthorized setup ends the invocation before warm-up.
 The scripted CLI reports the failed command and reason. When the Result is
 unusable or delivery is unresolved, it saves the Operation identity and
 original input in [the run's recovery file](#private-run-files).
+
+#### Live plan
+
+With `PASETO_TOKEN` already in the environment, validate the intended workload
+using an HTTPS Operations API origin and one or more canonical Event UUIDs.
+
+```sh
+zig-out/bin/seat-simulator live --plan \
+  --api-url "$OPERATIONS_API_URL" --event-id "$EVENT_ID" --slots 4 \
+  --connect-timeout 2s --warm-connections 2 --dns-refresh 60s
+```
+
+Supply a hostname or IPv4 address, with an optional port and trailing slash.
+The CLI rejects credentials in the URL, other paths, queries and fragments.
+Event preferences and workload options also apply in live plans. Virtual clock,
+fixture inventory, simulated delays and fault options belong to scripted mode.
+
+Use a pre-issued Operations PASETO for the tenant that owns the Events. Local
+planning reads the unverified `sub` as the expected Operation Tenant, requires
+absent or null `processor_grants`, and checks that `exp` is after the end of the
+configured warm-up, active phases and drain. The Operations API authenticates
+the token and enforces Event ownership on actual requests. Planning requires no
+public key, sign-in or AWS configuration.
+
+| Transport option | Default | Validation |
+| --- | --- | --- |
+| `--connect-timeout DURATION` | `2s` | Positive timeout for each TCP probe and warm connection. |
+| `--warm-connections N` | `0` | Nonnegative count bounded by `--slots`. |
+| `--dns-refresh DURATION` | `60s` | Refresh interval. Zero disables periodic DNS discovery. |
+
+The plan reports the allowlist, transport settings and workload with the origin
+and credential details redacted. It opens no sockets, sends no requests, and
+creates no run files. The CLI currently rejects `live` execution without
+`--plan`. An executing live workload can consume real test inventory through
+confirmed reservations.
 
 #### Workload profile
 

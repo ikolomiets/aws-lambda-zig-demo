@@ -2,12 +2,18 @@ const std = @import("std");
 const cli = @import("seat_simulator_cli");
 const http = @import("load_http");
 const operation = @import("operation");
+const paseto = @import("paseto");
 const testing = std.testing;
 
 const first_event = "00000000-0000-0000-0000-00000000000b";
 const second_event = "00000000-0000-0000-0000-00000000000a";
 const sentinel_token = "v4.public.sentinel-token-for-artifact-redaction";
 const fixture_start_unix_ms = 1_788_000_123_456;
+const live_origin = "https://private-operations.example.test:8443/";
+const owner_subject = "private-owner-subject";
+const owner_claims = "\"sub\":\"" ++ owner_subject ++ "\",\"exp\":\"2023-11-14T23:00:00Z\"";
+const live_options = [_][]const u8{ "--api-url", live_origin, "--event-id", first_event };
+const live_plan = .{ "live", "--plan" } ++ live_options;
 
 test "default progress reports idle workload at one-second intervals" {
     var buffer: [8192]u8 = undefined;
@@ -460,6 +466,225 @@ test "help and plan leave the requested output parent empty" {
     try cli.run(testing.io, testing.allocator, &.{ "--plan", "--output-dir", path }, streams);
     var entries = tmp.dir.iterate();
     try testing.expect(try entries.next(testing.io) == null);
+}
+
+test "live plan requires the owner credential from the environment" {
+    var stdout_buffer: [4096]u8 = undefined;
+    var stdout: std.Io.Writer = .fixed(&stdout_buffer);
+    var stderr: std.Io.Writer.Discarding = .init(&.{});
+    try testing.expectError(error.MissingPasetoToken, cli.run(
+        .failing,
+        testing.allocator,
+        &.{ "live", "--plan", "--api-url", "https://operations.example.test", "--event-id", first_event },
+        .{ .stdout = &stdout, .stderr = &stderr.writer },
+    ));
+    try testing.expectEqualStrings("", stdout.buffered());
+}
+
+test "live plan redacts owner inputs and reports settings without external effects" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = path_buffer[0..try tmp.dir.realPath(testing.io, &path_buffer)];
+    var stdout_buffer: [8192]u8 = undefined;
+    var stderr_buffer: [1024]u8 = undefined;
+    var stdout: std.Io.Writer = .fixed(&stdout_buffer);
+    var stderr: std.Io.Writer = .fixed(&stderr_buffer);
+    const streams: cli.Output = .{ .stdout = &stdout, .stderr = &stderr };
+    var peer: SetupPeer = .{ .mode = .fail_on_contact };
+
+    const absent_grants = try sign_live_token("{" ++ owner_claims ++ "}");
+    defer testing.allocator.free(absent_grants);
+    const absent_claims = try paseto.inspect_unverified_claims(testing.allocator, absent_grants);
+    try testing.expectEqual(.absent, absent_claims.processor_grants);
+    try run_live_test(&(live_plan ++ .{ "--output-dir", path }), absent_grants, streams, peer.provider());
+    try contains(stdout.buffered(), "plan mode=live model=closed capacity=1 slots=1");
+    try contains(stdout.buffered(), "origin=redacted credential=unverified_owner_hints");
+    try contains(stdout.buffered(), "connect_timeout_ns=2000000000 warm_connections=0 dns_refresh_ns=60000000000");
+    try contains(stdout.buffered(), "plan_event event_id=" ++ first_event ++ " weight=1\n");
+    try contains(stdout.buffered(), "plan_setup minimum_attempts=4");
+    try expect_live_redacted(streams, absent_grants);
+    for ([_][]const u8{ "planned_capacity", "initial_inventory", "run_directory", "2023-11-14" }) |text| {
+        try testing.expect(std.mem.find(u8, stdout.buffered(), text) == null);
+    }
+
+    const null_grants = try sign_live_token("{" ++ owner_claims ++ ",\"processor_grants\":null}");
+    defer testing.allocator.free(null_grants);
+    const null_claims = try paseto.inspect_unverified_claims(testing.allocator, null_grants);
+    try testing.expectEqualStrings(owner_subject, null_claims.subject());
+    try testing.expectEqual(.null_value, null_claims.processor_grants);
+    stdout = .fixed(&stdout_buffer);
+    try run_live_test(&(live_plan ++ .{
+        "--output-dir",   path,            "--event-id",        second_event,
+        "--slots",        "2",             "--connect-timeout", "125ms",
+        "--event-weight", second_event,    "9",                 "--warm-connections",
+        "2",              "--dns-refresh", "0s",
+    }), null_grants, streams, peer.provider());
+    try contains(stdout.buffered(), "connect_timeout_ns=125000000 warm_connections=2 dns_refresh_ns=0");
+    try contains(stdout.buffered(), "plan_event event_id=" ++ second_event ++ " weight=9\n");
+    try expect_live_redacted(streams, null_grants);
+
+    stdout = .fixed(&stdout_buffer);
+    const disabled = run_live_test(&(.{"live"} ++ live_options ++ .{ "--output-dir", path }), null_grants, streams, peer.provider());
+    try testing.expectError(error.LiveExecutionUnavailable, disabled);
+    try testing.expectEqual(@as(u8, 2), cli.exit_status(disabled, &stderr));
+    try contains(stderr.buffered(), "LiveExecutionUnavailable");
+    try testing.expectEqualStrings("", stdout.buffered());
+    try expect_live_redacted(streams, null_grants);
+    try testing.expectEqual(0, peer.calls);
+    var entries = tmp.dir.iterate();
+    try testing.expect(try entries.next(testing.io) == null);
+}
+
+test "live plan enforces expiry through warmup active and drain at nanosecond precision" {
+    const args = live_plan ++ .{
+        "--warmup-phase", "2s,0,10,20,50,100", "--phase", "3s,1,10,20,50,100", "--drain", "5s",
+    };
+    const cases = [_]struct { expires: []const u8, enough: bool }{
+        .{ .expires = "2023-11-14T22:13:20Z", .enough = false },
+        .{ .expires = "2023-11-14T22:13:29.999999999Z", .enough = false },
+        .{ .expires = "2023-11-14T22:13:30Z", .enough = false },
+        .{ .expires = "2023-11-14T22:13:30.000000001Z", .enough = true },
+        .{ .expires = "2023-11-14T17:13:30.0000000001-05:00", .enough = true },
+    };
+    for (cases) |case| {
+        var payload: [paseto.payload_size_max]u8 = undefined;
+        const token = try sign_live_token(try std.fmt.bufPrint(&payload, "{{\"sub\":\"" ++ owner_subject ++ "\",\"exp\":\"{s}\"}}", .{case.expires}));
+        defer testing.allocator.free(token);
+        var buffer: [4096]u8 = undefined;
+        var stdout: std.Io.Writer = .fixed(&buffer);
+        var stderr: std.Io.Writer.Discarding = .init(&.{});
+        const result = run_live_test(&args, token, .{ .stdout = &stdout, .stderr = &stderr.writer }, null);
+        if (case.enough) {
+            try result;
+            try contains(stdout.buffered(), "period=drain start_ns=5000000000 duration_ns=5000000000");
+        } else {
+            try testing.expectError(error.InsufficientTokenLifetime, result);
+            try testing.expectEqualStrings("", stdout.buffered());
+        }
+    }
+}
+
+test "live plan rejects restricted and malformed credentials with redacted errors" {
+    const valid_claims = "{" ++ owner_claims ++ "}";
+    const padding = &@as([paseto.payload_size_max + 1 - valid_claims.len]u8, @splat(' '));
+    const malformed_claims = [_][]const u8{
+        "{}",                                                     "{" ++ owner_claims ++ ",\"sub\":\"second\"}",
+        "{" ++ owner_claims ++ ",\"unknown\":null}",              "{\"sub\":\"\",\"exp\":\"2023-11-14T23:00:00Z\"}",
+        "{\"sub\":\"theatre\",\"exp\":\"2023-02-30T23:00:00Z\"}", valid_claims ++ padding,
+    };
+    for (malformed_claims) |payload| {
+        const token = try sign_live_token(payload);
+        defer testing.allocator.free(token);
+        try expect_live_error(&live_plan, token, error.InvalidToken);
+    }
+    for ([_][]const u8{ "{}", "false", "[]", "0", "\"restricted\"" }) |grants| {
+        var payload: [paseto.payload_size_max]u8 = undefined;
+        const token = try sign_live_token(try std.fmt.bufPrint(&payload, "{{" ++ owner_claims ++ ",\"processor_grants\":{s}}}", .{grants}));
+        defer testing.allocator.free(token);
+        const claims = try paseto.inspect_unverified_claims(testing.allocator, token);
+        try testing.expectEqual(.non_null, claims.processor_grants);
+        try expect_live_error(&live_plan, token, error.ProcessorGrantsNotAllowed);
+    }
+    try expect_live_error(&live_plan, sentinel_token, error.InvalidToken);
+    const oversize = &@as([paseto.token_size_max + 1]u8, @splat('x'));
+    try expect_live_error(&live_plan, oversize, error.InvalidToken);
+    try expect_live_error(&live_plan, "", error.MissingPasetoToken);
+    const token = try sign_live_token("{" ++ owner_claims ++ "}");
+    defer testing.allocator.free(token);
+    const footer_start = std.mem.findScalarLast(u8, token, '.').? + 1;
+    const bad_footer = try std.mem.concat(testing.allocator, u8, &.{ token[0..footer_start], "e30" });
+    defer testing.allocator.free(bad_footer);
+    try expect_live_error(&live_plan, bad_footer, error.InvalidToken);
+}
+
+test "live plan rejects invalid HTTPS origins and mode mismatches" {
+    const invalid_origins = [_][]const u8{
+        "http://example.test",                        "https://",                   "https:example.test",              "https:///example.test",
+        "https://user:private-password@example.test", "https://@example.test",      "https://example.test/operations", "https://example.test//",
+        "https://example.test/??",                    "https://example.test?",      "https://example.test#",           "https://example.test:/",
+        "https://example.test:0",                     "https://example.test:65536", "https://example.test:+443",       "https://example.test:4_43",
+        "https://example.test:443junk",               "https://bad%2eexample.test", "https://example.test..",          "https://example.test \n",
+        "https://example.test\\@other.test",
+    };
+    for (invalid_origins) |origin| {
+        try expect_live_error(&.{ "live", "--plan", "--api-url", origin, "--event-id", first_event }, sentinel_token, error.InvalidOrigin);
+    }
+    const cases = [_]struct { args: []const []const u8, err: anyerror }{
+        .{ .args = &.{ "live", "--plan", "--api-url", live_origin }, .err = error.MissingEventId },
+        .{ .args = &.{ "--api-url", live_origin }, .err = error.OptionNotSupportedInMode },
+        .{ .args = &.{ "scripted", "--connect-timeout", "1s" }, .err = error.OptionNotSupportedInMode },
+        .{ .args = &.{ "scripted", "--warm-connections", "1" }, .err = error.OptionNotSupportedInMode },
+        .{ .args = &.{ "scripted", "--dns-refresh", "0s" }, .err = error.OptionNotSupportedInMode },
+        .{ .args = &(live_plan ++ .{ "--event-id", first_event }), .err = error.DuplicateEvent },
+        .{ .args = &(live_plan ++ .{ "--event-id", "00000000-0000-0000-0000-00000000000A" }), .err = error.InvalidUUID },
+        .{ .args = &(live_plan ++ .{ "--token", sentinel_token }), .err = error.UnknownOption },
+        .{ .args = &(live_plan ++ .{ "--api-url", live_origin }), .err = error.DuplicateOption },
+        .{ .args = &(live_plan ++ .{ "--connect-timeout", "0s" }), .err = error.InvalidConnectTimeout },
+        .{ .args = &(live_plan ++ .{ "--connect-timeout", "-1s" }), .err = error.InvalidDuration },
+        .{ .args = &(live_plan ++ .{ "--dns-refresh", "18446744074s" }), .err = error.InvalidDuration },
+        .{ .args = &(live_plan ++ .{ "--warm-connections", "2" }), .err = error.WarmPoolTooLarge },
+        .{ .args = &(live_plan ++ .{ "--warm-connections", "-1" }), .err = error.InvalidNumber },
+    };
+    for (cases) |case| try expect_live_error(case.args, sentinel_token, case.err);
+    const fixtures = [_][]const []const u8{
+        &.{ "--start-unix", "1" },                        &.{ "--http-delay", "0s" },                &.{ "--completion-delay", "0s" },
+        &.{ "--inventory", first_event, "general", "1" }, &.{ "--hold-seconds", first_event, "30" }, &.{ "--sale-window", first_event, "1", "2" },
+        &.{ "--fault", "throttle-post:1" },
+    };
+    for (fixtures) |fixture| {
+        const args = try std.mem.concat(testing.allocator, []const u8, &.{ &live_plan, fixture });
+        defer testing.allocator.free(args);
+        try expect_live_error(args, sentinel_token, error.OptionNotSupportedInMode);
+    }
+}
+
+fn sign_live_token(payload: []const u8) ![]u8 {
+    const key_pair = try paseto.Ed25519.KeyPair.generateDeterministic(@splat(32));
+    return paseto.testing.sign_token(&key_pair, payload);
+}
+
+fn run_live_test(
+    arguments: []const []const u8,
+    token: []const u8,
+    streams: cli.Output,
+    peer: ?http.ReplyProvider,
+) !void {
+    const entry = try testing.allocator.printSentinel("PASETO_TOKEN={s}", .{token}, 0);
+    defer testing.allocator.free(entry);
+    const entries = [_:null]?[*:0]const u8{entry.ptr};
+    var io_vtable = std.Io.failing.vtable.*;
+    io_vtable.now = live_plan_now;
+    try cli.run_with_options(.{ .userdata = null, .vtable = &io_vtable }, testing.allocator, arguments, streams, .{ .environ = .{ .block = .{ .slice = &entries } }, .peer = peer });
+}
+
+fn live_plan_now(_: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+    testing.expectEqual(std.Io.Clock.real, clock) catch unreachable;
+    return paseto.testing.timestamp(1_700_000_000);
+}
+
+fn expect_live_redacted(streams: cli.Output, token: []const u8) !void {
+    for ([_][]const u8{ streams.stdout.buffered(), streams.stderr.buffered() }) |bytes| {
+        try expect_redacted(bytes);
+        if (token.len != 0) try testing.expect(std.mem.find(u8, bytes, token) == null);
+        for ([_][]const u8{ owner_subject, live_origin, "private-password" }) |secret| {
+            try testing.expect(std.mem.find(u8, bytes, secret) == null);
+        }
+    }
+}
+
+fn expect_live_error(arguments: []const []const u8, token: []const u8, expected: anyerror) !void {
+    var stdout_buffer: [4096]u8 = undefined;
+    var stderr_buffer: [512]u8 = undefined;
+    var stdout: std.Io.Writer = .fixed(&stdout_buffer);
+    var stderr: std.Io.Writer = .fixed(&stderr_buffer);
+    const streams: cli.Output = .{ .stdout = &stdout, .stderr = &stderr };
+    const result = run_live_test(arguments, token, streams, null);
+    try testing.expectError(expected, result);
+    try testing.expectEqual(@as(u8, 2), cli.exit_status(result, &stderr));
+    try contains(stderr.buffered(), @errorName(expected));
+    try testing.expectEqualStrings("", stdout.buffered());
+    try expect_live_redacted(streams, token);
 }
 
 test "plan reports configured inventory without running preflight" {
@@ -1135,7 +1360,7 @@ test "invalid profiles fail before writing results" {
     }
 }
 
-test "help lists the scripted interface" {
+test "help lists scripted options and the live plan interface" {
     var buffer: [8192]u8 = undefined;
     const result = try output(&.{ "scripted", "--help" }, &buffer);
     for ([_][]const u8{
@@ -1157,6 +1382,12 @@ test "help lists the scripted interface" {
         "--max-unresolved",
         "--max-attempts",
         "--plan",
+        "live --plan --api-url HTTPS_ORIGIN --event-id UUID",
+        "--connect-timeout",
+        "--warm-connections",
+        "--dns-refresh",
+        "PASETO_TOKEN",
+        "Live execution is unavailable",
         "--warmup-phase",
         "--phase",
         "--drain DURATION",
@@ -1194,7 +1425,8 @@ test "help lists the scripted interface" {
         "--fault lose-reserve:N",
         "seat-simulator scripted --fault lose-reserve:1",
     }) |option| try contains(result, option);
-    try testing.expect(std.mem.indexOf(u8, result, "live") == null);
+    var live_buffer: [8192]u8 = undefined;
+    try testing.expectEqualStrings(result, try output(&.{ "live", "--help" }, &live_buffer));
 }
 
 test "scripted faults exercise query-only and POST recovery" {
@@ -1287,7 +1519,7 @@ test "invalid invocations fail before writing a visit outcome" {
     const hold = declare ++ .{ "--hold-seconds", first_event };
     const sale = declare ++ .{ "--sale-window", first_event };
     const cases = [_]struct { arguments: []const []const u8, err: anyerror }{
-        .{ .arguments = &.{"live"}, .err = error.UnsupportedMode },
+        .{ .arguments = &.{"live"}, .err = error.MissingApiUrl },
         .{ .arguments = &.{"--unknown"}, .err = error.UnknownOption },
         .{ .arguments = &.{"--seed"}, .err = error.MissingOptionValue },
         .{ .arguments = &.{ "--seed", "1", "--seed", "2" }, .err = error.DuplicateOption },
@@ -1341,7 +1573,7 @@ test "invalid invocations fail before writing a visit outcome" {
             .arguments = &.{ "--fault", "throttle-get:1", "--fault", "throttle-get:01" },
             .err = error.DuplicateFault,
         },
-        .{ .arguments = &.{ "live", "--fault", "throttle-post:1" }, .err = error.UnsupportedMode },
+        .{ .arguments = &.{ "live", "--fault", "throttle-post:1" }, .err = error.OptionNotSupportedInMode },
         .{
             .arguments = &.{ "--event-id", "00000000-0000-0000-0000-00000000000B" },
             .err = error.InvalidUUID,

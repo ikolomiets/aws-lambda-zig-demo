@@ -890,6 +890,8 @@ run `zig-out/bin/seat-simulator`. The [simulator guide](docs/LOAD_SIMULATOR.md#r
 shows how to configure warm-up, participant capacity, HTTP slots, route budgets,
 Eventgoer decisions, fixture inventory and Operation timing. Each run writes
 [private settings and recovery files](docs/LOAD_SIMULATOR.md#private-run-files).
+Use [`live --plan`](docs/LOAD_SIMULATOR.md#live-plan) to validate an HTTPS origin,
+Event allowlist and owner PASETO locally. Live execution is currently unavailable.
 
 ## Development and Validation
 

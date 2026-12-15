@@ -1371,6 +1371,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "load_http", .module = load_http },
             .{ .name = "operation", .module = host_operation },
+            .{ .name = "paseto", .module = host_paseto },
             .{ .name = "seat_reservation", .module = host_seat_reservation },
             .{ .name = "seat_simulator", .module = seat_simulator },
         },
@@ -1391,6 +1392,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "seat_simulator_cli", .module = seat_simulator_cli },
             .{ .name = "load_http", .module = load_http },
             .{ .name = "operation", .module = host_operation },
+            .{ .name = "paseto", .module = host_paseto },
         },
     }) });
     const run_seat_simulator_cli_tests = b.addRunArtifact(seat_simulator_cli_tests);
