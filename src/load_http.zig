@@ -213,7 +213,7 @@ pub const Backend = struct {
 
     pub fn now(b: *const Backend) Time {
         const live = if (b.live) |*l| l else return b.virtual;
-        return Io.Clock.awake.now(live.client.io).nanoseconds;
+        return Origin.deadline_clock.now(live.client.io).nanoseconds;
     }
 
     /// On acceptance lend immutable attempt data and exclusive response storage
@@ -375,7 +375,7 @@ pub const Backend = struct {
     }
 
     fn until(time: Time) Io.Timeout {
-        return .{ .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = time } } };
+        return .{ .deadline = .{ .clock = Origin.deadline_clock, .raw = .{ .nanoseconds = time } } };
     }
 
     fn supervise(b: *Backend, s: *Slot) void {
@@ -1018,13 +1018,15 @@ pub const Scheduler = struct {
     fn next_arrival(s: *const Scheduler) Time {
         const current = s.current_phase();
         const duration = current.duration_ns;
+        // With no free ID, update() accounts for missed starts at the next wake.
+        if (s.idle.first == null) return s.phase_start + duration;
         const demand = current.demand;
         if (s.config.model == .open) {
             const required = (@as(u128, s.phase_starts) + 1) * token -| s.arrival_credit;
             return s.phase_start + demand.at_area(duration, required);
         }
         const active = s.stats.active;
-        if (s.idle.first == null or active >= @max(demand.start, demand.finish())) {
+        if (active >= @max(demand.start, demand.finish())) {
             return s.phase_start + duration;
         }
         if (active < demand.population(s.phase_elapsed(), duration)) return s.updated;
@@ -1110,6 +1112,7 @@ pub const Scheduler = struct {
         // Spend only the configured drain interval, starting at the early cutoff.
         s.phase_index = s.config.drain_index.?;
         s.phase_start = s.updated;
+        s.phase_starts = 0;
         s.report_drain_budget(s.updated);
         s.observe_phase();
     }
@@ -1133,6 +1136,7 @@ pub const Scheduler = struct {
             assert(s.interrupt_observed == .none);
             s.phase_index = s.config.drain_index.?;
             s.phase_start = s.updated;
+            s.phase_starts = 0;
             s.interrupt_drain_active = s.config.interrupt_drain != null;
             s.report_drain_budget(s.updated);
             if (level == .drain) s.observe_phase();
@@ -1545,11 +1549,12 @@ pub const Scheduler = struct {
         s.observe_phase();
         s.check_workload();
         if (s.observer_error) |err| return err;
-        var same_time_turns: usize = 0;
+        var stalled_turns: usize = 0;
         var wake_at = s.updated;
         var drain_started = false;
         while (true) {
             const previous = s.updated;
+            var completed_request = false;
             for (0..batch) |_| {
                 const done = try s.receive(wake_at) orelse break;
                 if (!s.update_interrupt()) {
@@ -1557,6 +1562,7 @@ pub const Scheduler = struct {
                     s.backend.close();
                 }
                 try s.complete(&done, scenario);
+                completed_request = true;
                 if (s.observer_error) |err| return err;
                 if (s.backend.closed != null) return s.shutdown(scenario);
                 wake_at = s.updated;
@@ -1594,9 +1600,9 @@ pub const Scheduler = struct {
             if (s.observer_error) |err| return err;
             wake_at = if (s.attempt_limit_reached()) s.updated else s.next_wake();
 
-            // Bound zero-delay feedback loops even on a frozen virtual clock.
-            same_time_turns = if (s.updated == previous) same_time_turns + 1 else 0;
-            if (same_time_turns > batch * s.participants.len) return error.NoProgress;
+            // Bound same-time callback loops while allowing zero-delay HTTP work to finish.
+            stalled_turns = if (completed_request or s.updated != previous) 0 else stalled_turns + 1;
+            if (stalled_turns > batch * s.participants.len) return error.NoProgress;
         }
     }
 

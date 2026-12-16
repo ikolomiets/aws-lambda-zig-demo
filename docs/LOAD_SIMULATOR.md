@@ -556,6 +556,9 @@ include the elapsed phase. Keep the context alive through scheduler teardown.
    A busy backend leaves the request queued and consumes no token.
 4. Wait for a completion, phase boundary, arrival, alarm or usable token.
    A full slot pool or an empty token bucket leaves other timers live.
+   When all participant records are occupied, the open model counts missed
+   arrivals together at the next scheduler wake. An arrival due at that instant
+   can use a record released by a completion on the same turn.
 
 The queue cutoff is exclusive and also serves as the default exchange
 deadline. Use `timeout_from_dispatch_ns` for a separate exchange timeout.
@@ -1277,11 +1280,11 @@ on submissions and polls at that origin. Redirect responses end the affected
 Operation and the client never follows them.
 
 The client checks remaining token lifetime after connection preparation and
-again after preflight. Live Visits use real UTC for sale windows and a monotonic
-clock for deadlines. The seed controls Eventgoer decisions, while fresh random
-Operation UUIDs cover preflight and every Visit. The API authenticates each
-request. A `401` stops the run and the simulator saves any Operations that
-still need recovery.
+again after preflight. Live Visits convert UTC sale cutoffs to the same
+suspend-inclusive monotonic clock used for HTTP and recovery deadlines. The seed
+controls Eventgoer decisions, while fresh random Operation UUIDs cover preflight
+and every Visit. The API authenticates each request. A `401` stops the run and
+the simulator saves any Operations that still need recovery.
 
 #### Workload profile
 

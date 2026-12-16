@@ -1761,10 +1761,12 @@ fn run_live(
     if (options.configure_live_backend) |configure| try configure(&backend);
     try options.check();
     try prepare_live(io, &backend, url, live.transport, options);
+    // If the host suspends between reads, the UTC conversion can only move a cutoff earlier.
+    const monotonic = backend.now();
     const now = std.Io.Clock.real.now(files.io);
     try check_lifetime(now, owner.claims.deadline, snapshot.profile.duration_ns);
     try run_workload(allocator, snapshot, files, progress, options, &backend, null, &.{
-        .clock = .{ .unix_ns = now.nanoseconds, .monotonic = backend.now() },
+        .clock = .{ .unix_ns = now.nanoseconds, .monotonic = monotonic },
         .submission_url = url,
         .tenant = owner.claims.subject(),
         .headers = &.{

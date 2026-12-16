@@ -8,6 +8,9 @@ const Host = Io.net.HostName;
 const Address = Io.net.IpAddress;
 const Origin = @This();
 
+/// Live attempt deadlines include time spent suspended.
+pub const deadline_clock: Io.Clock = .boot;
+
 pub const Options = struct {
     connect_timeout_ns: u64 = 2 * std.time.ns_per_s,
     warm_connections: usize = 0,
@@ -165,7 +168,7 @@ fn timed_connect(o: *Origin, client: *Client, probe: ?*const Address) !?*Client.
     var done: Io.Event = .unset;
     var task = try io.concurrent(setup, .{ o, client, probe, &done });
     done.waitTimeout(io, .{ .duration = .{
-        .clock = .awake,
+        .clock = deadline_clock,
         .raw = .fromNanoseconds(o.options.connect_timeout_ns),
     } }) catch |err| {
         if (task.cancel(io) catch null) |connection| {
@@ -255,7 +258,7 @@ fn acquire_prepared(o: *Origin, client: *Client, deadline: i96) !*Client.Connect
     var failure: anyerror = error.NoReachableAddress;
     for (try o.select(io, &choices)) |*address| {
         try io.checkCancel();
-        if (Io.Clock.awake.now(io).nanoseconds >= deadline) return error.Timeout;
+        if (deadline_clock.now(io).nanoseconds >= deadline) return error.Timeout;
         return o.dial(client, address) catch |err| switch (err) {
             error.ConnectionRefused,
             error.ConnectionResetByPeer,
@@ -269,7 +272,7 @@ fn acquire_prepared(o: *Origin, client: *Client, deadline: i96) !*Client.Connect
                 continue;
             },
             error.Canceled => {
-                if (Io.Clock.awake.now(io).nanoseconds >= deadline) o.quarantine(io, address);
+                if (deadline_clock.now(io).nanoseconds >= deadline) o.quarantine(io, address);
                 return err;
             },
             else => return err,

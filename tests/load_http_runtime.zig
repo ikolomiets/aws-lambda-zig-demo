@@ -546,8 +546,8 @@ test "close during connection release preserves receipt time and waits for the w
 }
 
 test "a POST whose budget expires during connect sends no HTTP bytes" {
-    // Advance the exchange clock on TCP connection, leaving the real supervisor
-    // timer untouched. The worker must enforce the deadline independently.
+    // Simulate suspension during TCP connection by advancing only the boot clock.
+    // The worker must enforce the deadline independently of the supervisor timer.
     const SlowConnect = struct {
         var connected: std.Io.Event = .unset;
 
@@ -563,7 +563,7 @@ test "a POST whose budget expires during connect sends no HTTP bytes" {
 
         fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
             var time = io.vtable.now(userdata, clock);
-            if (clock == .awake and connected.isSet()) time.nanoseconds += 10 * second;
+            if (clock == .boot and connected.isSet()) time.nanoseconds += 10 * second;
             return time;
         }
     };
@@ -682,7 +682,7 @@ test "route tokens refill from backend dispatch after delayed acceptance" {
         threadlocal var clock_reads_until_delay: u8 = 0;
 
         fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
-            if (clock == .awake and clock_reads_until_delay > 0) {
+            if (clock == .boot and clock_reads_until_delay > 0) {
                 clock_reads_until_delay -= 1;
                 if (clock_reads_until_delay == 0) {
                     io.sleep(.fromSeconds(1), .awake) catch unreachable;

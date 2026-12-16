@@ -718,6 +718,37 @@ test "preflight observes every allowlisted Event before admitting Visits" {
         std.mem.indexOf(u8, result, "outcome=").?);
 }
 
+test "preflight completes a large allowlist without advancing virtual time" {
+    const event_count = 40;
+    const phase_args = [_][]const u8{ "--phase", "1s,0,10,100,50,100" };
+    var event_ids: [event_count][operation.uuid_string_size]u8 = undefined;
+    var arguments: [phase_args.len + event_count * 2][]const u8 = undefined;
+    arguments[0..phase_args.len].* = phase_args;
+    for (&event_ids, 0..) |*event_id, index| {
+        const arg_index = phase_args.len + index * 2;
+        arguments[arg_index] = "--event-id";
+        arguments[arg_index + 1] = operation.uuidToString(@as(u128, index) + 1, event_id);
+    }
+    var capture: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer capture.deinit();
+    try run_test(&arguments, &capture.writer);
+    try contains(capture.written(), "preflight status=ready posts=80 gets=0 attempts=80 unresolved=0 elapsed_ns=0");
+    try testing.expectEqual(event_count, std.mem.count(u8, capture.written(), "initial_inventory "));
+}
+
+test "a Visit completes a burst of zero-delay Availability Refreshes" {
+    var buffer: [4096]u8 = undefined;
+    const result = try output(&.{
+        "--phase",             "1s,1,10,100,50,100", "--entry-weights", "0,1",
+        "--available-weights", "0,1,0",              "--max-refreshes", "70",
+        "--max-steps",         "80",                 "--browse-delay",  "0ns",
+        "--refresh-delay",     "0ns",                "--idle-delay",    "10s",
+    }, &buffer);
+    const visit = try find_line(result, "outcome=left ");
+    try contains(visit, "operations=72 posts=72 gets=0");
+    try contains(result, "attempts=74 unresolved=0 stop_reason=profile_complete");
+}
+
 test "preflight reports observed availability independently of planned capacity" {
     var buffer: [4096]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);

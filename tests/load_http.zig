@@ -275,6 +275,92 @@ test "scheduler alternates routes, expires behind the head and keeps timers live
     try t.expectEqual(100, b.now());
 }
 
+test "host suspension expires a queued live POST before dispatch" {
+    const resume_at = 3 * second;
+    const Suspend = struct {
+        resumed: bool = false,
+        deadline: ?std.Io.Clock.Timestamp = null,
+
+        fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            const self: *@This() = @ptrCast(@alignCast(userdata));
+            return .fromNanoseconds(if (clock == .boot and self.resumed) resume_at else 0);
+        }
+
+        fn wait(
+            userdata: ?*anyopaque,
+            _: *const u32,
+            _: u32,
+            timeout: std.Io.Timeout,
+        ) std.Io.Cancelable!void {
+            const self: *@This() = @ptrCast(@alignCast(userdata));
+            // Bound the test even when the wait uses the clock that stayed frozen.
+            if (self.resumed) return error.Canceled;
+            self.deadline = timeout.deadline;
+            self.resumed = true;
+        }
+    };
+    var host_clock: Suspend = .{};
+    var vtable = std.Io.failing.vtable.*;
+    vtable.now = Suspend.now;
+    vtable.futexWait = Suspend.wait;
+    var b = try http.Backend.scripted(t.allocator, 1, &.{});
+    b.live = .{ .client = .{
+        .allocator = t.allocator,
+        .io = .{ .userdata = &host_clock, .vtable = &vtable },
+    } };
+    defer b.deinit();
+    defer b.close();
+    var s = try Scheduler.init(t.allocator, &b, &.{
+        .capacity = 1,
+        .response_bytes = 0,
+        .model = .closed,
+        .phases = &.{phase(5 * second, 1, &.{limit(1, 1)})},
+        .initial_route_credit = &.{0},
+        .keep_backend_open_on_retirement = true,
+    });
+    defer s.deinit();
+    try Scenario.check(&s, &.{
+        .{ .id = 0, .at = 0, .kind = .arrival, .action = send_attempt(0, post, 2 * second) },
+        .{ .id = 0, .at = resume_at, .kind = .expired, .route = 0 },
+    });
+    try t.expectEqual(.boot, host_clock.deadline.?.clock);
+    try t.expectEqual(second, host_clock.deadline.?.raw.nanoseconds);
+    try t.expectEqual(0, s.routes[0].stats.dispatched);
+}
+
+test "a completion still leaves a same-time timer loop bounded" {
+    const TimerLoop = struct {
+        wakes: usize = 0,
+
+        pub fn step(self: *@This(), event: *const Scheduler.Event) !Scheduler.Action {
+            try t.expectEqual(0, event.now);
+            switch (event.kind) {
+                .arrival => return send_attempt(0, get, 50),
+                .completion => {},
+                .timer => {
+                    self.wakes += 1;
+                    if (self.wakes > 8192) return error.TimerLoopDidNotStop;
+                },
+                else => return error.UnexpectedEvent,
+            }
+            return .{ .wake_at = event.now };
+        }
+    };
+    var b = try http.Backend.scripted(t.allocator, 1, &.{reply(get, 0)});
+    defer b.deinit();
+    var s = try Scheduler.init(t.allocator, &b, &.{
+        .capacity = 1,
+        .response_bytes = 2,
+        .model = .closed,
+        .phases = &.{phase(100, 1, &.{limit(1, 1)})},
+    });
+    defer s.deinit();
+    var timer_loop: TimerLoop = .{};
+    try t.expectError(error.NoProgress, s.run(&timer_loop));
+    try t.expectEqual(1, s.routes[0].stats.completed);
+    try t.expect(timer_loop.wakes > 0);
+}
+
 test "route ramps integrate between wakes and carry credit across a disabled phase" {
     var b = try http.Backend.scripted(t.allocator, 2, &.{
         reply(get, 1), reply(get, 1), reply(post, 1), reply(get, 1),
@@ -354,6 +440,67 @@ test "open arrivals miss at capacity, reuse IDs and stop during drain" {
     try t.expectEqual(4, s.stats.arrivals);
     try t.expectEqual(1, s.stats.missed);
     try t.expectEqual(3 * second, b.now());
+}
+
+test "saturated open arrivals are counted without waking the scheduler" {
+    const report_at = second / 4;
+    const release_at = second / 2;
+    const Progress = struct {
+        seen: bool = false,
+
+        fn observe(
+            context: *anyopaque,
+            scheduler: *const Scheduler,
+            event: Scheduler.Observation,
+        ) !void {
+            if (event == .phase) return;
+            const self: *@This() = @ptrCast(@alignCast(context));
+            try t.expect(!self.seen);
+            try t.expectEqual(report_at, event.progress);
+            try t.expectEqual(0, scheduler.updated);
+            try t.expectEqual(249_999, scheduler.missed_at(event.progress));
+            self.seen = true;
+        }
+    };
+    var progress: Progress = .{};
+    var observer: Scheduler.Observer = .{
+        .context = &progress,
+        .interval_ns = second,
+        .next_at = report_at,
+        .on_event = Progress.observe,
+    };
+    var b = try http.Backend.scripted(t.allocator, 1, &.{reply(get, release_at)});
+    defer b.deinit();
+    var s = try Scheduler.init(t.allocator, &b, &.{
+        .capacity = 1,
+        .response_bytes = 2,
+        .model = .open,
+        .phases = &.{phase(second, 1_000_000, &.{limit(1, 1)})},
+        .observer = &observer,
+    });
+    defer s.deinit();
+    try Scenario.check(&s, &.{
+        .{ .id = 0, .at = 0, .kind = .arrival, .action = send_attempt(0, get, second) },
+        .{
+            .id = 0,
+            .at = release_at,
+            .kind = .completion,
+            .route = 0,
+            .dispatched = 0,
+            .action = .finish,
+        },
+        .{
+            .id = 0,
+            .at = release_at,
+            .kind = .arrival,
+            .due = release_at,
+            .action = .{ .wake_at = 2 * second },
+        },
+        .{ .id = 0, .at = second, .kind = .shutdown },
+    });
+    try t.expect(progress.seen);
+    try t.expectEqual(2, s.stats.arrivals);
+    try t.expectEqual(999_998, s.stats.missed);
 }
 
 test "late completion misses saturated arrivals and admits a simultaneous arrival" {
@@ -652,6 +799,53 @@ test "empty drain closes at the scheduled boundary" {
     defer s.deinit();
     try Scenario.check(&s, &.{});
     try t.expectEqual(10, b.closed.?);
+}
+
+test "open workload drains at the cutoff after an attempt limit or interrupt" {
+    const InterruptAfterDispatch = struct {
+        var scheduler: *const Scheduler = undefined;
+
+        fn level() http.Interrupt {
+            return if (scheduler.routes[0].stats.dispatched > 0) .drain else .none;
+        }
+    };
+    for ([_]Scheduler.StopReason{ .attempt_limit, .interrupted }) |reason| {
+        var b = try http.Backend.scripted(t.allocator, 1, &.{reply(get, 100)});
+        defer b.deinit();
+        var workload: Scheduler.Workload = .{
+            .pending_max = 1,
+            .unresolved_max = 1,
+            .attempts_max = 1,
+        };
+        var s = try Scheduler.init(t.allocator, &b, &.{
+            .capacity = 1,
+            .response_bytes = 2,
+            .model = .open,
+            .drain_index = 1,
+            .phases = &.{ phase(second, 1, &.{limit(1, 1)}), phase(10, 0, &.{limit(1, 1)}) },
+            .workload = if (reason == .attempt_limit) &workload else null,
+            .interrupt = if (reason == .interrupted) InterruptAfterDispatch.level else null,
+        });
+        defer s.deinit();
+        InterruptAfterDispatch.scheduler = &s;
+        try Scenario.check(&s, &.{
+            .{ .id = 0, .at = 0, .kind = .arrival, .action = send_attempt(0, get, 200) },
+            .{
+                .id = 0,
+                .at = 10,
+                .kind = .completion,
+                .route = 0,
+                .dispatched = 0,
+                .failure = error.Canceled,
+                .phase_index = 1,
+            },
+            .{ .id = 0, .at = 10, .kind = .shutdown, .phase_index = 1 },
+        });
+        try t.expectEqual(reason, s.stop_reason);
+        try t.expectEqual(10, b.closed.?);
+        try t.expectEqual(1, s.stats.arrivals);
+        try t.expectEqual(0, s.stats.missed);
+    }
 }
 
 test "attempt budget carries across runs and excludes expired and dropped requests" {
