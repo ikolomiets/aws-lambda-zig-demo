@@ -305,7 +305,7 @@ fn run_fixture(script: []const http.Reply, duration_ns: u64, fixture: *const Fix
     var visit = try Visit.init(allocator, &.{
         .seed = 42,
         .clock = fixture.clock,
-        .uuid_random = .init(&uuid_bytes, UuidBytes.fill),
+        .operation_ids = .{ .random = .init(&uuid_bytes, UuidBytes.fill) },
         .submission_url = url,
         .headers = headers,
         .tenant = "tenant-a",
@@ -1080,7 +1080,7 @@ test "two visits see the last seat and only one can reserve and confirm it" {
             .id = id,
             .seed = 42,
             .clock = .{ .unix_ns = epoch * ns_per_s, .monotonic = 0 },
-            .uuid_random = random.random(),
+            .operation_ids = .{ .random = random.random() },
             .submission_url = peer_url,
             .tenant = tenant,
             .credential_ref = "scripted-owner",
@@ -1638,7 +1638,7 @@ fn run_reserve_recovery() ![6]http.Time {
     var visit = try Visit.init(allocator, &.{
         .seed = 42,
         .clock = .{ .unix_ns = epoch * ns_per_s, .monotonic = 0 },
-        .uuid_random = random.random(),
+        .operation_ids = .{ .random = random.random() },
         .submission_url = peer_url,
         .headers = &.{.{ .name = "Authorization", .value = "Bearer fixture" }},
         .tenant = tenant,

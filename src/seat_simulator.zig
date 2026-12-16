@@ -8,6 +8,60 @@ const assert = std.debug.assert;
 const Scheduler = http.Scheduler;
 const ns_per_s = std.time.ns_per_s;
 
+pub const OperationIdSource = union(enum) {
+    scripted,
+    random: std.Random,
+
+    fn generate(source: OperationIdSource, seed: u64, identity: *const ScriptedIdentity) u128 {
+        var bytes: [16]u8 = undefined;
+        const version: u4 = switch (source) {
+            .scripted => scripted: {
+                identity.write_payload(seed, &bytes);
+                break :scripted 8;
+            },
+            .random => |random| random: {
+                random.bytes(&bytes);
+                break :random 4;
+            },
+        };
+        bytes[6] = (bytes[6] & 0x0f) | (@as(u8, version) << 4);
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        return std.mem.readInt(u128, &bytes, .big);
+    }
+};
+
+const ScriptedRole = enum(u1) { preflight = 0, visit = 1 };
+const ScriptedIdentity = union(ScriptedRole) {
+    preflight: struct { event_id: u128, check_seats: bool },
+    visit: struct { user_id: u64, number: u32, operation_index: u32 },
+
+    fn write_payload(identity: *const ScriptedIdentity, seed: u64, bytes: *[16]u8) void {
+        const role: ScriptedRole = identity.*;
+        const role_bit: u8 = @backingInt(role);
+        // Encode fields explicitly so padding and host byte order cannot change the UUID.
+        var input: [26]u8 = @splat(0);
+        std.mem.writeInt(u64, input[0..8], seed, .big);
+        input[8] = role_bit;
+        switch (identity.*) {
+            .preflight => |preflight| {
+                std.mem.writeInt(u128, input[9..25], preflight.event_id, .big);
+                input[25] = @intFromBool(preflight.check_seats);
+            },
+            .visit => |visit| {
+                std.mem.writeInt(u64, input[9..17], visit.user_id, .big);
+                std.mem.writeInt(u32, input[17..21], visit.number, .big);
+                std.mem.writeInt(u32, input[21..25], visit.operation_index, .big);
+            },
+        }
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("seat-simulator:scripted-operation:v1");
+        hash.update(&input);
+        hash.final(bytes);
+        // Keep the roles disjoint even if their truncated hashes match.
+        bytes[0] = (bytes[0] & 0x7f) | (role_bit << 7);
+    }
+};
+
 const ObservedClass = struct {
     tag: seat.Tag,
     total: u32,
@@ -113,6 +167,7 @@ pub const Visit = struct {
     options: Options,
     arena: std.heap.ArenaAllocator,
     streams: http.Streams,
+    user_id: u64,
     number: u32,
     phase: enum { waiting, ready, awaiting_result, idle, finished } = .waiting,
     started_at: http.Time = 0,
@@ -156,8 +211,8 @@ pub const Visit = struct {
         seed: u64,
         user_id_offset: u64 = 0,
         clock: PendingOperation.ClockAnchor,
-        /// Borrow the UUID generator's backing state for the visit.
-        uuid_random: std.Random,
+        /// A random source borrows its backing state for the Visit.
+        operation_ids: OperationIdSource,
         /// Borrow the URL, headers, tenant and non-secret credential reference until deinit.
         submission_url: []const u8,
         headers: []const std.http.Header = &.{},
@@ -272,6 +327,7 @@ pub const Visit = struct {
             .options = options.*,
             .arena = .init(allocator),
             .streams = .init(options.seed, user_id),
+            .user_id = user_id,
             .number = options.number,
         };
     }
@@ -417,7 +473,7 @@ pub const Visit = struct {
 
     fn retain_recovery(self: *Visit, record: *RecoveryRecord) !void {
         record.tenant = self.options.tenant;
-        record.participant_id = self.options.user_id_offset + @as(u64, @intCast(self.options.id));
+        record.participant_id = self.user_id;
         record.visit_number = self.number;
         if (self.options.recovery_sink) |sink| return sink.write(sink.context, record);
         const allocator = self.arena.child_allocator;
@@ -503,6 +559,7 @@ pub const Visit = struct {
 
     fn start_operation(self: *Visit, now: http.Time) !PendingOperation {
         assert(self.pending == null);
+        assert(self.operations_finished < self.options.visit_policy.steps_max);
         var policy = self.options.policy;
         policy.clock = self.options.clock;
         if (self.command == .reserve_seats) {
@@ -515,7 +572,12 @@ pub const Visit = struct {
         } else {
             policy.recovery = null;
         }
-        return start_command(&self.arena, &self.command, self.options.uuid_random, .{
+        const uuid = self.options.operation_ids.generate(self.options.seed, &.{ .visit = .{
+            .user_id = self.user_id,
+            .number = self.number,
+            .operation_index = self.operations_finished,
+        } });
+        return start_command(&self.arena, &self.command, uuid, .{
             .submission_url = self.options.submission_url,
             .headers = self.options.headers,
             .tenant = self.options.tenant,
@@ -776,7 +838,6 @@ pub const Visit = struct {
 pub const Preflight = struct {
     options: Options,
     arena: std.heap.ArenaAllocator,
-    uuid_random: std.Random.Xoshiro256,
     jitter: std.Random.Xoshiro256,
     pending: ?PendingOperation = null,
     checked: usize = 0,
@@ -791,7 +852,7 @@ pub const Preflight = struct {
         tenant: []const u8,
         policy: PendingOperation.Policy,
         seed: u64,
-        uuid_random: ?std.Random = null,
+        operation_ids: OperationIdSource,
     };
 
     pub const Observation = struct {
@@ -818,7 +879,6 @@ pub const Preflight = struct {
         return .{
             .options = options.*,
             .arena = .init(allocator),
-            .uuid_random = .init(options.seed ^ 0x03ae_a1f5_627d_4948),
             .jitter = .init(options.seed ^ 0x63a2_9b7e_8d01_f52c),
         };
     }
@@ -851,8 +911,11 @@ pub const Preflight = struct {
             var policy = self.options.policy;
             policy.recovery = null;
             policy.clock = self.options.clock;
-            const uuid_random = self.options.uuid_random orelse self.uuid_random.random();
-            self.pending = try start_command(&self.arena, &self.command(), uuid_random, .{
+            const uuid = self.options.operation_ids.generate(self.options.seed, &.{ .preflight = .{
+                .event_id = self.options.observations[self.checked].event_id,
+                .check_seats = !self.reading_details,
+            } });
+            self.pending = try start_command(&self.arena, &self.command(), uuid, .{
                 .submission_url = self.options.submission_url,
                 .headers = self.options.headers,
                 .tenant = self.options.tenant,
@@ -935,17 +998,12 @@ const CommandOptions = struct {
 fn start_command(
     arena: *std.heap.ArenaAllocator,
     command: *const seat.Command,
-    random: std.Random,
+    uuid: u128,
     options: CommandOptions,
 ) !PendingOperation {
-    var bytes: [16]u8 = undefined;
-    random.bytes(&bytes);
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
     var uuid_buffer: [operation.uuid_string_size]u8 = undefined;
-    const uuid = operation.uuidToString(std.mem.readInt(u128, &bytes, .big), &uuid_buffer);
     const request = try std.json.Stringify.valueAlloc(arena.allocator(), .{
-        .id = uuid,
+        .id = operation.uuidToString(uuid, &uuid_buffer),
         .name = "SeatReservation",
         .body = command.*,
     }, .{});

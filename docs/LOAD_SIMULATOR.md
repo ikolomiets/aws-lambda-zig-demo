@@ -1079,9 +1079,9 @@ Omitting the mode is equivalent to `scripted`. The default workload has one
 closed Eventgoer, one virtual HTTP slot and a 60-second active phase. The
 default fixture has one ready Seat Event, and the default party size is one.
 This mode needs no credentials or network connection.
-`--seed` and `--user-id-offset` default to `1` and `0` and produce
-reproducible Operation UUIDs using a separate generator from the visit's
-decision and timing streams.
+`--seed` and `--user-id-offset` default to `1` and `0`. A scripted Visit
+derives each Operation UUID from the run seed, synthetic user ID, Visit number
+and command position. The Operation keeps that UUID across polling and retries.
 
 This fixture reserves and confirms seats at a custom Seat Event with a two-seat
 class, a 30-second hold, and a delay before terminal Results become visible.
@@ -1164,9 +1164,12 @@ stdout. Normal runs run without a watchdog deadline.
 
 Every run creates a fresh owner-only directory in the current working directory
 before preflight sends its first request. Use `--output-dir PATH` to set the
-parent. The startup line on stdout contains the absolute `run_directory` path as a
-JSON string. Run directories have mode `0700` and files have mode `0600`.
-`--help` and `--plan` create no run files.
+parent. A recognized option where a value is expected causes `MissingOptionValue`
+before the run starts. Use `--literal=VALUE` to supply the exact value after `=`,
+as in `--output-dir --literal=--plan`. For a relative path, `--output-dir ./--plan`
+also works. The startup line on stdout contains the absolute `run_directory`
+path as a JSON string. Run directories have mode `0700` and files have mode
+`0600`. `--help` and `--plan` create no run files.
 
 - `settings.json` records schema version 3, the effective workload and
   Operation controls, progress interval, seed, participant offset and Zig version.
@@ -1214,12 +1217,15 @@ for a required route, a ceiling below the setup minimum, and contradictory
 options fail validation. A pending sweep warning is advisory.
 
 Each scripted run submits and resolves `get_event` and then `check_seats` for every
-allowlisted Event, in declaration order. Setup uses one pending place and the
-workload's Operation policy. Each setup route uses the first positive rate and
-corresponding burst configured in the profile, including the drain GET budget
-if all earlier GET rates are paused. A ramp that opens at zero supplies its
-positive endpoint. Unused route credit carries into the first workload phase,
-clamped to that phase's burst. Fault selectors count setup dispatches too.
+allowlisted Event, in declaration order. Preflight hashes the run seed, Seat
+Event UUID and command. Scripted preflight and Visits both use BLAKE3-derived
+UUIDv8 IDs with a reserved payload bit for the role, so their namespaces are
+disjoint. Setup uses one pending place and the workload's Operation policy.
+Each setup route uses the first positive rate and corresponding burst configured
+in the profile, including the drain GET budget if all earlier GET rates are paused.
+A ramp that opens at zero supplies its positive endpoint. Unused route credit
+carries into the first workload phase, clamped to that phase's burst. Fault
+selectors count setup dispatches too.
 
 Preflight validates the returned Event identity, ready state, Reservation Time
 Limit and Seat Sale Window. It checks the exact Seat Class totals across both

@@ -7,6 +7,7 @@ const operation = @import("operation");
 const paseto = @import("paseto");
 const seat = @import("seat_reservation");
 const simulator = @import("seat_simulator");
+const OperationIdSource = simulator.OperationIdSource;
 const Preferences = simulator.Preferences;
 const Preflight = simulator.Preflight;
 const Visit = simulator.Visit;
@@ -37,6 +38,8 @@ const argument_count_max = 1 + 2 * std.enums.values(Option).len +
 const phase_count_max = 128;
 const capacity_max = 10_000;
 const slots_max = 1024;
+const help_option = "--help";
+const literal_value_prefix = "--literal=";
 const default_phase: PhaseSpec = .{
     .duration_ns = 60 * ns_per_s,
     .demand = .{ .start = 1 },
@@ -54,6 +57,7 @@ const usage =
     \\Simulate Seat Reservation Visits against virtual inventory or an HTTPS test origin.
     \\  --plan                       Validate and print configured assumptions without requests.
     \\  --output-dir PATH            Run-file parent (default current working directory).
+    \\  Use --literal=VALUE in a value slot to pass a literal such as --plan.
     \\  --progress-interval DURATION Report progress every 1s by default (minimum 100ms).
     \\  --seed N                     Eventgoer seed (default 1)
     \\  --user-id-offset N           Synthetic user ID (default 0)
@@ -329,14 +333,26 @@ const Option = enum {
 
 const OptionsIterator = struct {
     remaining: []const []const u8,
+    values_buffer: [3][]const u8 = undefined,
 
     fn next(iterator: *OptionsIterator) !?struct { option: Option, values: []const []const u8 } {
         if (iterator.remaining.len == 0) return null;
         const option = std.meta.stringToEnum(Option, iterator.remaining[0]) orelse
             return error.UnknownOption;
-        const end = 1 + option.value_count();
+        const value_count = option.value_count();
+        assert(value_count <= iterator.values_buffer.len);
+        const end = 1 + value_count;
         if (end > iterator.remaining.len) return error.MissingOptionValue;
-        const values = iterator.remaining[1..end];
+        const values = iterator.values_buffer[0..value_count];
+        for (values, iterator.remaining[1..end]) |*value, argument| {
+            if (std.mem.startsWith(u8, argument, literal_value_prefix)) {
+                value.* = argument[literal_value_prefix.len..];
+            } else {
+                if (std.mem.eql(u8, argument, help_option)) return error.MissingOptionValue;
+                if (std.meta.stringToEnum(Option, argument) != null) return error.MissingOptionValue;
+                value.* = argument;
+            }
+        }
         iterator.remaining = iterator.remaining[end..];
         return .{ .option = option, .values = values };
     }
@@ -627,7 +643,7 @@ fn run_configured(
     else
         .scripted;
     const options = arguments[@intFromBool(explicit_mode)..];
-    if (options.len == 1 and std.mem.eql(u8, options[0], "--help")) {
+    if (options.len == 1 and std.mem.eql(u8, options[0], help_option)) {
         try output.stdout.writeAll(usage);
         return output.stdout.flush();
     }
@@ -1155,7 +1171,6 @@ fn prepare_profile(arena: Allocator, settings: *const Settings) !Profile {
 
 const Participant = struct {
     visit: Visit,
-    uuid_random: std.Random.Xoshiro256,
     attempts: [2]u64 = @splat(0),
 };
 
@@ -1727,7 +1742,7 @@ const RunTarget = struct {
     tenant: []const u8,
     credential_ref: []const u8,
     headers: []const std.http.Header = &.{},
-    uuid_random: ?std.Random = null,
+    operation_ids: OperationIdSource,
     token_deadline: ?std.Io.Timestamp = null,
 };
 
@@ -1774,7 +1789,7 @@ fn run_live(
             .{ .name = "content-type", .value = "application/json" },
         },
         .credential_ref = "live-owner",
-        .uuid_random = random.random(),
+        .operation_ids = .{ .random = random.random() },
         .token_deadline = owner.claims.deadline,
     });
 }
@@ -1842,6 +1857,7 @@ fn run_scripted(
         .submission_url = submission_url,
         .tenant = tenant,
         .credential_ref = credential_ref,
+        .operation_ids = .scripted,
     });
 }
 
@@ -1919,7 +1935,7 @@ fn run_preflight(
         .submission_url = target.submission_url,
         .tenant = target.tenant,
         .headers = target.headers,
-        .uuid_random = target.uuid_random,
+        .operation_ids = target.operation_ids,
         .policy = settings.operation_policy,
         .seed = settings.seed,
     });
@@ -2146,15 +2162,12 @@ fn init_participant(
     files: *RunFiles,
     target: *const RunTarget,
 ) !void {
-    // Keep the UUID generator in its final location and independent of decision streams.
-    var user_seed: std.Random.SplitMix64 = .init(settings.user_id_offset + @as(u64, @intCast(id)));
-    participant.* = .{ .visit = undefined, .uuid_random = .init(settings.seed ^ user_seed.next()) };
-    participant.visit = try Visit.init(allocator, &.{
+    participant.* = .{ .visit = try Visit.init(allocator, &.{
         .id = id,
         .seed = settings.seed,
         .user_id_offset = settings.user_id_offset,
         .clock = target.clock,
-        .uuid_random = target.uuid_random orelse participant.uuid_random.random(),
+        .operation_ids = target.operation_ids,
         .submission_url = target.submission_url,
         .tenant = target.tenant,
         .headers = target.headers,
@@ -2165,7 +2178,7 @@ fn init_participant(
         .idle_between_visits = settings.model == .closed,
         .recovery_sink = .{ .context = files, .write = RunFiles.write_recovery },
         .policy = settings.operation_policy,
-    });
+    }) };
 }
 
 const Report = struct {
@@ -2339,7 +2352,7 @@ fn write_outcome(
     var uuid_buffer: [operation.uuid_string_size]u8 = undefined;
     try stdout.print("outcome={s} user_id={d} event_id={s} class=", .{
         @tagName(outcome),
-        visit.options.user_id_offset + @as(u64, @intCast(visit.options.id)),
+        visit.user_id,
         if (visit.event_id) |id| operation.uuidToString(id, &uuid_buffer) else "null",
     });
     try std.json.Stringify.value(visit.selected_class(), .{}, stdout);

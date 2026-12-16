@@ -215,6 +215,7 @@ test "preflight recovery preserves exact input and classifies unusable terminal 
         defer run_dir.close(testing.io);
         const line = try read_run_file(allocator, run_dir, "recovery.jsonl");
         const record = try assert_recovery(allocator, line, &peer);
+        try expect_scripted_uuid(record.object.get("operation_id").?.string, "01234567");
         try testing.expect(record.object.get("participant_id").? == .null);
         try testing.expect(record.object.get("visit").? == .null);
         try testing.expectEqualStrings(
@@ -255,6 +256,7 @@ test "shutdown records the cancelled Visit POST once and skips the queued Visit"
     defer run_dir.close(testing.io);
     const line = try read_run_file(allocator, run_dir, "recovery.jsonl");
     const record = try assert_recovery(allocator, line, &peer);
+    try expect_scripted_uuid(record.object.get("operation_id").?.string, "89abcdef");
     try testing.expectEqual(50, record.object.get("participant_id").?.integer);
     try testing.expectEqual(1, record.object.get("visit").?.integer);
     try testing.expectEqualStrings("delivery_unresolved", record.object.get("disposition").?.string);
@@ -466,6 +468,46 @@ test "help and plan leave the requested output parent empty" {
     try cli.run(testing.io, testing.allocator, &.{ "--plan", "--output-dir", path }, streams);
     var entries = tmp.dir.iterate();
     try testing.expect(try entries.next(testing.io) == null);
+}
+
+test "recognized options cannot fill a missing value in scripted or live mode" {
+    const cases = [_][]const []const u8{
+        &.{ "scripted", "--output-dir", "--plan" },
+        &(.{"live"} ++ live_options ++ .{ "--output-dir", "--plan" }),
+        &.{ "--output-dir", "--help" },
+        &.{ "--output-dir", "--api-url", live_origin },
+        &.{ "--event-id", first_event, "--inventory", "--plan", "general", "2" },
+        &.{ "--event-id", first_event, "--inventory", first_event, "--plan", "2" },
+        &.{ "--event-id", first_event, "--inventory", first_event, "general", "--plan" },
+    };
+    for (cases) |arguments| {
+        var writer: std.Io.Writer = .fixed(&.{});
+        var diagnostics: std.Io.Writer.Discarding = .init(&.{});
+        const streams: cli.Output = .{ .stdout = &writer, .stderr = &diagnostics.writer };
+        try testing.expectError(error.MissingOptionValue, cli.run(
+            .failing,
+            testing.allocator,
+            arguments,
+            streams,
+        ));
+    }
+}
+
+test "literal option values preserve flag-like paths and class tags in a plan" {
+    var buffer: [8192]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    var diagnostics: std.Io.Writer.Discarding = .init(&.{});
+    try cli.run(.failing, testing.allocator, &.{
+        "--output-dir",   "--literal=--plan", "--plan",
+        "--event-id",     first_event,        "--inventory",
+        first_event,      "--literal=--plan", "2",
+        "--class-weight", "--literal=--plan", "3",
+        "--class-weight", "--unrecognized",   "4",
+    }, .{ .stdout = &writer, .stderr = &diagnostics.writer });
+    const result = writer.buffered();
+    try contains(result, "planned_capacity event_id=" ++ first_event ++ " class=\"--plan\" total=2");
+    try contains(result, "plan_class_weight class=\"--plan\" weight=3");
+    try contains(result, "plan_class_weight class=\"--unrecognized\" weight=4");
 }
 
 test "live plan requires the owner credential from the environment" {
@@ -1098,7 +1140,7 @@ test "invalid preferences fail before running the visit" {
     }
 }
 
-test "default and explicit scripted visits reproduce independently seeded Operation IDs" {
+test "scripted Visit UUIDs reproduce across runs and polling schedules" {
     var first: [16 * 1024]u8 = undefined;
     var second: [16 * 1024]u8 = undefined;
     try testing.expectEqualStrings(try output(&.{}, &first), try output(&.{"scripted"}, &second));
@@ -1117,6 +1159,23 @@ test "default and explicit scripted visits reproduce independently seeded Operat
     const with_polls = try output(&(direct ++ .{ "42", "--completion-delay", "1us" }), &second);
     try contains(with_polls, "gets=4");
     try testing.expectEqualStrings(confirmation, try confirmation_id(with_polls));
+}
+
+test "scripted preflight and Visits use distinct UUIDs at the formerly colliding user ID" {
+    const arguments = reserve_and_confirm ++ .{
+        "--user-id-offset", "17906071049154247627", "--entry-weights", "1,0",
+        "--phase",          "1s,1,10,20,50,100",    "--seed",
+    };
+    var buffer: [4096]u8 = undefined;
+    for ([_][]const u8{ "1", "42" }) |seed| {
+        const result = try output(&(arguments ++ .{seed}), &buffer);
+        try contains(result, "preflight status=ready posts=2");
+        const visit = try find_line(result, "outcome=");
+        try contains(visit, "entry=list");
+        try contains(visit, "outcome=confirmed");
+        try contains(visit, "operations=5 posts=5 gets=0");
+        _ = try confirmation_id(visit);
+    }
 }
 
 test "fixture declarations configure weighted Events and poll pending Results" {
@@ -1716,10 +1775,15 @@ fn confirmation_id(result: []const u8) ![]const u8 {
     const index = std.mem.indexOf(u8, result, marker) orelse return error.MissingConfirmationID;
     const tail = result[index + marker.len ..];
     const id = tail[0 .. std.mem.indexOfScalar(u8, tail, '\n') orelse tail.len];
-    try testing.expectEqual(36, id.len);
-    try testing.expectEqual('4', id[14]);
-    try testing.expect(std.mem.indexOfScalar(u8, "89ab", id[19]) != null);
+    try expect_scripted_uuid(id, "89abcdef");
     return id;
+}
+
+fn expect_scripted_uuid(id: []const u8, first_digits: []const u8) !void {
+    _ = try operation.uuidFromString(id);
+    try testing.expectEqual('8', id[14]);
+    try testing.expect(std.mem.indexOfScalar(u8, "89ab", id[19]) != null);
+    try testing.expect(std.mem.indexOfScalar(u8, first_digits, id[0]) != null);
 }
 
 test "drain collects an in-flight Reserve without starting Confirm" {
