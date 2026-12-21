@@ -575,10 +575,12 @@ can stop, restore an observation timer or request a GET. Drain ends early
 when the last participant stops.
 
 At the final boundary the scheduler closes the backend, delivers remaining
-completions and then sends shutdown events. It ignores actions returned
-during shutdown. If the scenario or transport returns an error, the scheduler
-drains accepted handles before propagating it. The caller remains responsible
-for `backend.deinit()`.
+completions and then sends shutdown events. A completion delivered during
+shutdown uses an event time at or after the attempt's finish time, even when
+the scheduler wakes after the final boundary. The scheduler ignores actions
+returned during shutdown. If the scenario or transport returns an error, the
+scheduler drains accepted handles before propagating it. The caller remains
+responsible for `backend.deinit()`.
 
 Read `scheduler.stats` for arrivals, misses and peak occupancy and
 `scheduler.routes[i].stats` for queue depth, dispatch delay,
@@ -979,8 +981,8 @@ run. Live benchmarks are still needed.
 
 ### Size the workload first
 
-The [gateway defaults](API_GATEWAY.md#route-throttles) target 10 POST/s
-(burst 20) and 50 GET/s (burst 100), shared across callers. Check the intended
+The [gateway defaults](API_GATEWAY.md#route-throttles) target 200 POST/s
+(burst 40) and 600 GET/s (burst 120), shared across callers. Check the intended
 test deployment's configuration and allow for other traffic. Split the
 remaining budgets explicitly across processes, including burst allowances.
 
@@ -1157,8 +1159,8 @@ The five seconds start sooner when the drain finishes early, when no Operation
 can be observed, or when a second SIGINT cancels the drain. Further signals
 cannot extend the deadline. At expiry the watchdog forces exit 130 even if a
 system call or output write is blocked. Forced termination can omit recovery
-records, leave a partial final record, or prevent the final report from reaching
-stdout. Normal runs run without a watchdog deadline.
+records or leave the console or saved run log with a partial or missing final
+report. Normal runs run without a watchdog deadline.
 
 #### Private run files
 
@@ -1181,6 +1183,12 @@ path as a JSON string. Run directories have mode `0700` and files have mode
   details succeed and availability is unverified, the availability fields
   are `null`. The snapshot also records counters at the end of warm-up when
   that boundary is reached. Scripted runs include a virtual inventory snapshot.
+- `run.log` records startup, preflight, inventory, progress, Visit outcomes,
+  phase totals, the final status and counters, and the simulator's warnings
+  and diagnostics. The console continues to use stdout for results and stderr
+  for warnings and diagnostics. The simulator writes the log as the run
+  proceeds and synchronizes it at exit. A log write failure stops the run
+  and triggers recovery cleanup.
 - `recovery.jsonl` contains at most one record per Operation UUID. Each line
   includes the non-secret credential reference, participant ID and Visit
   number when applicable, and the start, first POST and recording timestamps
@@ -1470,6 +1478,8 @@ An uncertain Confirm remains unresolved.
 `failures` counts operational failures such as invalid Results or exhausted
 observation budgets. Leaving, contention and a definitive Reservation Expiry
 are Visit outcomes. An output error stops the run and triggers recovery cleanup.
+If writing `run.log` fails during the workload, the CLI writes the failed final
+summary to stdout when it is still available.
 
 #### Visit output
 
@@ -1487,6 +1497,24 @@ Retries and polls add attempts to the same Operation.
 A completed simulation exits zero, including Visits that end by leaving or
 with a business failure. Invalid invocations and failed preflight write a
 diagnostic to stderr and exit nonzero.
+
+#### Summarizing a recorded run
+
+Pass the `run.log` from the directory printed at startup to the offline summary
+script. The same directory holds the effective settings and recovery records.
+
+```sh
+scripts/analyze_seat_simulator_log.sh 'run-<id>/run.log'
+```
+
+The report includes the stop reason, starting inventory and hold duration,
+request and concurrency totals, operational failures, unresolved Operations,
+and Visit outcomes with failure reasons. The preceding progress sample gives
+an approximate time for the first insufficient-seat outcome. Use `-` to read
+the log from stdin. A complete final summary ends with a newline and includes
+the status, stop reason, phase, and all counters. The script exits with status 1
+for an incomplete final summary or multiple runs. For a complete log, read the
+reported run status and health counters to assess the run itself.
 
 ## Measurements
 

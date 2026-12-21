@@ -69,6 +69,7 @@ const Driver = struct {
     }
 
     pub fn step(self: *Driver, event: *const http.Scheduler.Event) !http.Scheduler.Action {
+        if (event.kind == .shutdown and self.terminal != null) return .stop;
         try testing.expect(self.terminal == null);
         if (event.kind == .completion) {
             self.trace[self.trace_len] = event.kind.completion.result.dispatched;
@@ -503,6 +504,50 @@ test "unsent expiration and shutdown leave the first dispatch unset" {
             if (duration == 20) .shutdown else .admission_deadline;
         try testing.expectEqual(expected, std.meta.activeTag(reason));
     }
+}
+
+test "shutdown delivers a collected Result with a clock at or after receipt" {
+    const cutoff_ns = 5;
+    const receipt_ns = cutoff_ns + 1;
+    const Progress = struct {
+        fn observe(
+            _: *anyopaque,
+            scheduler: *const http.Scheduler,
+            event: http.Scheduler.Observation,
+        ) !void {
+            if (event == .phase) return;
+            // A live progress write can keep the owner busy past the cutoff.
+            try testing.expectEqual(cutoff_ns - 1, event.progress);
+            scheduler.backend.virtual = receipt_ns;
+        }
+    };
+    var response = reply(get, 200, success);
+    response.delay_ns = 3;
+    var backend = try http.Backend.scripted(testing.allocator, 1, &.{
+        reply(post, 200, submitted), response,
+    });
+    defer backend.deinit();
+    var driver = try Driver.init(&defaults);
+    defer driver.deinit();
+    var observer: http.Scheduler.Observer = .{
+        .context = &driver,
+        .interval_ns = 10,
+        .next_at = cutoff_ns - 1,
+        .on_event = Progress.observe,
+    };
+    var scheduler = try http.Scheduler.init(testing.allocator, &backend, &.{
+        .capacity = 1,
+        .response_bytes = 1024,
+        .model = .closed,
+        .phases = &.{phase(cutoff_ns, &.{ full, full })},
+        .drain_index = 1,
+        .observer = &observer,
+    });
+    defer scheduler.deinit();
+    try scheduler.run(&driver);
+    try testing.expectEqual(7, driver.terminal.?.success);
+    try testing.expectEqual(receipt_ns, driver.terminal_time);
+    try testing.expectEqualSlices(http.Time, &.{ 0, 3 }, driver.trace[0..driver.trace_len]);
 }
 
 test "drain withdraws a queued recovery and observes with the remaining GET budget" {

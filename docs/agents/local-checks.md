@@ -192,15 +192,17 @@ The independent privacy scanner still runs in CI and the optional commit hook.
 | `wireguard-gateway-setup.sh` and shared `deploy.sh` helpers: network discovery, preflight, and key configuration | `bash tests/deploy_wireguard_discovery_test.sh` |
 | `deploy.sh`, `wireguard-gateway-setup.sh`: gateway options, deployment, disablement, and preserved configuration | `bash tests/deploy_gateway_interface_test.sh` |
 | `deploy.sh`: package invocation, caches, compiler validation, artifact checks, and deployed function selection for code sync | `bash tests/deploy_packaging_test.sh` |
+| `deploy.sh --sam`: local template staging, changed parameter defaults, preserved Lambda artifacts, execution, and change-set guards | `bash tests/deploy_sam_test.sh` (uses SAM CLI to package a local fixture) |
 | `deploy.sh`, `wireguard-gateway-setup.sh`, `lambda_logs.sh`: processor names, options, and selectors | `bash tests/processor_interface_test.sh` |
 | `deploy.sh`, `template.yaml`: Operations API routes, discovery, probes, throttling, access logs, GitHub sign-in wiring, storage, permissions, and CORS | `bash tests/operations_api_test.sh` |
-| Operations dashboard resources in `template.yaml`, including gateway and counter bindings, API metric filters, and event source mapping metrics | `bash tests/operations_dashboard_test.sh` |
+| Operations dashboard resources in `template.yaml`, including gateway and counter bindings, API metric filters, event source mappings, and SQS redrive policies | `bash tests/operations_dashboard_test.sh` |
 | `deploy-demo-web.sh`, `template-demo-web.json`: public asset selection, S3 publishing, cache refresh, and callback request privacy | `bash tests/deploy_demo_web_test.sh` |
 | `publish-openapi-schemas.sh`, `schemas/`, `template-openapi-schemas.yaml`: public bundling, local references, conditional snapshots, catalog publishing, S3 errors, and CloudFront refresh | `bash tests/publish_openapi_schemas_test.sh`, `./publish-openapi-schemas.sh --render`, and fixture-profile `sam validate --lint --template-file template-openapi-schemas.yaml --region ca-central-1` |
 | `api-domain.sh`: custom-domain parsing, certificate/domain reuse, DNS instructions, mappings, and HTTPS probes | `bash tests/api_domain_test.sh` |
 | `events.sh`: credentials, HTTP origin selection, Event commands, and polling | `bash tests/events_wrapper_test.sh` |
 | `scripts/backfill_seat_event_metadata.sh`: scan pagination, dry run, guarded writes, and reruns | `bash tests/backfill_seat_event_metadata_test.sh` |
 | `seat_scenarios.sh`: discovery, HTTP origin selection, scenarios, and evidence | `bash tests/seat_scenarios_test.sh` |
+| `scripts/analyze_seat_simulator_log.sh`: completed and incomplete simulator summaries | `bash tests/analyze_seat_simulator_log_test.sh` |
 | `check.sh`: gate phases, arguments, recursive syntax checks, and failure propagation | `bash tests/check_gate_test.sh` |
 | `scripts/check_aws_privacy.sh`, `.githooks/pre-commit`: scanner inputs, candidate detection, and commit rejection | `bash tests/aws_privacy_test.sh` |
 
@@ -364,15 +366,22 @@ clock. The Query case freezes only the handler's cache clock to keep the
 one-second cache valid between scripted invocations.
 
 Both Seat Reservation handlers use the same
-[test support](../../tests/seat_test_support.zig). Their six event-loop cases
+[test support](../../tests/seat_test_support.zig). Their event-loop cases
 exercise ready-Event cache reuse across warm invocations, submission publication
 retry, Completion retry after an uncertain write with authoritative submitted-state
 readback, and malformed-SQS error reporting followed by successful processing.
+Ten-record deliveries verify ordered partial failures and redelivery of only
+the failed messages. Completion also verifies that a lost successful write
+response and a competing completion preserve the first terminal Result.
 Captured publications, writes and logs use test-owned memory so assertions remain
 valid after invocation arena resets.
 An additional loopback DynamoDB peer verifies the seat submission SDK Query
 request, including tenant, consistency and pagination keys, and the returned
 ledger order.
+A loopback SQS peer verifies Seat Submission diagnostics for a parsed service
+error and a truncated response on a pooled connection, followed by a successful
+send within the same batch. The peer checks the origin timestamp carried by each
+send.
 
 The authentication cases drive the real entry point with simulated secrets and
 storage. The loopback GitHub peer checks direct exchange, zero-scope device

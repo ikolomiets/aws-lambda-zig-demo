@@ -356,6 +356,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "processor_message", .module = lambda_processor_message },
             .{ .name = "operation", .module = lambda_operation },
             .{ .name = "operation_persistence", .module = lambda_operation_persistence },
+            .{ .name = "sqs_queue", .module = lambda_sqs_queue },
         },
     });
     const tiger_beetle_completion_processor_exe = b.addExecutable(.{
@@ -433,6 +434,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "seat_reservation", .module = lambda_seat },
             .{ .name = "seat_reservation_persistence", .module = lambda_seat_persistence },
             .{ .name = "seat_reservation_processor", .module = lambda_seat_submission },
+            .{ .name = "sqs_queue", .module = lambda_sqs_queue },
         },
     });
     const seat_submission_lambda = b.addExecutable(.{
@@ -845,6 +847,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "processor_message", .module = host_processor_message },
             .{ .name = "operation", .module = host_operation },
             .{ .name = "operation_persistence", .module = host_operation_persistence },
+            .{ .name = "sqs_queue", .module = host_sqs_queue },
         },
     });
     const tiger_beetle_completion_processor_tests = b.addTest(.{
@@ -911,6 +914,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "seat_reservation", .module = host_seat_reservation },
             .{ .name = "seat_reservation_persistence", .module = host_seat_persistence },
             .{ .name = "seat_reservation_processor", .module = seat_submission_mod },
+            .{ .name = "sqs_queue", .module = host_sqs_queue },
         },
     });
     const seat_submission_exe = b.addExecutable(.{
@@ -1127,6 +1131,7 @@ pub fn build(b: *std.Build) void {
         .target = lambda_target,
         .optimize = optimize,
         .root_source_file = b.path("src/outcome_log.zig"),
+        .imports = &.{.{ .name = "aws", .module = lambda_aws }},
     });
     for ([_]*std.Build.Module{
         lambda_ledger_counter,
@@ -1150,6 +1155,7 @@ pub fn build(b: *std.Build) void {
         .target = tiger_beetle_processor_target,
         .optimize = optimize,
         .root_source_file = b.path("src/outcome_log.zig"),
+        .imports = &.{.{ .name = "aws", .module = tiger_beetle_processor_aws }},
     });
     for ([_]*std.Build.Module{
         tiger_beetle_processor_sqs_queue,
@@ -1168,6 +1174,7 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
         .optimize = optimize,
         .root_source_file = b.path("src/outcome_log.zig"),
+        .imports = &.{.{ .name = "aws", .module = host_aws }},
     });
     for ([_]*std.Build.Module{
         host_ledger_counter,

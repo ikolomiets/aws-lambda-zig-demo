@@ -251,8 +251,10 @@ Publish fully determined bodies in received order, skipping unfinished work. Fra
 Operation UUID and send serially to that input's override or the default queue. A successful send
 makes exactly that source eligible for acknowledgement. Stop at the first failed or uncertain send;
 retry its source and every later unpublished source, together with unfinished work. Earlier successful
-sends stay acknowledged. The final consumer receives one message per invocation and performs one
-conditional completion write; a transient failure retries that message independently.
+sends stay acknowledged. The final consumer processes records in delivery order up to its
+[configured batch size](DEPLOY_AWS_LAMBDA_WITH_SAM.md#sqs-queue-settings-and-retention),
+which defaults to one. Each record is finalized independently with a conditional completion
+write. A transient failure retries that message and processing continues with later records.
 
 ## Structured outcome logs
 
@@ -294,6 +296,25 @@ release and distinguish transport errors and expected conditional conflicts.
 Operational [rollout and acceptance](DEPLOY_AWS_LAMBDA_WITH_SAM.md#outcome-log-rollout-and-manual-acceptance)
 and [correlation queries](DEPLOY_AWS_LAMBDA_WITH_SAM.md#investigate-structured-outcomes)
 remain manual.
+
+## Batch metrics
+
+The executor emits two CloudWatch metrics in the `AwsLambdaZigDemo/Operations`
+namespace with unit `Count` and the dimensions `StackName` and
+`Component=tigerbeetle_executor`.
+
+- `SqsBatchMessages` counts the SQS records in a parsed event within the executor's
+  configured batch size before validating individual messages. It includes invalid messages
+  and redeliveries. Malformed and oversized events emit no sample.
+- `NativeBatchEvents` counts the input events in each attempted Native Request.
+  It emits immediately before submission, including attempts that fail.
+  `CommandFamily` is `create_accounts`, `create_transfers`, or
+  `lookup_accounts`. Skipped commands and empty families add no samples.
+
+The metrics use the existing Embedded Metric Format log emitter. Emission
+failures leave execution, publication, and acknowledgements unaffected.
+See [Monitor Operations](DEPLOY_AWS_LAMBDA_WITH_SAM.md#monitor-operations)
+for dashboard usage.
 
 ## Recovery and operating assumptions
 
@@ -357,12 +378,13 @@ the Body bytes directly into the envelope with a bounded writer. Consumers parse
 and accommodate the full bound, JSON escaping, and outer framing. Review buffer sizes and stack
 placement whenever the bound changes.
 
-The ten-record configuration bounds invocation arrays, loops and checked allocation arithmetic;
-it admits at most 640 commands. Validate delivered count; do not add configuration interfaces. Native
-packet and message framing remain independently testable at larger synthetic boundaries. Current
-application storage stays within a few MiB before parser/SDK/client overhead, and normal maximum work
-requires at most three native family calls and ten individual result sends. These are work bounds, not finite
-latency guarantees; Lambda termination does not prove an outstanding write aborted.
+The handler validates the delivered count against the configured batch size and sizes
+invocation scratch space from the accepted count. The 20-record ceiling bounds work
+and memory and permits at most 1,280 commands. Native packet and
+message framing remain independently testable at larger synthetic boundaries. Application storage
+stays within a few MiB before parser, SDK and client overhead. A full invocation needs at most
+three Native Requests and 20 individual result sends. An outstanding write can outlive Lambda
+termination.
 
 Use assertions for programmer invariants, capacities, chain/range coverage, phase/callback lifetime and
 serializer proofs. Handle malformed external replies, allocation/native/publication failures as errors.

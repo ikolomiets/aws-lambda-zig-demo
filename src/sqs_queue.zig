@@ -7,6 +7,8 @@ const Allocator = std.mem.Allocator;
 
 pub const environment_variable_name_size_max = 256;
 pub const queue_url_size_max = 2048;
+// AWS requires a nonzero batching window for an SQS batch size above ten.
+pub const batch_size_zero_window_max = 10;
 const message_size_max = 1024 * 1024;
 const receipt_handle_size_max = 64 * 1024;
 const attribute_count_max = 64;
@@ -84,14 +86,42 @@ pub const Sender = struct {
         var request = try send_request(queue_url, body);
         var storage: [1]aws.map.MapEntry(sqs.types.MessageAttributeValue) = undefined;
         request.message_attributes = message_attributes(body.len, attribute, &storage);
+        var call: logging.AwsCall = .{ .trace = trace, .service_operation = "SQS.SendMessage" };
+        var options = self.client.options;
+        options.transport_failure_observer = call.transport_observer();
+        var client = sqs.Client.initWithOptions(
+            self.client.allocator,
+            self.client.config,
+            options,
+        );
+        defer client.deinit();
+        // SDK cleanup can return a failed write's connection to the idle pool.
+        defer if (call.send_failed) discard_idle_connections(&client.config.http_client.inner);
+
         var diagnostic: sqs.ServiceError = undefined;
-        _ = self.client.sendMessage(arena, request, .{ .diagnostic = &diagnostic }) catch |err| {
-            if (trace) |observer| observer.aws_error(err, &diagnostic);
+        _ = client.sendMessage(arena, request, .{ .diagnostic = &diagnostic }) catch |err| {
+            call.report_error(err, &diagnostic);
             if (err == error.ServiceError) diagnostic.deinit();
             return map_aws_error(err);
         };
     }
 };
+
+fn discard_idle_connections(client: *std.http.Client) void {
+    const pool = &client.connection_pool;
+    pool.mutex.lockUncancelable(client.io);
+    defer pool.mutex.unlock(client.io);
+
+    // The SDK does not expose the failed connection. Active requests keep their sockets.
+    for (0..pool.free_len) |_| {
+        const node = pool.free.popFirst().?;
+        const connection: *std.http.Client.Connection = @alignCast(@fieldParentPtr("pool_node", node));
+        connection.destroy(client.io);
+        pool.free_len -= 1;
+    }
+    std.debug.assert(pool.free_len == 0);
+    std.debug.assert(pool.free.first == null);
+}
 
 fn message_attributes(
     body_size: usize,
@@ -270,6 +300,21 @@ fn validate_attributes(attributes: []const aws.map.StringMapEntry) !void {
     std.debug.assert(attributes.len <= attribute_count_max);
 }
 
+pub fn configured_batch_size(
+    environment: *const std.process.Environ.Map,
+    batch_size_max: u8,
+) error{ MissingSQSBatchSize, InvalidSQSBatchSize }!u8 {
+    std.debug.assert(batch_size_max > 0);
+    const value = environment.get("SQS_BATCH_SIZE") orelse return error.MissingSQSBatchSize;
+    if (value.len == 0 or value.len > 3) return error.InvalidSQSBatchSize;
+    for (value) |byte| {
+        if (!std.ascii.isDigit(byte)) return error.InvalidSQSBatchSize;
+    }
+    const batch_size = std.fmt.parseInt(u8, value, 10) catch return error.InvalidSQSBatchSize;
+    if (batch_size == 0 or batch_size > batch_size_max) return error.InvalidSQSBatchSize;
+    return batch_size;
+}
+
 pub fn configured_queue_url(
     environment: *const std.process.Environ.Map,
     queue_url_environment_variable: []const u8,
@@ -317,6 +362,63 @@ test "sender initialization does not require a fixed queue URL" {
     defer sender.deinit();
 
     try std.testing.expect(sender.client.config == &config);
+}
+
+test "traced sends report every failed attempt once and preserve warm request options" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var observer = logging.TestObserver.init(arena.allocator());
+    const trace = logging.Context.init(observer.logger(), "intake");
+    const base: aws.http.RequestOptions = .{ .max_attempts = 2, .keep_alive = false };
+    var call: logging.AwsCall = .{ .trace = &trace, .service_operation = "SQS.SendMessage" };
+    const options = call.options(&base);
+    try std.testing.expectEqual(base.max_attempts, options.max_attempts);
+    try std.testing.expectEqual(base.keep_alive, options.keep_alive);
+    const hook = options.transport_failure_observer.?;
+    hook.on_failure(hook.user_data, .{
+        .phase = .connect,
+        .sdk_error = error.ConnectionFailed,
+        .cause = error.ConnectionRefused,
+    });
+    hook.on_failure(hook.user_data, .{
+        .phase = .receive_headers,
+        .sdk_error = error.RequestFailed,
+        .cause = error.ConnectionResetByPeer,
+        .attempt = 2,
+    });
+    var diagnostic: sqs.ServiceError = undefined;
+    call.report_error(error.RequestFailed, &diagnostic);
+    const records = observer.records.items;
+    try std.testing.expectEqual(2, records.len);
+    try std.testing.expectEqualStrings("connect", records[0].transport_phase.?);
+    try std.testing.expectEqualStrings("receive_headers", records[1].transport_phase.?);
+    for (records, 1..) |record, attempt| {
+        try std.testing.expectEqual(attempt, record.transport_attempt.?);
+        try std.testing.expectEqual(null, record.transport_connection_reused);
+        try std.testing.expectEqual(null, record.service_http_status);
+        try std.testing.expectEqual(null, record.service_request_id);
+    }
+
+    var untraced: logging.AwsCall = .{ .trace = null, .service_operation = "SQS.SendMessage" };
+    try std.testing.expectEqual(null, untraced.options(&base).transport_failure_observer);
+}
+
+test "batch size is a required bounded decimal environment setting" {
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    try std.testing.expectError(error.MissingSQSBatchSize, configured_batch_size(&environment, 20));
+    for ([_][]const u8{ "", "0", " 2", "+2", "1_0", "1.5", "256", "21" }) |invalid| {
+        try environment.put("SQS_BATCH_SIZE", invalid);
+        try std.testing.expectError(error.InvalidSQSBatchSize, configured_batch_size(&environment, 20));
+    }
+    try environment.put("SQS_BATCH_SIZE", "1");
+    try std.testing.expectEqual(1, try configured_batch_size(&environment, 20));
+    try environment.put("SQS_BATCH_SIZE", "20");
+    try std.testing.expectEqual(20, try configured_batch_size(&environment, 20));
+    try std.testing.expectError(
+        error.InvalidSQSBatchSize,
+        configured_batch_size(&environment, batch_size_zero_window_max),
+    );
 }
 
 test "initialization requires a nonempty bounded URL for either requested setting" {

@@ -145,8 +145,15 @@ fn verify_child(io: Io, allocator: std.mem.Allocator, exe: []const u8, parent: [
     const dir = try Io.Dir.openDirAbsolute(io, run_path orelse return error.MissingRunDirectory, .{});
     defer dir.close(io);
     const recovery = try dir.readFileAlloc(io, "recovery.jsonl", arena.allocator(), .limited(4096));
+    const log = try dir.readFileAlloc(io, "run.log", arena.allocator(), .limited(128 * 1024));
+    try std.testing.expectEqual(1, std.mem.count(u8, log, "final status=interrupted"));
     const final = last_line(report.written());
-    if (case != .cleanup_failure) try contains(final, "final status=interrupted");
+    if (case == .cleanup_failure) {
+        try contains(log, "seat-simulator: WriteFailed");
+    } else {
+        try contains(final, "final status=interrupted");
+        try contains(log, final);
+    }
     switch (case) {
         .preflight => {
             try contains(final, "elapsed_ns=1700000000 ");

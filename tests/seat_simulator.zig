@@ -2369,7 +2369,11 @@ const Live = struct {
             try testing.expect(try entries.next(io) == null);
             const settings = try dir.readFileAlloc(io, "settings.json", allocator, .limited(64 * 1024));
             const recovery = try dir.readFileAlloc(io, "recovery.jsonl", allocator, .limited(16 * 1024));
-            for ([_][]const u8{ settings, recovery }) |bytes| {
+            const log = try dir.readFileAlloc(io, "run.log", allocator, .limited(64 * 1024));
+            try testing.expect(std.mem.indexOf(u8, log, "preparation status=started") != null);
+            const final_count: usize = if (fixture.case == .blocked_refresh) 0 else 1;
+            try testing.expectEqual(final_count, std.mem.count(u8, log, "final status="));
+            for ([_][]const u8{ settings, recovery, log }) |bytes| {
                 try testing.expect(std.mem.indexOf(u8, bytes, fixture.token) == null);
                 try testing.expect(std.mem.indexOf(u8, bytes, peer.authority) == null);
             }

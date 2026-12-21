@@ -396,11 +396,15 @@ pub fn exit_status(result: anyerror!void, stderr: *Writer) u8 {
     result catch |err| {
         status = 2;
         if (err != error.Interrupted) {
-            stderr.print("seat-simulator: {s}. See --help for usage.\n", .{@errorName(err)}) catch {};
-            stderr.flush() catch {};
+            write_run_error(stderr, err) catch {};
         }
     };
     return if (SignalHandler.level() != .none) 130 else status;
+}
+
+fn write_run_error(writer: *Writer, err: anyerror) !void {
+    try writer.print("seat-simulator: {s}. See --help for usage.\n", .{@errorName(err)});
+    try writer.flush();
 }
 
 fn execute(runtime: *std.Io.Threaded, allocator: Allocator, init: std.process.Init.Minimal, output: Output) !void {
@@ -607,18 +611,17 @@ pub fn run_with_options(
 ) !void {
     var progress: Progress = .{ .output = output };
     const result = run_configured(io, allocator, arguments, &progress, &options);
-    const interrupted = if (options.check()) |_| false else |_| true;
+    if (!progress.started) options.check() catch return finish_run(&progress, result, true);
+    return result;
+}
+
+fn finish_run(progress: *Progress, result: anyerror!void, interrupted: bool) !void {
     const failure: ?anyerror = if (result) |_| null else |err| if (err == error.Interrupted) null else err;
-    if (progress.started or interrupted) {
-        if (!progress.stdout_failed) {
-            progress.write_final(failure, interrupted) catch |err| {
-                if (interrupted) try write_interruption(output.stderr);
-                return err;
-            };
-        } else if (interrupted) {
-            try write_interruption(output.stderr);
-        }
-    }
+    progress.write_final(failure, interrupted) catch |err| {
+        if (interrupted) try write_interruption(progress.output.stderr);
+        return err;
+    };
+    if (interrupted and progress.stdout_failed) try write_interruption(progress.output.stderr);
     return result;
 }
 
@@ -676,9 +679,9 @@ fn run_configured(
     else
         &.{};
     try run_options.check();
-    try warn_get_sweep(output.stderr, &settings, &profile, &setup);
-    try output.stderr.flush();
     if (settings.plan) {
+        try warn_get_sweep(output.stderr, &settings, &profile, &setup);
+        try output.stderr.flush();
         try write_plan(output.stdout, &settings, &profile, &setup, events);
         return output.stdout.flush();
     }
@@ -707,22 +710,66 @@ fn run_with_files(
     run_options: *const RunOptions,
     owner: ?*const UnverifiedOwnerHints,
 ) !void {
-    const output = progress.output;
     var files = try RunFiles.create(io, allocator, snapshot.settings.output_dir);
     defer files.deinit();
+    var log = files.log.writerStreaming(io, &.{});
+    const console = progress.output;
+    var stdout_buffer: [1024]u8 = undefined;
+    var stdout = RunStream.init(&stdout_buffer, console.stdout, &log);
+    var stderr_buffer: [256]u8 = undefined;
+    var stderr = RunStream.init(&stderr_buffer, console.stderr, &log);
+    progress.output = .{ .stdout = &stdout.writer, .stderr = &stderr.writer };
+    defer progress.output = console;
+    progress.started = true;
+
+    const result = run_recorded(allocator, snapshot, &files, progress, run_options, owner);
+    const interrupted = if (run_options.check()) |_| false else |_| true;
+    if (log.err != null) {
+        progress.output = console;
+        return finish_run(progress, error.WriteFailed, interrupted);
+    }
+    if (progress.stdout_failed) {
+        // The last console write may have stopped partway through a line.
+        try log.interface.writeByte('\n');
+        stdout.console = null;
+    }
+    const outcome = finish_run(progress, result, interrupted);
+    outcome catch |err| {
+        if (err != error.Interrupted and log.err == null) {
+            try write_run_error(&log.interface, err);
+        }
+    };
+    try files.log.sync(io);
+    return outcome;
+}
+
+fn run_recorded(
+    allocator: Allocator,
+    snapshot: *RunSettings,
+    files: *RunFiles,
+    progress: *Progress,
+    run_options: *const RunOptions,
+    owner: ?*const UnverifiedOwnerHints,
+) !void {
+    const output = progress.output;
+    const io = files.io;
     snapshot.started_at_unix_ms = std.Io.Clock.real.now(io).toMilliseconds();
     try files.write_settings(snapshot);
     var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path_len = try files.dir.realPath(io, &path);
-    try output.stdout.writeAll("startup phase=startup elapsed_ns=0 run_directory=");
-    try std.json.Stringify.value(path[0..path_len], .{}, output.stdout);
-    try output.stdout.writeByte('\n');
-    try output.stdout.flush();
-    progress.started = true;
+    {
+        errdefer progress.stdout_failed = true;
+        try output.stdout.writeAll("startup phase=startup elapsed_ns=0 run_directory=");
+        try std.json.Stringify.value(path[0..path_len], .{}, output.stdout);
+        try output.stdout.writeByte('\n');
+        try output.stdout.flush();
+    }
+    try warn_get_sweep(output.stderr, snapshot.settings, snapshot.profile, snapshot.setup);
+    try output.stderr.flush();
     const result = if (owner) |hint|
-        run_live(allocator, snapshot, &files, progress, run_options, hint)
+        run_live(allocator, snapshot, files, progress, run_options, hint)
     else
-        run_scripted(allocator, snapshot, &files, progress, run_options);
+        run_scripted(allocator, snapshot, files, progress, run_options);
     progress.recovery_count = files.recorded.count();
     try files.finish();
     try result;
@@ -1323,7 +1370,53 @@ fn write_plan_settings(stdout: *Writer, settings: *const Settings, events: []con
     }
 }
 
-/// Private settings snapshots and original submissions for a simulator run.
+/// Mirrors one console stream into the shared run log.
+const RunStream = struct {
+    writer: Writer,
+    console: ?*Writer,
+    log: *std.Io.File.Writer,
+
+    fn init(buffer: []u8, console: *Writer, log: *std.Io.File.Writer) RunStream {
+        return .{
+            .writer = .{ .buffer = buffer, .vtable = &.{ .drain = drain, .flush = flush } },
+            .console = console,
+            .log = log,
+        };
+    }
+
+    fn drain(writer: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        const stream: *RunStream = @fieldParentPtr("writer", writer);
+        const buffered = writer.buffered();
+        if (buffered.len > 0) {
+            writer.end = 0;
+            try stream.write(buffered);
+            return 0;
+        }
+        // The next call resumes at the first byte after this slice, including splats.
+        const slices = data[0 .. data.len - @intFromBool(splat == 0)];
+        for (slices) |bytes| {
+            if (bytes.len == 0) continue;
+            try stream.write(bytes);
+            return bytes.len;
+        }
+        unreachable;
+    }
+
+    fn write(stream: *RunStream, bytes: []const u8) Writer.Error!void {
+        // Preserve streamed output even when the console disappears.
+        if (stream.log.err != null) return error.WriteFailed;
+        try stream.log.interface.writeAll(bytes);
+        if (stream.console) |console| try console.writeAll(bytes);
+    }
+
+    fn flush(writer: *Writer) Writer.Error!void {
+        const stream: *RunStream = @fieldParentPtr("writer", writer);
+        try Writer.defaultFlush(writer);
+        if (stream.console) |console| try console.flush();
+    }
+};
+
+/// Owns the private settings, recovery records, and log for one run.
 const RunFiles = struct {
     const Io = std.Io;
     const Dir = Io.Dir;
@@ -1337,6 +1430,7 @@ const RunFiles = struct {
     allocator: Allocator,
     dir: Dir,
     recovery: File,
+    log: File,
     recorded: std.AutoHashMapUnmanaged(u128, void) = .empty,
     recovery_write_error: ?anyerror = null,
 
@@ -1351,7 +1445,12 @@ const RunFiles = struct {
             .exclusive = true,
             .permissions = file_permissions,
         });
-        return .{ .io = io, .allocator = allocator, .dir = dir, .recovery = recovery };
+        errdefer recovery.close(io);
+        const log = try dir.createFile(io, "run.log", .{
+            .exclusive = true,
+            .permissions = file_permissions,
+        });
+        return .{ .io = io, .allocator = allocator, .dir = dir, .recovery = recovery, .log = log };
     }
 
     fn create_run_dir(io: Io, parent: Dir) !Dir {
@@ -1371,6 +1470,7 @@ const RunFiles = struct {
 
     fn deinit(files: *RunFiles) void {
         files.recorded.deinit(files.allocator);
+        files.log.close(files.io);
         files.recovery.close(files.io);
         files.dir.close(files.io);
     }

@@ -106,6 +106,13 @@ test "required output flush errors preserve recovery from an admitted POST" {
         const records = try read_run_file(allocator, dir, "recovery.jsonl");
         try testing.expectEqual(1, std.mem.count(u8, records, "\n"));
         _ = try assert_recovery(allocator, records, &peer);
+        const log = try read_run_file(allocator, dir, "run.log");
+        try testing.expectEqual(1, std.mem.count(u8, log, "final status="));
+        try contains(log, "seat-simulator: WriteFailed");
+        if (std.mem.startsWith(u8, marker, "progress")) {
+            try contains(log, "final status=failed");
+            try contains(log, "unresolved=1 stop_reason=WriteFailed");
+        }
     }
 }
 
@@ -153,11 +160,15 @@ test "run files are private and settings preserve observed inventory and warm-up
     var run_dir = try std.Io.Dir.openDirAbsolute(testing.io, first_path, .{});
     defer run_dir.close(testing.io);
     try testing.expectEqual(0o700, (try run_dir.stat(testing.io)).permissions.toMode() & 0o777);
-    for ([_][]const u8{ "settings.json", "recovery.jsonl" }) |name| {
+    for ([_][]const u8{ "settings.json", "recovery.jsonl", "run.log" }) |name| {
         const stat = try run_dir.statFile(testing.io, name, .{ .follow_symlinks = false });
         try testing.expectEqual(.file, stat.kind);
         try testing.expectEqual(0o600, stat.permissions.toMode() & 0o777);
     }
+    try testing.expectEqualStrings(
+        writer.buffered(),
+        try read_run_file(allocator, run_dir, "run.log"),
+    );
     var second: SetupPeer = .{ .mode = .ready };
     writer = .fixed(&output_buffer);
     try run_fixture(testing.io, allocator, &args, &writer, second.provider());
@@ -213,6 +224,13 @@ test "preflight recovery preserves exact input and classifies unusable terminal 
         const path = try run_path(allocator, writer.buffered());
         const run_dir = try std.Io.Dir.openDirAbsolute(testing.io, path, .{});
         defer run_dir.close(testing.io);
+        const log = try read_run_file(allocator, run_dir, "run.log");
+        try contains(log, "warning pending_sweep");
+        try contains(log, "preflight_failure ");
+        try contains(log, "final status=failed");
+        try contains(log, "stop_reason=PreflightFailed");
+        try contains(log, "seat-simulator: PreflightFailed");
+        try expect_redacted(log);
         const line = try read_run_file(allocator, run_dir, "recovery.jsonl");
         const record = try assert_recovery(allocator, line, &peer);
         try expect_scripted_uuid(record.object.get("operation_id").?.string, "01234567");
@@ -315,6 +333,8 @@ test "run-file failures surface and stop request dispatch" {
     const cases = [_]struct { fault: FileFault, mode: SetupPeer.Mode, calls: u32, err: anyerror }{
         .{ .fault = .directory, .mode = .fail_on_contact, .calls = 0, .err = error.AccessDenied },
         .{ .fault = .create, .mode = .fail_on_contact, .calls = 0, .err = error.AccessDenied },
+        .{ .fault = .create_log, .mode = .fail_on_contact, .calls = 0, .err = error.AccessDenied },
+        .{ .fault = .write_log, .mode = .cancel_visit, .calls = 3, .err = error.WriteFailed },
         .{ .fault = .write, .mode = .bad_visit, .calls = 3, .err = error.NoSpaceLeft },
         .{ .fault = .sync, .mode = .ready, .calls = 2, .err = error.InputOutput },
         .{ .fault = .sync_record, .mode = .bad_visit, .calls = 3, .err = error.InputOutput },
@@ -335,16 +355,21 @@ test "run-file failures surface and stop request dispatch" {
         vtable.operate = fixture_operate;
         file_fault = case.fault;
         recovery_handle = null;
+        log_handle = null;
         recovery_syncs = 0;
         const io: std.Io = .{ .vtable = &vtable, .userdata = testing.io.userdata };
         var peer: SetupPeer = .{ .mode = case.mode };
-        const demand = if (case.mode == .bad_visit) "1s,2,10,20,50,100" else "1s,0,10,20,50,100";
+        const demand = switch (case.mode) {
+            .bad_visit => "1s,2,10,20,50,100",
+            .cancel_visit => "1s,1,10,20,50,100",
+            else => "1s,0,10,20,50,100",
+        };
         try testing.expectError(case.err, run_fixture(io, allocator, &.{
-            "--output-dir", parent, "--event-id", first_event, "--entry-weights", "0,1",
-            "--capacity",   "2",    "--phase",    demand,
+            "--output-dir", parent, "--event-id", first_event, "--entry-weights",     "0,1",
+            "--capacity",   "2",    "--phase",    demand,      "--progress-interval", "200ms",
         }, &writer, peer.provider()));
         try testing.expectEqual(case.calls, peer.calls);
-        if (case.fault == .sync_record) {
+        if (case.fault == .sync_record or case.fault == .write_log) {
             const dir = try std.Io.Dir.openDirAbsolute(
                 testing.io,
                 try run_path(allocator, writer.buffered()),
@@ -353,15 +378,22 @@ test "run-file failures surface and stop request dispatch" {
             defer dir.close(testing.io);
             const line = try read_run_file(allocator, dir, "recovery.jsonl");
             const record = try assert_recovery(allocator, line, &peer);
-            try testing.expectEqualStrings("invalid_result", record.object.get("disposition").?.string);
+            const disposition = if (case.fault == .write_log) "delivery_unresolved" else "invalid_result";
+            try testing.expectEqualStrings(disposition, record.object.get("disposition").?.string);
+            if (case.fault == .write_log) {
+                try testing.expectEqual(1, std.mem.count(u8, line, "\n"));
+                try testing.expectEqual(1, std.mem.count(u8, writer.buffered(), "final status=failed"));
+                try contains(writer.buffered(), "unresolved=1 stop_reason=WriteFailed\n");
+            }
         }
     }
 }
 
-const FileFault = enum { directory, create, write, sync, sync_record };
+const FileFault = enum { directory, create, create_log, write, write_log, sync, sync_record };
 threadlocal var fixture_random_calls: u8 = 0;
 threadlocal var file_fault: FileFault = undefined;
 threadlocal var recovery_handle: ?std.Io.File.Handle = null;
+threadlocal var log_handle: ?std.Io.File.Handle = null;
 threadlocal var recovery_syncs: u8 = 0;
 
 fn run_directory_random(_: ?*anyopaque, bytes: []u8) void {
@@ -386,9 +418,12 @@ fn fixture_create_file(
     options: std.Io.Dir.CreateFileOptions,
 ) std.Io.File.OpenError!std.Io.File {
     const recovery = std.mem.eql(u8, path, "recovery.jsonl");
+    const log = std.mem.eql(u8, path, "run.log");
     if (recovery and file_fault == .create) return error.AccessDenied;
+    if (log and file_fault == .create_log) return error.AccessDenied;
     const file = try testing.io.vtable.dirCreateFile(userdata, dir, path, options);
     if (recovery) recovery_handle = file.handle;
+    if (log) log_handle = file.handle;
     return file;
 }
 
@@ -402,9 +437,16 @@ fn fixture_sync(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!
 }
 
 fn fixture_operate(userdata: ?*anyopaque, op: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
-    if (file_fault == .write and op == .file_write_streaming) {
-        if (op.file_write_streaming.file.handle == recovery_handle)
+    if (op == .file_write_streaming) {
+        const write = op.file_write_streaming;
+        if (file_fault == .write and write.file.handle == recovery_handle)
             return .{ .file_write_streaming = error.NoSpaceLeft };
+        if (file_fault == .write_log and write.file.handle == log_handle) {
+            for (write.data) |bytes| {
+                if (std.mem.indexOf(u8, bytes, "progress phase=active") != null)
+                    return .{ .file_write_streaming = error.NoSpaceLeft };
+            }
+        }
     }
     return testing.io.vtable.operate(userdata, op);
 }

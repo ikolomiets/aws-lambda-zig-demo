@@ -37,7 +37,7 @@ publishes fully determined native result bodies as individual Processor Messages
 consumes one message at a time and owns the conditional DynamoDB transition from `SUBMITTED` to `COMPLETED`:
 
 ```text
-intake -> TigerBeetleQueue -> tiger-beetle-processor -> CompletionQueue -> tiger-beetle-completion-processor -> DynamoDB
+intake -> TigerBeetleQueue -> tiger-beetle-processor -> TigerBeetleCompletionQueue -> tiger-beetle-completion-processor -> DynamoDB
 ```
 
 A definite creation rejection or missing account produces FAILURE once all requested work is
@@ -361,7 +361,7 @@ remain readable until DynamoDB removes it asynchronously.
 `queue.sh` sends canonical Processor Messages, destructively consumes queued messages,
 and checks a named SQS queue in the SAM stack. Its first argument must be the
 queue's SAM logical resource ID, such as `TigerBeetleQueue` or
-`CompletionQueue`. It uses `PROFILE`, `REGION`, and `STACK_NAME`, defaulting to
+`TigerBeetleCompletionQueue`. It uses `PROFILE`, `REGION`, and `STACK_NAME`, defaulting to
 `dev`, `ca-central-1`, and `aws-lambda-zig-demo`. It exports temporary profile
 credentials, resolves the selected physical queue URL, and exports that URL
 under the logical resource ID expected by the CLI. Send a lookup-only `TigerBeetle` Processor Message
@@ -380,8 +380,9 @@ optional internal `result_queue` (up to 2,048 decoded bytes), and
 115,328-byte envelope bound. It sends compact JSON and prints the same
 bytes followed by a newline after success. It neither accepts `--tenant` nor reads or updates
 DynamoDB. The matching Operation must already exist as `SUBMITTED` for final completion to persist.
-Use authenticated intake for the complete persistence-and-enqueue flow. CompletionQueue accepts
-the same envelope with a TigerBeetle native result body, rather than an execution command body.
+Use authenticated intake for the complete persistence-and-enqueue flow.
+`TigerBeetleCompletionQueue` accepts the same envelope with a TigerBeetle
+native result body.
 The illustrative lookup ID `101` is independent of the Operation UUID; a missing account produces
 a terminal FAILURE after a trustworthy lookup reply.
 
@@ -419,12 +420,13 @@ The AWS identity running `queue.sh` needs `sqs:SendMessage` for
 `cloudformation:DescribeStackResource`. These are caller permissions: the Lambda
 roles remain separate. The intake role is limited to table-scoped
 `dynamodb:PutItem` and TigerBeetle queue-scoped `sqs:SendMessage`; the query role has no SQS
-permissions. The TigerBeetle processor role can poll only the TigerBeetle queue and send to only the
-Completion queue. The Completion processor role can poll only the Completion queue and has
-table-scoped `dynamodb:UpdateItem`; TigerBeetle processor has no DynamoDB permission.
+permissions. The TigerBeetle processor role can poll `TigerBeetleQueue` and send results
+to `TigerBeetleCompletionQueue` and `SeatReservationCompletionQueue`. The Completion
+processor role can poll `TigerBeetleCompletionQueue` and has table-scoped
+`dynamodb:UpdateItem`. TigerBeetle processor has no DynamoDB permission.
 Once an event source mapping is enabled, `queue.sh <queue-name> receive`
 competes with that queue's Lambda consumer. In this stack, `TigerBeetleQueue`
-feeds TigerBeetle processor and `CompletionQueue` feeds the Completion processor.
+feeds TigerBeetle processor and `TigerBeetleCompletionQueue` feeds the Completion processor.
 
 Both Operation API routes require the token in an HTTP authorization header:
 
@@ -508,8 +510,9 @@ failures return sanitized HTTP 500.
 The TigerBeetle processor has no authentication configuration or Function URL. It
 receives `COMPLETION_QUEUE_URL`, `TIGERBEETLE_CLUSTER_ID`, and
 `TIGERBEETLE_ADDRESSES`; it reuses its SQS resources and one TigerBeetle client across warm
-invocations. Lambda polls `TigerBeetleQueue` in batches of at most 10 records with no batching
-delay.
+invocations. Lambda polls `TigerBeetleQueue` using the
+[SAM batch size](docs/DEPLOY_AWS_LAMBDA_WITH_SAM.md#sqs-queue-settings-and-retention),
+which defaults to 20 records with a one-second batching window.
 
 For every record, the handler decodes
 `{operation_id, tenant, body, context, processor_grants, result_queue?}` from SQS JSON.
@@ -536,8 +539,8 @@ Output places native details directly in `body`, without `type` or `payload`:
 Native outputs and diagnostics preserve tenant and Context and emit null Processor Grants.
 Public Results contain only the final interpretation of Body. Incoming `result_queue` overrides the
 default `COMPLETION_QUEUE_URL`. TigerBeetle omits the outgoing route; another processor may choose
-its own. The template grants sends only to
-CompletionQueue; any additional internal destination needs an explicit IAM grant.
+its own. The template grants sends to `TigerBeetleCompletionQueue` and
+`SeatReservationCompletionQueue`. Additional destinations require an explicit IAM grant.
 
 The processor executes all admitted account chains, then eligible transfer chains, then requested
 lookups. Each creation list remains one immutable chain, packed in received order with intact
@@ -550,8 +553,8 @@ fully determined Operations publish while unfinished Operations retry without a 
 Invalid envelopes acknowledge without Completion. Publication collects terminal Results in received
 order, skips unfinished records, and sends individual messages serially. A failed or ambiguous send
 retries its source and every unpublished
-suffix record; earlier successful sends remain acknowledgement-eligible. The current ten-record
-bound needs at most three native calls and ten sends.
+suffix record. Earlier successful sends remain acknowledgement-eligible. A full batch
+needs at most three native calls and 20 sends.
 
 Redelivery revalidates the original Body and repeats its complete immutable chains, including IDs,
 order, pending timeout intervals and post inheritance sentinels. There is no recovery journal or
@@ -656,6 +659,11 @@ only in the signing environment.
 and defaults the TigerBeetle processor and Completion processor names to `tiger-beetle-processor` and `tiger-beetle-completion-processor`.
 Override them with `TIGER_BEETLE_PROCESSOR_NAME`, `TIGER_BEETLE_COMPLETION_PROCESSOR_NAME`, or the matching
 `--tiger-beetle-processor-name` and `--tiger-beetle-completion-processor-name` options. Both deployment helpers accept these options.
+
+Use [`./deploy.sh --sam`](docs/DEPLOY_AWS_LAMBDA_WITH_SAM.md#sam-template-updates)
+to apply template changes, including Lambda configuration and edited parameter defaults,
+using the deployed Lambda packages.
+
 The template outputs
 `IntakeFunctionName`, `QueryFunctionName`, `TigerBeetleProcessorName`, and
 `TigerBeetleCompletionProcessorName`, plus `IntakeFunctionArn`, `QueryFunctionArn`,
@@ -840,8 +848,8 @@ browser origins.
 Processors remain SQS-driven. Use a full stack update to change routes and
 public invocation permissions. Stack deletion removes the API and its grants.
 Submission and query have configurable shared, best-effort throttle targets.
-Submission defaults to 10 requests/second with burst 20, and querying to 50
-with burst 100.
+Submission defaults to 200 requests/second with burst 40, and querying to 600
+with burst 120. Intake reserves 50 Lambda executions and Query reserves 150.
 Account/Region constraints also apply; these are not tenant quotas, a hard cost
 limit, or downstream capacity guarantees. Use a full deployment to change them;
 see [throttle parameters and overrides](docs/DEPLOY_AWS_LAMBDA_WITH_SAM.md#route-throttle-configuration).
@@ -890,7 +898,8 @@ Build it with `zig build build-seat-simulator --system zig-pkg` and
 run `zig-out/bin/seat-simulator`. The [simulator guide](docs/LOAD_SIMULATOR.md#run-settings-and-shutdown)
 shows how to configure warm-up, participant capacity, HTTP slots, route budgets,
 Eventgoer decisions, fixture inventory and Operation timing. Each run writes
-[private settings and recovery files](docs/LOAD_SIMULATOR.md#private-run-files).
+[private settings, recovery records, and a run log](docs/LOAD_SIMULATOR.md#private-run-files)
+that includes the final summary and diagnostics.
 Use [`live --plan`](docs/LOAD_SIMULATOR.md#live-plan) to validate an HTTPS origin,
 Event allowlist and owner PASETO locally. Use explicit `live` execution to send
 Operations to the selected test origin.

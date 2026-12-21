@@ -227,13 +227,13 @@ auth_name_output="$(template_section AuthenticationFunctionName Outputs)"
 absent "$auth_name_output" 'Condition:'
 contains_line "$auth_name_output" '    Value: !Ref AuthenticationFunction'
 for setting in \
-    'SubmissionThrottlingRateLimit 10' 'SubmissionThrottlingBurstLimit 20' \
-    'QueryThrottlingRateLimit 50' 'QueryThrottlingBurstLimit 100'
+    'SubmissionThrottlingRateLimit 200' 'SubmissionThrottlingBurstLimit 40' \
+    'QueryThrottlingRateLimit 600' 'QueryThrottlingBurstLimit 120'
 do
     read -r parameter default <<<"$setting"
     declaration="$(sed -n "/^  $parameter:/,/^  [A-Za-z]/p" "$REPOSITORY_ROOT/template.yaml" | sed '$d')"
     contains "$declaration" 'Type: Number'
-    contains "$declaration" "Default: $default"
+    contains_line "$declaration" "    Default: $default"
     contains "$declaration" 'MinValue: 0'
 done
 settings="$(sed -n '/^      RouteSettings:/,/^      [A-Za-z]/p' <<<"$api" | sed '$d')"
@@ -244,6 +244,8 @@ contains "$submission" 'ThrottlingRateLimit: !Ref SubmissionThrottlingRateLimit'
 contains "$submission" 'ThrottlingBurstLimit: !Ref SubmissionThrottlingBurstLimit'
 contains "$query" 'ThrottlingRateLimit: !Ref QueryThrottlingRateLimit'
 contains "$query" 'ThrottlingBurstLimit: !Ref QueryThrottlingBurstLimit'
+contains_line "$(template_section IntakeFunction Resources)" '      ReservedConcurrentExecutions: 50'
+contains_line "$(template_section QueryFunction Resources)" '      ReservedConcurrentExecutions: 150'
 for pair in 'IntakeApiPermission IntakeFunction POST/operations' \
     'QueryApiPermission QueryFunction GET/operations/*'
 do
@@ -346,10 +348,10 @@ defaults="$(env -u SUBMISSION_THROTTLING_RATE_LIMIT -u SUBMISSION_THROTTLING_BUR
     -u QUERY_THROTTLING_RATE_LIMIT -u QUERY_THROTTLING_BURST_LIMIT \
     bash -c 'source "$1/deploy.sh"; build_sam_parameter_overrides; printf "%s\n" "${SAM_PARAMETER_OVERRIDES[@]}"' \
     bash "$REPOSITORY_ROOT")"
-for expected in SubmissionThrottlingRateLimit=10 SubmissionThrottlingBurstLimit=20 \
-    QueryThrottlingRateLimit=50 QueryThrottlingBurstLimit=100
+for expected in SubmissionThrottlingRateLimit=200 SubmissionThrottlingBurstLimit=40 \
+    QueryThrottlingRateLimit=600 QueryThrottlingBurstLimit=120
 do
-    contains "$defaults" "$expected"
+    contains_line "$defaults" "$expected"
 done
 deployment_parameters() (
     source "$REPOSITORY_ROOT/deploy.sh"

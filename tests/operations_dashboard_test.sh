@@ -28,7 +28,7 @@ check_body() {
         | ["IntakeFunction", "QueryFunction", "AuthenticationFunction", "TigerBeetleProcessor",
            "TigerBeetleCompletionProcessor", "SeatReservationProcessor",
            "SeatReservationCompletionProcessor"] as $functions
-        | ["TigerBeetleQueue", "CompletionQueue", "SeatReservationQueue",
+        | ["TigerBeetleQueue", "TigerBeetleCompletionQueue", "SeatReservationQueue",
            "SeatReservationCompletionQueue"] as $queues
         | ["TigerBeetleProcessorQueueMapping", "TigerBeetleCompletionProcessorQueueMapping",
            "SeatReservationProcessorQueueMapping", "SeatReservationCompletionProcessorQueueMapping"] as $mappings
@@ -56,6 +56,21 @@ check_body() {
           and all(["HttpResponses", "QueuePublishes", "IntakeFaults", "CacheLookups",
                    "DeadlineExceeded", "Records", "NativeExecutionMs", "NativeStageRetries"][];
               . as $name | any($metrics[]; .[0] == $operations and .[1] == $name))
+          and ([$dashboard.widgets[] | select(.y == 44) | [.x, .width, .height]] | sort)
+              == (if $gateway == "" then [[8, 8, 6], [16, 8, 6]]
+                  else [[0, 8, 6], [8, 8, 6], [16, 8, 6]] end)
+          and any($dashboard.widgets[] | select(.y == 44 and .x == 8);
+              .properties.yAxis.left.min == 0 and .properties.yAxis.left.max == 10
+              and ([.properties.metrics[] | [.[0:6], .[6].stat]] | sort)
+                  == ([("Average", "Maximum") as $stat |
+                       [[$operations, "SqsBatchMessages", "StackName", "${AWS::StackName}",
+                         "Component", "tigerbeetle_executor"], $stat]] | sort))
+          and any($dashboard.widgets[] | select(.y == 44 and .x == 16);
+              ([.properties.metrics[] | [.[0:8], .[8].stat]] | sort)
+              == (["create_accounts", "create_transfers", "lookup_accounts"] |
+                  [.[] as $family | ("Average", "Maximum") as $stat |
+                   [[$operations, "NativeBatchEvents", "StackName", "${AWS::StackName}",
+                     "Component", "tigerbeetle_executor", "CommandFamily", $family], $stat]] | sort))
           and ([$metrics[] | select(.[0] == $seat) | .[1]] | unique)
               == ["Finalized", "LatencyUnavailable", "QueuePublishes",
                   "QueueToResultMs", "SeatsInFinalizedReservations"]
@@ -70,9 +85,46 @@ for counter in owned-counter external-counter; do
     check_body "$counter" "$gateway"
 done
 
-for mapping in TigerBeetleProcessorQueueMapping TigerBeetleCompletionProcessorQueueMapping \
-    SeatReservationProcessorQueueMapping SeatReservationCompletionProcessorQueueMapping; do
-    grep -Fq 'Metrics: [EventCount]' <<<"$(resource "$mapping")"
+dlq="$(resource DeadLetterQueue)"
+grep -Fxq '    Type: AWS::SQS::Queue' <<<"$dlq"
+grep -Fxq '    DeletionPolicy: Delete' <<<"$dlq"
+grep -Fxq '      MessageRetentionPeriod: 86400' <<<"$dlq"
+if grep -Eq 'FifoQueue:|RedrivePolicy:' <<<"$dlq" ||
+    grep -Fq 'EventSourceArn: !GetAtt DeadLetterQueue.Arn' "$template"; then
+    printf 'Unexpected DLQ type, redrive policy, or consumer.\n' >&2
+    exit 1
+fi
+
+for processor in TigerBeetleProcessor TigerBeetleCompletionProcessor \
+    SeatReservationProcessor SeatReservationCompletionProcessor; do
+    batch_size=10
+    if [ "$processor" = TigerBeetleCompletionProcessor ]; then
+        batch_size=1
+    fi
+
+    queue="${processor%Processor}Queue"
+    source="$(resource "$queue")"
+    grep -Fxq '    Type: AWS::SQS::Queue' <<<"$source"
+    grep -Fxq '      VisibilityTimeout: 90' <<<"$source"
+    grep -Fxq '      MessageRetentionPeriod: 345600' <<<"$source"
+    redrive="$(awk '/^      RedrivePolicy:$/ { found = 1; next } found && !/^        / { exit } found { print }' <<<"$source")"
+    grep -Fxq '        deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn' <<<"$redrive"
+    grep -Fxq '        maxReceiveCount: 5' <<<"$redrive"
+
+    mapping="$(resource "${processor}QueueMapping")"
+    parameter="${processor}BatchSize"
+    batch_config="$(resource "$parameter")"
+    grep -Fxq '    Type: Number' <<<"$batch_config"
+    grep -Fxq "    Default: $batch_size" <<<"$batch_config"
+    grep -Fxq '    MinValue: 1' <<<"$batch_config"
+    grep -Fxq '    MaxValue: 10' <<<"$batch_config"
+    grep -Fxq "      FunctionName: !Ref $processor" <<<"$mapping"
+    grep -Fxq "      EventSourceArn: !GetAtt $queue.Arn" <<<"$mapping"
+    grep -Fxq '        Metrics: [EventCount]' <<<"$mapping"
+    grep -Fxq "      BatchSize: !Ref $parameter" <<<"$mapping"
+    grep -Fxq "          SQS_BATCH_SIZE: !Ref $parameter" <<<"$(resource "$processor")"
+    grep -Fxq '      MaximumBatchingWindowInSeconds: 0' <<<"$mapping"
+    grep -Exq '      FunctionResponseTypes: \[ReportBatchItemFailures\]|        - ReportBatchItemFailures' <<<"$mapping"
 done
 
 for function in IntakeFunction QueryFunction AuthenticationFunction TigerBeetleProcessor \

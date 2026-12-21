@@ -38,11 +38,18 @@ cap. Serializer checks include escaping; SQS request and Lambda event wrapping h
 transport costs. TigerBeetle admits at most 64 commands. The complete persisted Result keeps its
 98,304-byte bound; executor admission reserves room for the wrapper the final processor adds.
 
-Each Operation output occupies one message, with at most ten serial SQS sends per executor
-invocation and one conditional write per final invocation. Publication follows source order,
-skips unfinished work, and stops at the first failed or uncertain send. Only successfully published
-sources acknowledge, including when destinations differ. This preserves retry eligibility without
-a durable execution journal or publication outbox.
+Each Operation output occupies one SQS message. TigerBeetle Execution makes at most 20
+serial sends per invocation. It publishes in source order, skips unfinished work, and stops
+at the first failed or uncertain send. Only successfully published sources acknowledge,
+including when destinations differ. TigerBeetle Completion handles up to its configured
+batch size and retries transient write failures by SQS message ID.
 
-The codec accepts only the current envelope. Operational rollout instructions belong in the
-[deployment guide](../DEPLOY_AWS_LAMBDA_WITH_SAM.md#processor-message-rollout).
+Both Seat Reservation processors handle up to their configured batch sizes sequentially
+and continue after individual failures. Submission publishes individual messages and Completion independently
+finalizes each Operation, using a transaction for Event creation. Retryable records are reported
+by their original SQS message IDs. The first valid terminal Result remains immutable under
+redelivery. These delivery rules preserve retry eligibility without a durable execution journal
+or publication outbox.
+
+The codec accepts only the current envelope. The deployment guide describes
+[SQS batch sizes and retention](../DEPLOY_AWS_LAMBDA_WITH_SAM.md#sqs-queue-settings-and-retention).

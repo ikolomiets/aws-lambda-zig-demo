@@ -1560,6 +1560,8 @@ pub const Scheduler = struct {
                 if (!s.update_interrupt()) {
                     s.clear_drain_budget();
                     s.backend.close();
+                    // The profile clock stops at the cutoff, but this completion may be newer.
+                    s.updated = s.backend.now();
                 }
                 try s.complete(&done, scenario);
                 completed_request = true;

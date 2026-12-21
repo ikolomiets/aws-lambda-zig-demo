@@ -8,6 +8,7 @@ const messages = @import("processor_message");
 const seat = @import("seat_reservation");
 const events = @import("seat_reservation_persistence");
 const submission = @import("seat_reservation_processor");
+const sqs_queue = @import("sqs_queue");
 const logging = @import("outcome_log");
 const seat_metrics = @import("seat_metrics");
 const component = "seat_completion";
@@ -19,12 +20,15 @@ else
     false;
 
 pub const Options = struct {
+    batch_size: u8,
     logger: logging.Logger = .{},
     operations_table: []const u8,
     events_table: []const u8 = "Events",
     now: operation.UnixSeconds,
     response_allocator: ?Allocator = null,
+    scratch_allocator: ?Allocator = null,
     ready_cache: ?*events.ReadyCache = null,
+    deadline: ?submission.BatchDeadline = null,
 };
 var runtime: ?*const InvocationAdapter = null;
 
@@ -39,6 +43,7 @@ pub fn main(init: std.process.Init) void {
     defer resources.deinit();
     var adapter: InvocationAdapter = undefined;
     adapter.init(&resources, &.{
+        .batch_size = resources.batch_size,
         .operations_table = resources.persistence.table_name,
         .events_table = resources.events_table,
         .now = 0, // Replaced by the handler's current invocation clock.
@@ -54,7 +59,9 @@ fn handler(context: lambda.Context, input: []const u8) ![]const u8 {
     var options = adapter.options;
     options.logger.request_id = context.request.id;
     options.logger.metrics = logging.metrics.Sink.runtime(context.io, @field(context, "_").kv);
+    options.scratch_allocator = context.gpa;
     options.now = std.Io.Clock.real.now(context.io).toSeconds();
+    options.deadline = .{ .io = context.io, .timestamp_ms = context.request.deadline_ms };
     return adapter.invoke(adapter.backend, context.arena, input, &options);
 }
 
@@ -96,12 +103,17 @@ fn uninstall_runtime_adapter() void {
 }
 
 const Runtime = struct {
+    batch_size: u8,
     config: aws.Config,
     persistence: operations.Persistence,
     events_table: []const u8,
     ready_cache: events.ReadyCache,
 
     fn init(self: *Runtime, process_init: std.process.Init) !void {
+        self.batch_size = try sqs_queue.configured_batch_size(
+            process_init.environ_map,
+            sqs_queue.batch_size_zero_window_max,
+        );
         self.events_table = process_init.environ_map.get("EVENTS_TABLE_NAME") orelse
             return error.InvalidConfiguration;
         try events.validate_table_name(self.events_table);
@@ -208,33 +220,22 @@ pub fn handle_invocation(
     options: *const Options,
     backend: anytype,
 ) ![]const u8 {
-    var trace = logging.Context.init(options.logger, component);
-    trace.record.stage = "event_parse";
-    const event = submission.parse_event(arena, input) catch |err| {
-        trace.record.reason = @errorName(err);
-        trace.emit();
-        return err;
-    };
-    defer event.deinit(arena);
-    defer {
-        trace.emit();
-        trace.emit_record_outcome();
-    }
-    const record = &event.records[0];
-    trace.record.sqs_message_id = record.message_id;
+    return submission.handle_batch(arena, input, component, options, backend, handle_record);
+}
+
+fn handle_record(
+    arena: Allocator,
+    record: *const lambda.sqs.Record,
+    options: *const Options,
+    trace: *logging.Context,
+    backend: anytype,
+) !void {
     const origin_ms = seat_metrics.read_origin(record.message_attributes);
-    const retry = if (comptime @TypeOf(backend) == *Runtime) scoped: {
-        var effects: RuntimeEffects = .{ .resources = backend, .trace = &trace };
-        break :scoped process_record(arena, record.message_id, record.body, origin_ms, options, &trace, &effects);
-    } else process_record(arena, record.message_id, record.body, origin_ms, options, &trace, backend);
-    const should_retry = retry catch |err| failed: {
-        trace.finish(.ERROR, trace.record.stage, "retry", @errorName(err));
-        break :failed true;
-    };
-    return submission.encode_response(options.response_allocator orelse arena, record.message_id, should_retry) catch |err| {
-        trace.finish(.ERROR, "response_encode", "retry", @errorName(err));
-        return err;
-    };
+    if (comptime @TypeOf(backend) == *Runtime) {
+        var effects: RuntimeEffects = .{ .resources = backend, .trace = trace };
+        return process_record(arena, record.message_id, record.body, origin_ms, options, trace, &effects);
+    }
+    return process_record(arena, record.message_id, record.body, origin_ms, options, trace, backend);
 }
 
 fn process_record(
@@ -245,13 +246,13 @@ fn process_record(
     options: *const Options,
     trace: *logging.Context,
     backend: anytype,
-) anyerror!bool {
+) anyerror!void {
     trace.record.stage = "envelope_decode";
     const message = messages.decode(arena, input) catch |err| {
         if (err == error.OutOfMemory) return err;
         trace.finish(.ERROR, trace.record.stage, "acknowledged_invalid", @errorName(err));
         submission.diagnose(arena, .completion, @errorName(err), sqs_id, input, null, backend);
-        return false;
+        return;
     };
     trace.identify(message.operation_id);
     trace.record.command = seat_metrics.recognized_command(&message.context);
@@ -266,7 +267,7 @@ fn process_record(
             &message,
             backend,
         );
-        return false;
+        return;
     }
     trace.record.stage = "finalization";
     const outcome = if (message.body == .object and message.body.object.contains("code"))
@@ -295,7 +296,7 @@ fn process_record(
                     &message,
                     backend,
                 );
-                return false;
+                return;
             },
             else => return err,
         }
@@ -316,7 +317,6 @@ fn process_record(
             origin_ms,
         );
     }
-    return false;
 }
 
 fn complete_local(
@@ -507,7 +507,7 @@ fn submit_test_command(
     const response = try submission.handle_invocation(
         arena,
         try test_support.sqs_event(arena, "seat-request", input),
-        &.{ .events_table = "Events", .native_queue = "native", .completion_queue = "completion" },
+        &.{ .events_table = "Events", .native_queue = "native", .batch_size = 10, .completion_queue = "completion" },
         backend,
     );
     try std.testing.expectEqualStrings(seat_ack, response);
@@ -551,7 +551,7 @@ test "seat submission checks both cutoffs before creating any native work" {
             const response = try submission.handle_invocation(
                 arena,
                 try test_support.sqs_event(arena, "sale-window", input),
-                &.{ .events_table = "Events", .native_queue = "native", .completion_queue = "completion" },
+                &.{ .events_table = "Events", .native_queue = "native", .batch_size = 10, .completion_queue = "completion" },
                 &backend,
             );
             try std.testing.expectEqualStrings(seat_ack, response);
@@ -591,6 +591,7 @@ test "the UUID in a reservation Result confirms the same native transfer" {
     });
     var metric_observer: logging.metrics.TestObserver = .{ .arena = arena, .fail = true };
     const options: Options = .{
+        .batch_size = 10,
         .operations_table = "Operations",
         .events_table = "Events",
         .now = 2,
@@ -650,7 +651,7 @@ test "the UUID in a reservation Result confirms the same native transfer" {
     try std.testing.expectEqualStrings(seat_ack, try handle_invocation(
         arena,
         try test_support.sqs_event(arena, "confirm-completion", confirm_completion),
-        &.{ .operations_table = "Operations", .events_table = "Events", .now = 3 },
+        &.{ .batch_size = 10, .operations_table = "Operations", .events_table = "Events", .now = 3 },
         &backend,
     ));
     try std.testing.expectEqual(@as(usize, 2), backend.effects.completed);
@@ -725,7 +726,7 @@ test "confirmation flows through submission native evidence and completion after
         const response = try handle_invocation(
             arena,
             try test_support.sqs_event(arena, "confirmation", completion),
-            &.{ .operations_table = "Operations", .events_table = "Events", .now = 201, .logger = observer.logger() },
+            &.{ .batch_size = 10, .operations_table = "Operations", .events_table = "Events", .now = 201, .logger = observer.logger() },
             &backend,
         );
         try std.testing.expectEqualStrings("{\"batchItemFailures\":[]}", response);
@@ -781,9 +782,10 @@ const get_event_body = "{\"command\":\"get_event\",\"event_id\":\"" ++ get_event
 const get_event_submission_options: submission.Options = .{
     .events_table = "Events",
     .native_queue = "native",
+    .batch_size = 10,
     .completion_queue = "completion",
 };
-const get_event_completion_options: Options = .{ .operations_table = "Operations", .now = 2 };
+const get_event_completion_options: Options = .{ .batch_size = 10, .operations_table = "Operations", .now = 2 };
 const seat_ack = "{\"batchItemFailures\":[]}";
 const get_event_retry = "{\"batchItemFailures\":[{\"itemIdentifier\":\"get-event\"}]}";
 
@@ -1497,7 +1499,7 @@ test "seat submission enforces Processor Grants before tenant-scoped Event looku
         const response = try submission.handle_invocation(
             arena,
             try test_support.sqs_event(arena, "processor-grant", input),
-            &.{ .events_table = "Events", .native_queue = "native", .completion_queue = "completion" },
+            &.{ .events_table = "Events", .native_queue = "native", .batch_size = 10, .completion_queue = "completion" },
             &backend,
         );
         try std.testing.expectEqualStrings("{\"batchItemFailures\":[]}", response);
@@ -1547,7 +1549,7 @@ test "seat diagnostics retain correlation while suppressing untrusted or grant-b
         const response = try submission.handle_invocation(
             arena,
             try test_support.sqs_event(arena, "seat-correlation", try std.mem.concat(arena, u8, &.{ prefix, case.suffix })),
-            &.{ .events_table = "Events", .native_queue = "native", .completion_queue = "completion" },
+            &.{ .events_table = "Events", .native_queue = "native", .batch_size = 10, .completion_queue = "completion" },
             &backend,
         );
         try std.testing.expectEqualStrings("{\"batchItemFailures\":[]}", response);
@@ -1599,6 +1601,7 @@ test "seat finalization summaries describe authoritative winners and retain retr
         });
         const event = try test_support.sqs_event(arena, "confirmation", input);
         const response = try handle_invocation(arena, event, &.{
+            .batch_size = 10,
             .operations_table = "Operations",
             .now = 2,
             .logger = logger,
@@ -1635,50 +1638,57 @@ test "seat finalization summaries describe authoritative winners and retain retr
     }
 }
 
-test "durable local and native completions measure queue timing and count missing coverage" {
+test "durable local and native completions measure each batch record's queue timing" {
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
     const arena = storage.allocator();
-    const native = try test_support.completion_message(arena, 1);
     const local = try messages.encode(arena, &.{
-        .operation_id = 1,
+        .operation_id = 2,
         .tenant = "tenant-a",
         .body = try seat.parse_value(arena, "{\"code\":\"invalid_request\"}", messages.body_size_max),
         .context = .null,
     });
     const cases = [_]struct {
-        origin: []const u8,
-        body: []const u8,
+        origin: ?[]const u8,
         command: []const u8 = "confirm_seats",
-        measured: bool = false,
+        sent_ms: ?i64 = null,
     }{
-        .{ .origin = "1700000000000", .body = native, .measured = true },
-        .{ .origin = "1700000000000", .body = local, .command = "unknown", .measured = true },
-        .{ .origin = "malformed", .body = native },
-        .{ .origin = "9223372036854775807", .body = native },
+        .{ .origin = "1700000000000", .sent_ms = 1700000000000 },
+        .{ .origin = "1700000001000", .command = "unknown", .sent_ms = 1700000001000 },
+        .{ .origin = "malformed" },
+        .{ .origin = "9223372036854775807" },
+        .{ .origin = null },
     };
-    for (cases) |case| {
-        var backend: test_support.Backend = .{ .allocator = arena, .event = try test_support.ready_event(arena) };
-        var metrics: logging.metrics.TestObserver = .{ .arena = arena };
-        const input = try @import("runtime_test_support").sqs_event_with_metadata(arena, "confirmation", case.body, .{
-            .attributes = std.json.Value{ .object = .empty },
-            .message_attributes = .{ .seat_origin_sent_ms = .{ .dataType = "String", .stringValue = case.origin } },
-        });
-        const response = try handle_invocation(arena, input, &.{
-            .operations_table = "Operations",
-            .now = 2,
-            .logger = .{ .metrics = metrics.sink() },
-        }, &backend);
-        try std.testing.expectEqualStrings(seat_ack, response);
-        try std.testing.expectEqual(2, metrics.records.items.len);
-        const observation = metrics.records.items[0];
+    var records: [cases.len]test_support.SqsRecord = undefined;
+    try test_support.batch_records(arena, .completion, &records);
+    for (&records, cases) |*record, case| {
+        if (case.origin) |origin| {
+            record.messageAttributes.seat_origin_sent_ms = .{ .stringValue = origin };
+        }
+    }
+    records[1].body = local;
+    var backend: test_support.Backend = .{ .allocator = arena, .event = try test_support.ready_event(arena) };
+    var metrics: logging.metrics.TestObserver = .{ .arena = arena };
+    const input = try test_support.batch_event(arena, &records);
+    const response = try handle_invocation(arena, input, &.{
+        .batch_size = 10,
+        .operations_table = "Operations",
+        .now = 2,
+        .logger = .{ .metrics = metrics.sink() },
+    }, &backend);
+    try std.testing.expectEqualStrings(seat_ack, response);
+    try std.testing.expectEqual(cases.len * 2, metrics.records.items.len);
+    for (cases, 0..) |case, index| {
+        const observation = metrics.records.items[index * 2];
+        const outcome_metric = metrics.records.items[index * 2 + 1];
         try std.testing.expectEqual(1, observation.get("Finalized").?.integer);
         try std.testing.expect(!observation.contains("SeatsInFinalizedReservations"));
-        try std.testing.expectEqualStrings("finalized", metrics.records.items[1].get("Outcome").?.string);
+        try std.testing.expectEqualStrings("finalized", outcome_metric.get("Outcome").?.string);
+        try std.testing.expectEqual(1, outcome_metric.get("Records").?.integer);
         try std.testing.expectEqualStrings(case.command, observation.get("Command").?.string);
-        if (case.measured) {
+        if (case.sent_ms) |sent_ms| {
             const timestamp = observation.get("_aws").?.object.get("Timestamp").?.integer;
-            try std.testing.expectEqual(timestamp - 1700000000000, observation.get("QueueToResultMs").?.integer);
+            try std.testing.expectEqual(timestamp - sent_ms, observation.get("QueueToResultMs").?.integer);
             try std.testing.expect(!observation.contains("LatencyUnavailable"));
         } else {
             try std.testing.expectEqual(1, observation.get("LatencyUnavailable").?.integer);
@@ -1715,6 +1725,7 @@ test "confirmation schema errors log safe reasons and public codes only after pu
             const event = try test_support.sqs_event(arena, "confirmation", input);
             _ = try submission.handle_invocation(arena, event, &.{
                 .events_table = "Events",
+                .batch_size = 10,
                 .completion_queue = "completion",
                 .native_queue = "native",
                 .logger = observer.logger(),
@@ -1769,6 +1780,7 @@ fn run_runtime_test(
     adapter.init(&fixture.backend, &.{
         .logger = fixture.observer.logger(),
         .events_table = "Events",
+        .batch_size = 10,
         .operations_table = "Operations",
         .now = -1, // The real handler must supply the invocation timestamp.
         .ready_cache = &fixture.cache,
@@ -1776,6 +1788,71 @@ fn run_runtime_test(
     install_runtime_adapter(&adapter);
     defer uninstall_runtime_adapter();
     try fixture.run(script, handler);
+}
+
+test "seat completion acknowledges a ten-record batch" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var backend: test_support.Backend = .{ .allocator = arena, .event = try test_support.ready_event(arena) };
+    var records: [10]test_support.SqsRecord = undefined;
+    try test_support.batch_records(arena, .completion, &records);
+    const input = try test_support.batch_event(arena, &records);
+    const response = try handle_invocation(arena, input, &.{ .batch_size = 10, .operations_table = "Operations", .now = 2 }, &backend);
+    try std.testing.expectEqualStrings("{\"batchItemFailures\":[]}", response);
+    try backend.expect_effects(.{ .event_reads = 10, .update_attempts = 10, .completed = 10 });
+}
+
+test "seat completion reports all ten retryable records in order" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var backend: test_support.Backend = .{
+        .allocator = arena,
+        .event = try test_support.ready_event(arena),
+        .batch_updates = .{ .failures = 0b11_1111_1111 },
+    };
+    var records: [10]test_support.SqsRecord = undefined;
+    try test_support.batch_records(arena, .completion, &records);
+    const input = try test_support.batch_event(arena, &records);
+    const response = try handle_invocation(arena, input, &.{ .batch_size = 10, .operations_table = "Operations", .now = 2 }, &backend);
+    try test_support.expect_failures(arena, response, &records);
+    try backend.expect_effects(.{ .event_reads = 10, .update_attempts = 10, .operation_reads = 10 });
+}
+
+test "seat completion rejects empty, oversized, and malformed events before effects" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var backend: test_support.Backend = .{ .allocator = arena, .event = try test_support.ready_event(arena) };
+    var records: [3]test_support.SqsRecord = undefined;
+    try test_support.batch_records(arena, .completion, &records);
+    const options: Options = .{ .batch_size = 2, .operations_table = "Operations", .now = 2 };
+    try std.testing.expectError(error.EmptySQSEvent, handle_invocation(arena, "{\"Records\":[]}", &options, &backend));
+    const oversized = try test_support.batch_event(arena, &records);
+    try std.testing.expectError(error.TooManyRecords, handle_invocation(arena, oversized, &options, &backend));
+    // The valid first record must never run if a later transport record is invalid.
+    records[1].messageId = "";
+    const malformed = try test_support.batch_event(arena, records[0..2]);
+    try std.testing.expectError(error.InvalidSQSEvent, handle_invocation(arena, malformed, &options, &backend));
+    try backend.expect_effects(.{});
+}
+
+test "seat completion returns unstarted records without finalization effects" {
+    var fixture: test_support.RuntimeFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.backend.allocator;
+    var records: [2]test_support.SqsRecord = undefined;
+    try test_support.batch_records(arena, .completion, &records);
+    const response = try handle_invocation(arena, try test_support.batch_event(arena, &records), &.{
+        .batch_size = 10,
+        .operations_table = "Operations",
+        .now = 0,
+        .deadline = .{ .io = std.testing.io, .timestamp_ms = 1 },
+    }, &fixture.backend);
+    try test_support.expect_failures(arena, response, &records);
+    try fixture.backend.expect_effects(.{});
 }
 
 test "runtime integration: seat completion reuses ready metadata across warm invocations" {
@@ -1801,6 +1878,71 @@ test "runtime integration: seat completion retries an uncertain write then ackno
     try run_runtime_test(&fixture, &script);
     try fixture.expect_retry("finalized");
     try fixture.backend.expect_effects(.{ .event_reads = 1, .operation_reads = 1, .update_attempts = 2, .completed = 1 });
+}
+
+test "runtime integration: seat completion isolates batch retries and preserves durable Results" {
+    if (comptime !runtime_tests_enabled) return error.SkipZigTest;
+    var fixture: test_support.RuntimeFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.backend.allocator;
+    var records: [10]test_support.SqsRecord = undefined;
+    try test_support.batch_records(arena, .completion, &records);
+    records[3].body = "{";
+    const failed = [_]test_support.SqsRecord{ records[1], records[7] };
+    const competing: test_support.SqsRecord = .{
+        .messageId = "competing",
+        .body = try messages.encode(arena, &.{
+            .operation_id = 5,
+            .tenant = "tenant-a",
+            .body = try seat.parse_value(arena, "{\"code\":\"invalid_request\"}", messages.body_size_max),
+            .context = .null,
+        }),
+    };
+    const script: [3]test_support.RuntimeEvent = .{
+        .{ .request_id = "completion-batch", .payload = try test_support.batch_event(arena, &records) },
+        .{ .request_id = "completion-retry", .payload = try test_support.batch_event(arena, &failed) },
+        .{ .request_id = "completion-repeat", .payload = try test_support.batch_event(arena, &.{competing}) },
+    };
+    fixture.backend.batch_updates = .{
+        .failures = (1 << 1) | (1 << 6),
+        .lost_responses = 1 << 3,
+    };
+    try run_runtime_test(&fixture, &script);
+    try fixture.expect_batch_failures(0, &failed);
+    try fixture.expect_batch_failures(1, &.{});
+    try fixture.expect_batch_failures(2, &.{});
+    try fixture.backend.expect_effects(.{
+        .event_reads = 1,
+        .update_attempts = 12,
+        .completed = 9,
+        .operation_reads = 4,
+        .report_attempts = 1,
+        .reports = 1,
+    });
+    try std.testing.expectEqual(1, fixture.cache.count);
+    const operation_ids = [_]u128{ 1, 3, 5, 6, 7, 9, 10, 2, 8 };
+    for (fixture.backend.writes[0..operation_ids.len], operation_ids) |write, id| {
+        try std.testing.expectEqual(id, try seat.canonical_uuid(write.id));
+        const result = try operation.parseCompletionJSON(arena, write.result);
+        try std.testing.expect(result == .success);
+    }
+    const outcomes = [_][]const u8{
+        "finalized", "retry",     "finalized", "acknowledged_invalid", "winner_observed",
+        "finalized", "finalized", "retry",     "finalized",            "finalized",
+    };
+    const summaries = fixture.observer.records.items;
+    try std.testing.expectEqual(13, summaries.len);
+    for (summaries[0..10], &records, outcomes) |trace, record, outcome| {
+        try std.testing.expectEqualStrings(record.messageId, trace.sqs_message_id.?);
+        try std.testing.expectEqualStrings(outcome, trace.outcome);
+    }
+    try std.testing.expectEqualStrings("RetryFinalization", summaries[1].reason.?);
+    try std.testing.expectEqualStrings("RetryFinalization", summaries[7].reason.?);
+    try std.testing.expectEqualStrings("winner_observed", summaries[12].outcome);
+    try std.testing.expectEqualStrings("SUCCESS", summaries[12].result_type.?);
+    const diagnostic = try std.json.parseFromSliceLeaky(std.json.Value, arena, fixture.backend.diagnostics[0], .{});
+    try std.testing.expectEqualStrings("message-3", diagnostic.object.get("sqs_id").?.string);
 }
 
 test "runtime integration: seat completion reports malformed SQS input and recovers" {

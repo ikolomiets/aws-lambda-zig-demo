@@ -134,14 +134,22 @@ SDK diagnostic release; transport errors have a separate `transport_error` field
 Service messages and response bodies are omitted. Expected DynamoDB conditional
 failures are INFO; other AWS failures are ERROR.
 
-For `get_events`, each failed DynamoDB Query transport attempt emits an ERROR
-detail at `events_query`. It records the mapped SDK error in `transport_error`,
-the underlying error in `transport_cause`, the failing `transport_phase`, the
-one-based `transport_attempt`, and the monotonic `transport_elapsed_ms` for that
-attempt. `transport_connection_reused` is null when the SDK cannot establish
-whether it reused the connection. Parsed response headers supply
-`service_http_status` and `service_request_id` when available. These details
-share the Operation, Lambda request and SQS message IDs of the final summary.
+The shared SQS sender labels AWS details for traced publishes with
+`service_operation = "SQS.SendMessage"`. Seat Submission uses stage
+`native_publish` when forwarding native work. For `get_events`, the listing
+request uses `DynamoDB.Query` at `events_query`.
+
+Both calls emit one ERROR detail per failed transport attempt. It records the
+mapped SDK error in `transport_error`, the underlying error in `transport_cause`,
+the failing `transport_phase` (`connect`, `send`, `receive_headers` or
+`receive_body`), the one-based `transport_attempt`, and the monotonic
+`transport_elapsed_ms` for that attempt. `transport_connection_reused` is
+true for a pooled connection, false for a fresh one and null when unknown.
+Parsed response headers supply `service_http_status` and `service_request_id`
+when available. Details share the Operation, Lambda request and SQS message
+IDs of the final summary. An incomplete response leaves delivery uncertain
+even with HTTP 200. Seat Submission reports `retry` and returns the source
+message ID in `batchItemFailures` when publication fails.
 
 See the deployment guide for
 [rollout and manual acceptance](DEPLOY_AWS_LAMBDA_WITH_SAM.md#outcome-log-rollout-and-manual-acceptance)
@@ -175,8 +183,8 @@ When configured with `SeatReservationQueue`, intake routes the exact name
 the original Body, null Context, and verified Processor Grants or null. SAM configures this seat route alongside
 the existing native route.
 
-Each seat invocation accepts exactly one SQS record. Submission rejects incoming
-Result Queue overrides and non-null incoming Context. A null `processor_grants`
+Submission rejects incoming Result Queue overrides and non-null incoming Context.
+A null `processor_grants`
 value uses standard seat admission. A non-null value must contain exactly the
 case-sensitive `SeatReservation` key. Its value must contain exactly `commands`
 and `event_id`. The Event ID is a canonical UUID string. The array contains one
@@ -247,12 +255,24 @@ stored Operation. A valid Result remains unchanged even when it differs from
 the incoming rejection. Submitted readback and transient write/readback failures
 remain retryable. Identity or stored-state inconsistencies are diagnosed.
 
-Submission acknowledges after successful publication; completion acknowledges
-after durable finalization or validated winner readback. A lost send response can
-produce duplicate completions. A lost write response can resolve through readback.
-Response-encoding failure after effects also permits redelivery under the same
-guards. Authenticated query exposes the code-only `FAILURE` Result only to the
-owning tenant; an earlier query can still observe `SUBMITTED`.
+### SQS delivery and retry
+
+Each seat processor accepts one through its
+[configured batch size](DEPLOY_AWS_LAMBDA_WITH_SAM.md#sqs-queue-settings-and-retention)
+in SQS records per invocation. Both batch sizes default to ten. The processors
+validate the event before applying effects, then process each record in delivery
+order, continuing after individual failures. Each record has its own scratch
+space, diagnostics, metrics and origin timestamp. The invocation reuses AWS
+clients and the warm ready-Event cache. With one second or less remaining before
+the Lambda deadline, the processor stops starting records to leave time for its
+response. It reports each unstarted message as retryable without applying effects.
+
+Submission acknowledges after successful publication, including publication of a
+business rejection. Completion acknowledges after durable finalization or
+validated winner readback. A lost send response can produce duplicate completions.
+A lost write response can resolve through readback. Authenticated query exposes
+the code-only `FAILURE` Result only to the owning tenant. An earlier query can
+still observe `SUBMITTED`.
 
 Diagnosed unrecoverable inputs acknowledge without Event or Operation mutation.
 Structured ERROR output includes stage, reason, SQS ID, available UUID/tenant,
@@ -260,6 +280,18 @@ original body length, `preview`, and `truncated` within 8 KiB. Grant-bearing mes
 and decode failures use null `preview` and false `truncated`. Non-ASCII and control
 bytes in available previews use visible byte escapes. Diagnostic
 delivery does not determine acknowledgement and creates no public Result.
+
+The response lists only retryable records' SQS message IDs in
+`batchItemFailures`, in delivery order. An empty list acknowledges the whole
+batch. An invocation error, timeout or response-encoding failure leaves the whole
+batch eligible for redelivery. Conditional and transactional writes preserve the
+first valid terminal Result on replay.
+
+SQS moves messages that exhaust five receives to the shared dead-letter queue.
+They expire there at one day of age measured from the original enqueue. Exhaustion
+does not reconcile Operations or native effects. An Operation can remain
+`SUBMITTED` and committed native effects remain intact. See the
+[queue settings and retention](DEPLOY_AWS_LAMBDA_WITH_SAM.md#sqs-queue-settings-and-retention).
 
 The deployment guide owns [runtime configuration and permissions](DEPLOY_AWS_LAMBDA_WITH_SAM.md#4-understand-what-the-template-creates),
 [host processor compilation](DEPLOY_AWS_LAMBDA_WITH_SAM.md#local-seat-processor-compilation),
