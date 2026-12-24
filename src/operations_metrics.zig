@@ -68,7 +68,7 @@ pub const Sink = struct {
         }, &.{count(namespace, component_dimensions, "DeadlineExceeded")});
     }
 
-    pub fn sqs_batch(self: *const Sink, component: []const u8, message_count: u8) void {
+    pub fn sqs_batch(self: *const Sink, component: []const u8, message_count: usize) void {
         self.publish(&.{
             .Component = component,
             .SqsBatchMessages = message_count,
@@ -171,7 +171,7 @@ const Fields = struct {
     IntakeFaults: ?u8 = null,
     CacheLookups: ?u8 = null,
     DeadlineExceeded: ?u8 = null,
-    SqsBatchMessages: ?u8 = null,
+    SqsBatchMessages: ?usize = null,
     NativeBatchEvents: ?u16 = null,
     Records: ?u8 = null,
     NativeStageRetries: ?u8 = null,

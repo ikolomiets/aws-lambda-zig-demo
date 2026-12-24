@@ -38,6 +38,12 @@ cap. Serializer checks include escaping; SQS request and Lambda event wrapping h
 transport costs. TigerBeetle admits at most 64 commands. The complete persisted Result keeps its
 98,304-byte bound; executor admission reserves room for the wrapper the final processor adds.
 
+All four SQS processors validate the full transport event before effects, including the
+message IDs needed for deferred retries. The processing limit counts delivered records
+in order before their bodies are decoded. Records beyond the limit are deferred.
+The partial response combines ordinary retries and deferred records by original SQS
+message ID in delivery order.
+
 Each Operation output occupies one SQS message. TigerBeetle Execution makes at most 20
 serial sends per invocation. It publishes in source order, skips unfinished work, and stops
 at the first failed or uncertain send. Only successfully published sources acknowledge,

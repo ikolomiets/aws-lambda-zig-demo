@@ -79,10 +79,7 @@ const RuntimeResources = struct {
     persistence: operation_persistence.Persistence,
 
     fn init(resources: *RuntimeResources, process_init: std.process.Init) !void {
-        resources.batch_size = try sqs_queue.configured_batch_size(
-            process_init.environ_map,
-            sqs_queue.batch_size_zero_window_max,
-        );
+        resources.batch_size = try sqs_queue.configured_batch_size(process_init.environ_map);
         resources.config = aws.Config.load(
             process_init.gpa,
             process_init.io,
@@ -246,7 +243,7 @@ fn handle_invocation_observed(
     logger: logging.Logger,
 ) ![]const u8 {
     std.debug.assert(batch_size > 0);
-    std.debug.assert(batch_size <= sqs_queue.batch_size_zero_window_max);
+    std.debug.assert(batch_size <= sqs_queue.batch_size_max);
     var trace = logging.Context.init(logger, component);
     trace.record.stage = "event_parse";
     const sqs_event = lambda.sqs.parseEvent(allocator, event) catch |err| {
@@ -261,15 +258,20 @@ fn handle_invocation_observed(
         trace.emit();
         return error.EmptySQSEvent;
     }
-    if (sqs_event.records.len > batch_size) {
-        trace.finish(.ERROR, "event_parse", "retry", "TooManyRecords");
-        trace.emit();
-        return error.TooManyRecords;
+    const record_count = @min(sqs_event.records.len, batch_size);
+    const deferred = sqs_event.records[record_count..];
+    for (deferred) |record| {
+        if (record.message_id.len == 0) {
+            trace.finish(.ERROR, "event_parse", "retry", "InvalidInput");
+            trace.emit();
+            return error.MalformedSQSEvent;
+        }
     }
 
-    var failures: [sqs_queue.batch_size_zero_window_max]lambda.sqs.BatchItemFailure = undefined;
+    const failures = try allocator.alloc(lambda.sqs.BatchItemFailure, sqs_event.records.len);
+    defer allocator.free(failures);
     var failure_count: usize = 0;
-    for (sqs_event.records) |*record| {
+    for (sqs_event.records[0..record_count]) |*record| {
         var record_trace = logging.Context.init(logger, component);
         record_trace.record.sqs_message_id = record.message_id;
         const outcome = process_record_observed(
@@ -287,7 +289,12 @@ fn handle_invocation_observed(
         record_trace.emit();
         record_trace.emit_record_outcome();
     }
-    std.debug.assert(failure_count <= sqs_event.records.len);
+    std.debug.assert(failure_count <= record_count);
+    for (deferred) |record| {
+        failures[failure_count] = .{ .item_identifier = record.message_id };
+        failure_count += 1;
+    }
+    std.debug.assert(failure_count <= failures.len);
     return lambda.sqs.encodeResponse(allocator, .{
         .batch_item_failures = failures[0..failure_count],
     }) catch |err| {
@@ -443,7 +450,7 @@ fn persistCompletion(
     return .acknowledged;
 }
 
-const test_call_count_max = 16;
+const test_call_count_max = sqs_queue.batch_size_max;
 const test_uuid = "00112233-4455-6677-8899-aabbccddeeff";
 const test_uuid_2 = "ffeeddcc-bbaa-9988-7766-554433221100";
 
@@ -588,18 +595,35 @@ test "valid identity with invalid native body persists diagnostic and decode all
     try std.testing.expectEqual(@as(u8, 0), clock.sample_count);
 }
 
-test "completion rejects empty, malformed, and oversized batches" {
+test "completion rejects empty or malformed SQS events before persistence" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
+    const storage = arena.allocator();
     var store: FakePersistence = .{};
     var clock = FakeClock.init(&.{1});
     const persistence = CompletionPersistence.init(&store);
-    try std.testing.expectError(error.EmptySQSEvent, handleInvocation(arena.allocator(), try testEvent(arena.allocator(), &.{}), persistence, Clock.init(&clock)));
-    try std.testing.expectError(error.TooManyRecords, handleInvocation(arena.allocator(), try testEvent(arena.allocator(), &.{ "{}", "{}" }), persistence, Clock.init(&clock)));
-    try std.testing.expectError(error.MalformedSQSEvent, handleInvocation(arena.allocator(), "{}", persistence, Clock.init(&clock)));
+    try std.testing.expectError(error.EmptySQSEvent, handleInvocation(storage, try testEvent(storage, &.{}), persistence, Clock.init(&clock)));
+    try std.testing.expectError(error.MalformedSQSEvent, handleInvocation(storage, "{}", persistence, Clock.init(&clock)));
+    const message = "{\"operation_id\":\"" ++ test_uuid ++ "\",\"tenant\":\"tenant-a\"," ++
+        "\"context\":null,\"processor_grants\":null,\"body\":true}";
+    const delivery = try testEvent(storage, &.{ message, message });
+    for ([_][2][]const u8{
+        .{ "\"message-1\"", "\"\"" },
+        .{ "\"receiptHandle\":\"receipt-1\"", "\"receiptHandle\":null" },
+    }) |replacement| {
+        const malformed = try std.mem.replaceOwned(u8, storage, delivery, replacement[0], replacement[1]);
+        try std.testing.expectError(error.MalformedSQSEvent, handleInvocation(
+            storage,
+            malformed,
+            persistence,
+            Clock.init(&clock),
+        ));
+    }
+    try std.testing.expectEqual(0, store.call_count);
+    try std.testing.expectEqual(0, clock.sample_count);
 }
 
-test "completion accepts a configured batch and retries only failed writes" {
+test "completion retries failed writes and defers records beyond its configured batch size" {
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
     const arena = storage.allocator();
@@ -608,32 +632,55 @@ test "completion accepts a configured batch and retries only failed writes" {
         "\"create_transfers\":[],\"lookup_accounts\":[]}}";
     const first = "{\"operation_id\":\"" ++ test_uuid ++ "\"" ++ body;
     const second = "{\"operation_id\":\"" ++ test_uuid_2 ++ "\"" ++ body;
-    const event = try testEvent(arena, &.{ first, "invalid", second, first });
+    const event = try testEvent(arena, &.{ first, "invalid", second, first, "invalid deferred" });
+    for ([_]u8{ 3, 5 }) |batch_size| {
+        var store: FakePersistence = .{};
+        store.errors[0] = error.AWSFailure;
+        store.errors[2] = error.AWSFailure;
+        var clock = FakeClock.init(&.{ 1, 2, 3 });
+        var observer = logging.TestObserver.init(arena);
+        const response = try handle_invocation_observed(
+            arena,
+            event,
+            CompletionPersistence.init(&store),
+            Clock.init(&clock),
+            batch_size,
+            observer.logger(),
+        );
+        const expected = "{\"batchItemFailures\":[{\"itemIdentifier\":\"message-0\"}," ++
+            "{\"itemIdentifier\":\"message-3\"}";
+        try std.testing.expectEqualStrings(if (batch_size == 3)
+            expected ++ ",{\"itemIdentifier\":\"message-4\"}]}"
+        else
+            expected ++ "]}", response);
+        try std.testing.expectEqual(@as(u8, if (batch_size == 3) 2 else 3), store.call_count);
+        try std.testing.expectEqual(store.call_count, clock.sample_count);
+        try std.testing.expectEqual(try operation.uuidFromString(test_uuid), store.operation_ids[0]);
+        try std.testing.expectEqual(try operation.uuidFromString(test_uuid_2), store.operation_ids[1]);
+        try std.testing.expectEqual(batch_size, observer.records.items.len);
+    }
+}
+
+test "completion persists a batch at the configured maximum" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const message = "{\"operation_id\":\"" ++ test_uuid ++ "\",\"tenant\":\"tenant-a\"," ++
+        "\"context\":null,\"processor_grants\":null,\"body\":true}";
+    const bodies: [sqs_queue.batch_size_max][]const u8 = @splat(message);
+    const times: [bodies.len]operation.UnixSeconds = @splat(1);
+    var clock = FakeClock.init(&times);
     var store: FakePersistence = .{};
-    store.errors[0] = error.AWSFailure;
-    store.errors[2] = error.AWSFailure;
-    var clock = FakeClock.init(&.{ 1, 2, 3 });
-    const persistence = CompletionPersistence.init(&store);
-    try std.testing.expectError(
-        error.TooManyRecords,
-        handle_invocation_observed(arena, event, persistence, Clock.init(&clock), 3, .{}),
-    );
-    try std.testing.expectEqual(0, store.call_count);
     const response = try handle_invocation_observed(
         arena,
-        event,
-        persistence,
+        try testEvent(arena, &bodies),
+        CompletionPersistence.init(&store),
         Clock.init(&clock),
-        4,
+        bodies.len,
         .{},
     );
-    try std.testing.expectEqualStrings(
-        "{\"batchItemFailures\":[{\"itemIdentifier\":\"message-0\"}," ++
-            "{\"itemIdentifier\":\"message-3\"}]}",
-        response,
-    );
-    try std.testing.expectEqual(3, store.call_count);
-    try std.testing.expectEqual(try operation.uuidFromString(test_uuid_2), store.operation_ids[1]);
+    try std.testing.expectEqualStrings("{\"batchItemFailures\":[]}", response);
+    try std.testing.expectEqual(bodies.len, store.call_count);
 }
 
 test "completion summary reports durable Results, unknown conflicts and retries" {

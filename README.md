@@ -420,13 +420,14 @@ The AWS identity running `queue.sh` needs `sqs:SendMessage` for
 `cloudformation:DescribeStackResource`. These are caller permissions: the Lambda
 roles remain separate. The intake role is limited to table-scoped
 `dynamodb:PutItem` and TigerBeetle queue-scoped `sqs:SendMessage`; the query role has no SQS
-permissions. The TigerBeetle processor role can poll `TigerBeetleQueue` and send results
-to `TigerBeetleCompletionQueue` and `SeatReservationCompletionQueue`. The Completion
+permissions. The TigerBeetle processor role can poll `TigerBeetleQueue` and
+`TigerBeetleAccountLookupQueue` and send results to `TigerBeetleCompletionQueue`
+and `SeatReservationCompletionQueue`. The Completion
 processor role can poll `TigerBeetleCompletionQueue` and has table-scoped
 `dynamodb:UpdateItem`. TigerBeetle processor has no DynamoDB permission.
 Once an event source mapping is enabled, `queue.sh <queue-name> receive`
-competes with that queue's Lambda consumer. In this stack, `TigerBeetleQueue`
-feeds TigerBeetle processor and `TigerBeetleCompletionQueue` feeds the Completion processor.
+competes with that queue's Lambda consumer. Both execution queues feed TigerBeetle processor.
+`TigerBeetleCompletionQueue` feeds the Completion processor.
 
 Both Operation API routes require the token in an HTTP authorization header:
 
@@ -508,11 +509,14 @@ service failures return sanitized HTTP 503; malformed items and unexpected
 failures return sanitized HTTP 500.
 
 The TigerBeetle processor has no authentication configuration or Function URL. It
-receives `COMPLETION_QUEUE_URL`, `TIGERBEETLE_CLUSTER_ID`, and
-`TIGERBEETLE_ADDRESSES`; it reuses its SQS resources and one TigerBeetle client across warm
-invocations. Lambda polls `TigerBeetleQueue` using the
-[SAM batch size](docs/DEPLOY_AWS_LAMBDA_WITH_SAM.md#sqs-queue-settings-and-retention),
-which defaults to 20 records with a one-second batching window.
+receives `COMPLETION_QUEUE_URL`, `TIGERBEETLE_CLUSTER_ID`,
+`TIGERBEETLE_ADDRESSES`, and `SQS_BATCH_SIZE` and reuses its SQS resources and one
+TigerBeetle client across warm invocations. Lambda polls `TigerBeetleQueue` with a
+default batch size of 20 and a one-second batching window. Seat Submission sends
+admitted `check_seats` requests to `TigerBeetleAccountLookupQueue`, which delivers up
+to 10 records with a zero-second batching window. Both mappings share one
+execution limit of 10–20 records per invocation and each allows two concurrent
+invocations. See [SQS queue settings and retention](docs/DEPLOY_AWS_LAMBDA_WITH_SAM.md#sqs-queue-settings-and-retention).
 
 For every record, the handler decodes
 `{operation_id, tenant, body, context, processor_grants, result_queue?}` from SQS JSON.
@@ -885,7 +889,7 @@ and response bodies, query strings, and client IP addresses are excluded. See
 - `lambda_logs.sh`: CloudWatch log download helper for all seven Lambdas.
 - `build.zig`: Zig build graph for the seven bootstraps, local commands, and tests.
 - `build.zig.zon`: package metadata and pinned dependencies.
-- `template.yaml`: SAM template for the Operations API, seven Lambdas, four queue mappings, and optional EC2 WireGuard gateway.
+- `template.yaml` defines the Operations API, seven Lambdas, five source queues and mappings, and the optional EC2 WireGuard gateway.
 - `docs/EC2-WireGuard-Gateway.md`: implemented gateway architecture, lifecycle, security, and ownership reference.
 - `docs/`: the SAM deployment guide, ADRs, and the Zig style reference.
 - `AGENTS.md`: repository guidance for coding agents.

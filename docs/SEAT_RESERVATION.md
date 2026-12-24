@@ -257,15 +257,16 @@ remain retryable. Identity or stored-state inconsistencies are diagnosed.
 
 ### SQS delivery and retry
 
-Each seat processor accepts one through its
+Each seat processor takes at most its
 [configured batch size](DEPLOY_AWS_LAMBDA_WITH_SAM.md#sqs-queue-settings-and-retention)
-in SQS records per invocation. Both batch sizes default to ten. The processors
-validate the event before applying effects, then process each record in delivery
-order, continuing after individual failures. Each record has its own scratch
-space, diagnostics, metrics and origin timestamp. The invocation reuses AWS
-clients and the warm ready-Event cache. With one second or less remaining before
-the Lambda deadline, the processor stops starting records to leave time for its
-response. It reports each unstarted message as retryable without applying effects.
+in SQS records from the start of each delivery. Both batch sizes default to ten.
+The processors validate the full SQS event and its message IDs before applying
+effects. The limit applies before body decoding, so rejected records still occupy
+a place and the tail is deferred. Within the limit, the processor handles records
+in delivery order and continues after individual failures. Each started record has
+its own scratch space, diagnostics, metrics and origin timestamp. The invocation
+reuses AWS clients and the warm ready-Event cache. With one second or less remaining
+before the Lambda deadline, the processor stops starting records to leave time for its response.
 
 Submission acknowledges after successful publication, including publication of a
 business rejection. Completion acknowledges after durable finalization or
@@ -281,13 +282,13 @@ and decode failures use null `preview` and false `truncated`. Non-ASCII and cont
 bytes in available previews use visible byte escapes. Diagnostic
 delivery does not determine acknowledgement and creates no public Result.
 
-The response lists only retryable records' SQS message IDs in
-`batchItemFailures`, in delivery order. An empty list acknowledges the whole
-batch. An invocation error, timeout or response-encoding failure leaves the whole
-batch eligible for redelivery. Conditional and transactional writes preserve the
-first valid terminal Result on replay.
+The response lists SQS message IDs for ordinary retries, unstarted records within
+the limit, and deferred records in `batchItemFailures`, in delivery order.
+An empty list acknowledges the whole batch. An invocation error, timeout or
+response-encoding failure leaves the whole batch eligible for redelivery.
+Conditional and transactional writes preserve the first valid terminal Result on replay.
 
-SQS moves messages that exhaust five receives to the shared dead-letter queue.
+SQS moves messages that exhaust three receives to the shared dead-letter queue.
 They expire there at one day of age measured from the original enqueue. Exhaustion
 does not reconcile Operations or native effects. An Operation can remain
 `SUBMITTED` and committed native effects remain intact. See the
@@ -459,8 +460,11 @@ Submission reads the tenant-owned Event and authorizes readiness before native d
 foreign Events both return `event_unavailable`; creating and failed Events return
 `event_not_ready` and `event_failed` only to their owner. Callers cannot select a
 subset. Submission looks up every configured Availability Account in unsigned
-class-tag byte order, with each class tag as its alias, preserving the original
-command as Context and routing native output to seat completion.
+class-tag byte order, with each class tag as its alias. Submission sends the
+three-list Body with only `lookup_accounts` populated to `TigerBeetleAccountLookupQueue`.
+That mapping invokes the shared TigerBeetle processor with a zero-second batching
+window and up to ten records per invocation. The Processor Message preserves the
+original command as Context and uses `SeatReservationCompletionQueue` as its Result Queue.
 
 Completion requires empty creation lists and exactly one found lookup per class,
 in the same order. It checks every alias and all native account fields: the saved

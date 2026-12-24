@@ -7,8 +7,8 @@ const Allocator = std.mem.Allocator;
 
 pub const environment_variable_name_size_max = 256;
 pub const queue_url_size_max = 2048;
-// AWS requires a nonzero batching window for an SQS batch size above ten.
-pub const batch_size_zero_window_max = 10;
+// Bound per-invocation processing and match the supported sizes in template.yaml.
+pub const batch_size_max = 20;
 const message_size_max = 1024 * 1024;
 const receipt_handle_size_max = 64 * 1024;
 const attribute_count_max = 64;
@@ -302,9 +302,7 @@ fn validate_attributes(attributes: []const aws.map.StringMapEntry) !void {
 
 pub fn configured_batch_size(
     environment: *const std.process.Environ.Map,
-    batch_size_max: u8,
 ) error{ MissingSQSBatchSize, InvalidSQSBatchSize }!u8 {
-    std.debug.assert(batch_size_max > 0);
     const value = environment.get("SQS_BATCH_SIZE") orelse return error.MissingSQSBatchSize;
     if (value.len == 0 or value.len > 3) return error.InvalidSQSBatchSize;
     for (value) |byte| {
@@ -406,19 +404,16 @@ test "traced sends report every failed attempt once and preserve warm request op
 test "batch size is a required bounded decimal environment setting" {
     var environment = std.process.Environ.Map.init(std.testing.allocator);
     defer environment.deinit();
-    try std.testing.expectError(error.MissingSQSBatchSize, configured_batch_size(&environment, 20));
+    try std.testing.expectError(error.MissingSQSBatchSize, configured_batch_size(&environment));
     for ([_][]const u8{ "", "0", " 2", "+2", "1_0", "1.5", "256", "21" }) |invalid| {
         try environment.put("SQS_BATCH_SIZE", invalid);
-        try std.testing.expectError(error.InvalidSQSBatchSize, configured_batch_size(&environment, 20));
+        try std.testing.expectError(error.InvalidSQSBatchSize, configured_batch_size(&environment));
     }
-    try environment.put("SQS_BATCH_SIZE", "1");
-    try std.testing.expectEqual(1, try configured_batch_size(&environment, 20));
-    try environment.put("SQS_BATCH_SIZE", "20");
-    try std.testing.expectEqual(20, try configured_batch_size(&environment, 20));
-    try std.testing.expectError(
-        error.InvalidSQSBatchSize,
-        configured_batch_size(&environment, batch_size_zero_window_max),
-    );
+    for ([_]u8{ 1, 10, 11, 20 }) |size| {
+        var buffer: [3]u8 = undefined;
+        try environment.put("SQS_BATCH_SIZE", try std.fmt.bufPrint(&buffer, "{d}", .{size}));
+        try std.testing.expectEqual(size, try configured_batch_size(&environment));
+    }
 }
 
 test "initialization requires a nonempty bounded URL for either requested setting" {

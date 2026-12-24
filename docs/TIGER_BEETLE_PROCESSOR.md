@@ -37,7 +37,15 @@ shared [`processor_message.zig`](../src/processor_message.zig) codec. See
   The codec accepts up to 32 nested containers in each Body, Context, and Processor Grants value.
   Deeper values return the corresponding field size error. Raw input has the same envelope cap
   before JSON parsing. SQS request and Lambda event escaping are separate layers.
-- Intake routes Operation name `TigerBeetle` through `TigerBeetleQueue`. Every internal SQS
+- Intake routes Operation name `TigerBeetle` through `TigerBeetleQueue`. Seat Submission sends
+  admitted `check_seats` requests to `TigerBeetleAccountLookupQueue` and native work for
+  `create_event`, `reserve_seats`, and `confirm_seats` to `TigerBeetleQueue`.
+  [ADR 0011](adr/0011-dedicated-seat-availability-queue.md) records the routing decision.
+- Both queues invoke the same processor with a shared `SQS_BATCH_SIZE` of 10–20 records. The
+  processor executes up to that limit in delivery order. The lookup mapping delivers at most
+  ten records with a zero-second batching window. Each execution mapping allows two concurrent
+  invocations. See [SQS queue settings and retention](DEPLOY_AWS_LAMBDA_WITH_SAM.md#sqs-queue-settings-and-retention).
+- Every internal SQS
   record contains `{operation_id, tenant, body, context, processor_grants}` and may include `result_queue`.
   The Zig field `message.internal_ulid` is a `u128`. On input the codec decodes a canonical
   26-character uppercase ULID string and uses zero if the JSON key is absent. On output the
@@ -256,6 +264,13 @@ sends stay acknowledged. The final consumer processes records in delivery order 
 which defaults to one. Each record is finalized independently with a conditional completion
 write. A transient failure retries that message and processing continues with later records.
 
+Both handlers validate the full SQS event before applying effects, including the message IDs
+needed to retry deferred records. Each handler takes up to the first `SQS_BATCH_SIZE` records
+in delivery order, then decodes their bodies. Rejected Processor Messages still occupy a
+place in that portion. Records beyond the limit are deferred before body decoding. The
+partial response lists ordinary retries and deferred records by original SQS message ID in
+delivery order.
+
 ## Structured outcome logs
 
 The executor and completion processor use the shared, synchronous 8 KiB JSON
@@ -303,9 +318,9 @@ The executor emits two CloudWatch metrics in the `AwsLambdaZigDemo/Operations`
 namespace with unit `Count` and the dimensions `StackName` and
 `Component=tigerbeetle_executor`.
 
-- `SqsBatchMessages` counts the SQS records in a parsed event within the executor's
-  configured batch size before validating individual messages. It includes invalid messages
-  and redeliveries. Malformed and oversized events emit no sample.
+- `SqsBatchMessages` counts all delivered SQS records after transport validation and
+  before decoding Processor Messages. It includes deferred records, invalid Processor
+  Messages, and redeliveries.
 - `NativeBatchEvents` counts the input events in each attempted Native Request.
   It emits immediately before submission, including attempts that fail.
   `CommandFamily` is `create_accounts`, `create_transfers`, or
@@ -378,9 +393,9 @@ the Body bytes directly into the envelope with a bounded writer. Consumers parse
 and accommodate the full bound, JSON escaping, and outer framing. Review buffer sizes and stack
 placement whenever the bound changes.
 
-The handler validates the delivered count against the configured batch size and sizes
-invocation scratch space from the accepted count. The 20-record ceiling bounds work
-and memory and permits at most 1,280 commands. Native packet and
+The executor sizes record observations and decoded input storage for the configured prefix,
+and retry flags and failure response storage for the full delivery. The 20-record ceiling
+bounds processing work and its scratch space and permits at most 1,280 commands. Native packet and
 message framing remain independently testable at larger synthetic boundaries. Application storage
 stays within a few MiB before parser, SDK and client overhead. A full invocation needs at most
 three Native Requests and 20 individual result sends. An outstanding write can outlive Lambda

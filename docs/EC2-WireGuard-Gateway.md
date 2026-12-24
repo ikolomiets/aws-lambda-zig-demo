@@ -188,11 +188,14 @@ AWS SDK select the regional public SQS dual-stack endpoint. SAM creates
 targets that EIGW. The same route table carries `WireGuardLambdaRoute`, the
 unchanged IPv4 `10.200.0.0/24` route to the gateway instance.
 
-TigerBeetle processor polls `TigerBeetleQueue` through Lambda's managed event
-source mapping and uses its SDK to send results to `TigerBeetleCompletionQueue`
-and `SeatReservationCompletionQueue`. The completion processors, Intake and
-Query run outside the customer VPC. TigerBeetle processor has no VPC attachment
-in steady disabled state.
+Lambda's five managed SQS event source mappings poll the five source queues outside
+the customer VPC. Two mappings invoke TigerBeetle processor, one for
+`TigerBeetleQueue` and one for `TigerBeetleAccountLookupQueue`. They share the
+processor's `SQS_BATCH_SIZE` limit of 10–20 records, and each allows two concurrent
+invocations. The processor uses its SDK to send results to
+`TigerBeetleCompletionQueue` and `SeatReservationCompletionQueue`. The seat
+processors, TigerBeetle Completion, Intake, and Query run outside the customer VPC.
+TigerBeetle processor has no VPC attachment in steady disabled state.
 
 ## 6. Security and IAM boundaries
 

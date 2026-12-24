@@ -110,10 +110,7 @@ const Runtime = struct {
     ready_cache: events.ReadyCache,
 
     fn init(self: *Runtime, process_init: std.process.Init) !void {
-        self.batch_size = try sqs_queue.configured_batch_size(
-            process_init.environ_map,
-            sqs_queue.batch_size_zero_window_max,
-        );
+        self.batch_size = try sqs_queue.configured_batch_size(process_init.environ_map);
         self.events_table = process_init.environ_map.get("EVENTS_TABLE_NAME") orelse
             return error.InvalidConfiguration;
         try events.validate_table_name(self.events_table);
@@ -507,12 +504,38 @@ fn submit_test_command(
     const response = try submission.handle_invocation(
         arena,
         try test_support.sqs_event(arena, "seat-request", input),
-        &.{ .events_table = "Events", .native_queue = "native", .batch_size = 10, .completion_queue = "completion" },
+        &.{ .events_table = "Events", .account_lookup_queue = "lookup", .native_queue = "native", .batch_size = 10, .completion_queue = "completion" },
         backend,
     );
     try std.testing.expectEqualStrings(seat_ack, response);
     try std.testing.expectEqual(published + 1, backend.effects.published);
     return messages.decode(arena, backend.outputs[published].body);
+}
+
+test "seat submission sends Event creation to the execution queue" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var backend: test_support.Backend = .{
+        .allocator = arena,
+        .event = try test_support.ready_event(arena),
+    };
+    backend.event.state = .creating;
+    const submitted = try submit_test_command(arena, backend.event.event_id,
+        \\{"command":"create_event","classes":{"a":10,"b":5},"timeout_seconds":30,
+        \\"description":"Matinée","sale_starts_at":0,"sale_ends_at":4500000000}
+    , &backend);
+    try backend.expect_effects(.{ .event_reads = 1, .send_attempts = 1, .published = 1 });
+    try std.testing.expectEqualStrings("native", backend.outputs[0].queue);
+    try std.testing.expectEqualStrings("completion", submitted.result_queue.?);
+    try std.testing.expectEqual(backend.event.event_id, submitted.operation_id);
+    try std.testing.expectEqual(test_support.test_internal_ulid + backend.event.event_id, submitted.internal_ulid);
+    try std.testing.expectEqualStrings(backend.event.tenant, submitted.tenant);
+    try std.testing.expect(submitted.processor_grants == .null);
+    try std.testing.expectEqualStrings("create_event", submitted.context.object.get("command").?.string);
+    try std.testing.expectEqual(4, submitted.body.object.get("create_accounts").?.array.items.len);
+    try std.testing.expectEqual(2, submitted.body.object.get("create_transfers").?.array.items.len);
+    try std.testing.expectEqual(0, submitted.body.object.get("lookup_accounts").?.array.items.len);
 }
 
 test "seat submission checks both cutoffs before creating any native work" {
@@ -551,7 +574,7 @@ test "seat submission checks both cutoffs before creating any native work" {
             const response = try submission.handle_invocation(
                 arena,
                 try test_support.sqs_event(arena, "sale-window", input),
-                &.{ .events_table = "Events", .native_queue = "native", .batch_size = 10, .completion_queue = "completion" },
+                &.{ .events_table = "Events", .account_lookup_queue = "lookup", .native_queue = "native", .batch_size = 10, .completion_queue = "completion" },
                 &backend,
             );
             try std.testing.expectEqualStrings(seat_ack, response);
@@ -781,6 +804,7 @@ const get_event_id = "00000000-0000-0000-0000-000000000002";
 const get_event_body = "{\"command\":\"get_event\",\"event_id\":\"" ++ get_event_id ++ "\"}";
 const get_event_submission_options: submission.Options = .{
     .events_table = "Events",
+    .account_lookup_queue = "lookup",
     .native_queue = "native",
     .batch_size = 10,
     .completion_queue = "completion",
@@ -1487,6 +1511,7 @@ test "seat submission enforces Processor Grants before tenant-scoped Event looku
         backend.event_read_key = .{ .tenant = case.tenant, .event_id = backend.event.event_id };
         const input = try messages.encode(arena, &.{
             .operation_id = 5,
+            .internal_ulid = test_support.test_internal_ulid,
             .tenant = case.tenant,
             .body = try seat.parse_value(arena, case.body, messages.body_size_max),
             .context = .null,
@@ -1499,7 +1524,7 @@ test "seat submission enforces Processor Grants before tenant-scoped Event looku
         const response = try submission.handle_invocation(
             arena,
             try test_support.sqs_event(arena, "processor-grant", input),
-            &.{ .events_table = "Events", .native_queue = "native", .batch_size = 10, .completion_queue = "completion" },
+            &.{ .events_table = "Events", .account_lookup_queue = "lookup", .native_queue = "native", .batch_size = 10, .completion_queue = "completion" },
             &backend,
         );
         try std.testing.expectEqualStrings("{\"batchItemFailures\":[]}", response);
@@ -1510,18 +1535,31 @@ test "seat submission enforces Processor Grants before tenant-scoped Event looku
         });
         const output = backend.outputs[0];
         const message = try messages.decode(arena, output.body);
+        try std.testing.expectEqual(5, message.operation_id);
+        try std.testing.expectEqual(test_support.test_internal_ulid, message.internal_ulid);
+        try std.testing.expectEqualStrings(case.tenant, message.tenant);
         try std.testing.expect(message.processor_grants == .null);
         if (case.failure) |failure| {
             try std.testing.expectEqualStrings("completion", output.queue);
             try std.testing.expectEqual(failure, try seat.local_failure(&message.body));
         } else if (case.native_command) |expected_command| {
-            try std.testing.expectEqualStrings("native", output.queue);
+            try std.testing.expectEqualStrings(if (expected_command == .check_seats) "lookup" else "native", output.queue);
+            try std.testing.expectEqualStrings("completion", message.result_queue.?);
             const context_json = try seat.encode_bounded(arena, message.context, messages.context_size_max);
             const context = try seat.decode_context(arena, context_json);
             try std.testing.expectEqual(expected_command, std.meta.activeTag(context.command));
             if (expected_command == .check_seats) {
+                try std.testing.expectEqual(backend.event.event_id, context.command.check_seats);
+                try std.testing.expectEqual(3, message.body.object.count());
+                try std.testing.expectEqual(0, message.body.object.get("create_accounts").?.array.items.len);
+                try std.testing.expectEqual(0, message.body.object.get("create_transfers").?.array.items.len);
                 const lookups = message.body.object.get("lookup_accounts").?.array.items;
                 try std.testing.expectEqual(backend.event.classes.len, lookups.len);
+                for (lookups, backend.event.classes) |lookup, class| {
+                    const id = lookup.object.get("id").?.string;
+                    try std.testing.expectEqual(class.tb_account_id, try std.fmt.parseInt(u128, id, 10));
+                    try std.testing.expectEqualStrings(class.tag.slice(), lookup.object.get("alias").?.string);
+                }
             }
         } else {
             try std.testing.expectEqualStrings("completion", output.queue);
@@ -1549,7 +1587,7 @@ test "seat diagnostics retain correlation while suppressing untrusted or grant-b
         const response = try submission.handle_invocation(
             arena,
             try test_support.sqs_event(arena, "seat-correlation", try std.mem.concat(arena, u8, &.{ prefix, case.suffix })),
-            &.{ .events_table = "Events", .native_queue = "native", .batch_size = 10, .completion_queue = "completion" },
+            &.{ .events_table = "Events", .account_lookup_queue = "lookup", .native_queue = "native", .batch_size = 10, .completion_queue = "completion" },
             &backend,
         );
         try std.testing.expectEqualStrings("{\"batchItemFailures\":[]}", response);
@@ -1727,6 +1765,7 @@ test "confirmation schema errors log safe reasons and public codes only after pu
                 .events_table = "Events",
                 .batch_size = 10,
                 .completion_queue = "completion",
+                .account_lookup_queue = "lookup",
                 .native_queue = "native",
                 .logger = observer.logger(),
             }, &backend);
@@ -1790,17 +1829,25 @@ fn run_runtime_test(
     try fixture.run(script, handler);
 }
 
-test "seat completion acknowledges a ten-record batch" {
+test "seat completion acknowledges a batch at the configured maximum" {
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
     const arena = storage.allocator();
     var backend: test_support.Backend = .{ .allocator = arena, .event = try test_support.ready_event(arena) };
-    var records: [10]test_support.SqsRecord = undefined;
+    var records: [sqs_queue.batch_size_max]test_support.SqsRecord = undefined;
     try test_support.batch_records(arena, .completion, &records);
     const input = try test_support.batch_event(arena, &records);
-    const response = try handle_invocation(arena, input, &.{ .batch_size = 10, .operations_table = "Operations", .now = 2 }, &backend);
+    const response = try handle_invocation(arena, input, &.{
+        .batch_size = sqs_queue.batch_size_max,
+        .operations_table = "Operations",
+        .now = 2,
+    }, &backend);
     try std.testing.expectEqualStrings("{\"batchItemFailures\":[]}", response);
-    try backend.expect_effects(.{ .event_reads = 10, .update_attempts = 10, .completed = 10 });
+    try backend.expect_effects(.{
+        .event_reads = records.len,
+        .update_attempts = records.len,
+        .completed = records.len,
+    });
 }
 
 test "seat completion reports all ten retryable records in order" {
@@ -1820,7 +1867,31 @@ test "seat completion reports all ten retryable records in order" {
     try backend.expect_effects(.{ .event_reads = 10, .update_attempts = 10, .operation_reads = 10 });
 }
 
-test "seat completion rejects empty, oversized, and malformed events before effects" {
+test "seat completion reports retryable finalizations before deferred deliveries" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var backend: test_support.Backend = .{
+        .allocator = arena,
+        .event = try test_support.ready_event(arena),
+        .batch_updates = .{ .failures = 1 },
+    };
+    var records: [4]test_support.SqsRecord = undefined;
+    try test_support.batch_records(arena, .completion, &records);
+    records[3].body = "invalid deferred envelope";
+    var observer = logging.TestObserver.init(arena);
+    const response = try handle_invocation(arena, try test_support.batch_event(arena, &records), &.{
+        .batch_size = 2,
+        .operations_table = "Operations",
+        .now = 2,
+        .logger = observer.logger(),
+    }, &backend);
+    try test_support.expect_failures(arena, response, &.{ records[0], records[2], records[3] });
+    try backend.expect_effects(.{ .event_reads = 2, .update_attempts = 2, .operation_reads = 1, .completed = 1 });
+    try std.testing.expectEqual(2, observer.records.items.len);
+}
+
+test "seat completion rejects empty or malformed SQS events before effects" {
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
     const arena = storage.allocator();
@@ -1829,16 +1900,13 @@ test "seat completion rejects empty, oversized, and malformed events before effe
     try test_support.batch_records(arena, .completion, &records);
     const options: Options = .{ .batch_size = 2, .operations_table = "Operations", .now = 2 };
     try std.testing.expectError(error.EmptySQSEvent, handle_invocation(arena, "{\"Records\":[]}", &options, &backend));
-    const oversized = try test_support.batch_event(arena, &records);
-    try std.testing.expectError(error.TooManyRecords, handle_invocation(arena, oversized, &options, &backend));
-    // The valid first record must never run if a later transport record is invalid.
-    records[1].messageId = "";
-    const malformed = try test_support.batch_event(arena, records[0..2]);
+    records[2].messageId = "";
+    const malformed = try test_support.batch_event(arena, &records);
     try std.testing.expectError(error.InvalidSQSEvent, handle_invocation(arena, malformed, &options, &backend));
     try backend.expect_effects(.{});
 }
 
-test "seat completion returns unstarted records without finalization effects" {
+test "seat completion retries deadline-stopped and deferred records without finalization effects" {
     var fixture: test_support.RuntimeFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -1846,7 +1914,7 @@ test "seat completion returns unstarted records without finalization effects" {
     var records: [2]test_support.SqsRecord = undefined;
     try test_support.batch_records(arena, .completion, &records);
     const response = try handle_invocation(arena, try test_support.batch_event(arena, &records), &.{
-        .batch_size = 10,
+        .batch_size = 1,
         .operations_table = "Operations",
         .now = 0,
         .deadline = .{ .io = std.testing.io, .timestamp_ms = 1 },
