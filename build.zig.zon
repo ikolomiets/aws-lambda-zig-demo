@@ -42,8 +42,8 @@
             .hash = "aws_sdk-0.0.1-ApQSL_021gpHQwi3GfVyCihrEPLUd4HwP7VhcrcSIg1j",
         },
         .aws_lambda = .{
-            .url = "git+https://github.com/ikolomiets/aws-lambda-zig?ref=sqs-event-source-mapping-zig-0-17#1ad4902b5a9010612f73cb04f09c7079c830ce80",
-            .hash = "aws_lambda-0.7.0-AMNpeiYpAwDJiPfyufcd7EOquXGftZB4pKVaiobXj2Kc",
+            .url = "git+https://github.com/by-nir/aws-lambda-zig?ref=0.9.0#1c7183bcf3f0a7c3f366f909840197b53a082869",
+            .hash = "aws_lambda-0.9.0-AMNpenuSBAC4f_sZhrrYgITLCEUADYgSgeGUgOomQmxR",
         },
         .zig_paseto = .{
             .url = "git+https://github.com/ikolomiets/zig-paseto?ref=main#0e2bd6a07ded13c4d13c2b3c3a8a93ab3d761684",

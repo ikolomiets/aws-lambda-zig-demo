@@ -195,6 +195,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .root_source_file = b.path("src/sqs_queue.zig"),
         .imports = &.{
+            .{ .name = "aws-lambda", .module = lambda_runtime },
             .{ .name = "aws", .module = lambda_aws },
             .{ .name = "sqs", .module = lambda_sqs },
         },
@@ -228,6 +229,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .root_source_file = b.path("src/sqs_queue.zig"),
         .imports = &.{
+            .{ .name = "aws-lambda", .module = tiger_beetle_processor_runtime },
             .{ .name = "aws", .module = tiger_beetle_processor_aws },
             .{ .name = "sqs", .module = tiger_beetle_processor_sqs },
         },
@@ -626,11 +628,15 @@ pub fn build(b: *std.Build) void {
     });
     host_seat_persistence.addImport("operation", host_operation);
     host_seat_persistence.addImport("operation_persistence", host_operation_persistence);
+    const test_runtime = b.dependency("aws_lambda", .{
+        .target = b.graph.host,
+    }).module("lambda");
     const host_sqs_queue = b.createModule(.{
         .target = b.graph.host,
         .optimize = optimize,
         .root_source_file = b.path("src/sqs_queue.zig"),
         .imports = &.{
+            .{ .name = "aws-lambda", .module = test_runtime },
             .{ .name = "aws", .module = host_aws },
             .{ .name = "sqs", .module = host_sqs },
         },
@@ -647,36 +653,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "opaque_json", .module = opaque_json },
         },
     });
-    const host_lambda_dependency = b.dependency("aws_lambda", .{
-        .target = b.graph.host,
-    });
-    // Zig permits each source file in only one module. Upstream's root tests
-    // also import Tester, so expose both through one test facade. Link the
-    // active sources rather than copying them or assuming a package-cache path.
-    const runtime_test_sources = b.addSystemCommand(&.{
-        "sh",                  "-c",
-        \\set -eu
-        \\runtime_source=$(cd "$1" && pwd -P)
-        \\mkdir -p "$3"
-        \\ln -sfn "$runtime_source" "$3/upstream"
-        \\cp "$2" "$3/root.zig"
-        ,
-        "runtime-test-module",
-    });
-    runtime_test_sources.addDirectoryArg(host_lambda_dependency.path("src"));
-    runtime_test_sources.addFileArg(b.path("tests/runtime_api.zig"));
-    const runtime_test_directory = runtime_test_sources.addOutputDirectoryArg(
-        "runtime-test-module",
-    );
-    runtime_test_sources.has_side_effects = false;
-    const test_runtime = b.createModule(.{
-        .target = b.graph.host,
-        .root_source_file = runtime_test_directory.path(b, "root.zig"),
-    });
-    var runtime_imports = host_lambda_dependency.module("lambda").import_table.iterator();
-    while (runtime_imports.next()) |entry| {
-        test_runtime.addImport(entry.key_ptr.*, entry.value_ptr.*);
-    }
     const host_http = b.createModule(.{
         .target = b.graph.host,
         .root_source_file = b.path("src/http.zig"),
@@ -970,6 +946,39 @@ pub fn build(b: *std.Build) void {
         .root_module = host_sqs_queue,
     });
     const run_sqs_queue_tests = b.addRunArtifact(sqs_queue_tests);
+    const test_sqs = b.step("test-sqs", "Run SQS adapter and delivery invariant tests");
+    test_sqs.dependOn(&run_sqs_queue_tests.step);
+    // Run each assertion in isolation so a bad delivery cannot terminate the test runner.
+    const delivery_probe = b.addExecutable(.{
+        .name = "sqs-delivery-assert",
+        .root_module = b.createModule(.{
+            .target = b.graph.host,
+            .optimize = .Debug,
+            .root_source_file = b.path("tests/sqs_delivery_assert.zig"),
+            .imports = &.{.{ .name = "sqs_queue", .module = host_sqs_queue }},
+        }),
+    });
+    const deferred = comptime prefix: {
+        var records: []const u8 = "{\"Records\":[";
+        for (0..20) |index| {
+            records = records ++ std.fmt.comptimePrint("{{\"messageId\":\"{d}\"}},", .{index});
+        }
+        break :prefix records;
+    };
+    for ([_][]const u8{
+        "{}",
+        "{\"Records\":[]}",
+        "{\"Records\":[{}]}",
+        "{\"Records\":[{\"messageId\":\"\"}]}",
+        deferred ++ "{}]}",
+        deferred ++ "{\"messageId\":\"\"}]}",
+    }) |input| {
+        const probe = b.addRunArtifact(delivery_probe);
+        probe.addArg(input);
+        probe.expectStdErrMatch("reached unreachable code");
+        probe.addCheck(.{ .expect_term = .{ .signal = .ABRT } });
+        test_sqs.dependOn(&probe.step);
+    }
 
     const paseto_test_mod = b.createModule(.{
         .target = b.graph.host,
@@ -1459,7 +1468,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_operation_tests.step);
     test_step.dependOn(&run_ulid_tests.step);
     test_step.dependOn(&run_operation_persistence_tests.step);
-    test_step.dependOn(&run_sqs_queue_tests.step);
+    test_step.dependOn(test_sqs);
     test_step.dependOn(&run_paseto_tests.step);
     test_step.dependOn(cli_test_step);
     test_step.dependOn(&run_persistence_cli_tests.step);

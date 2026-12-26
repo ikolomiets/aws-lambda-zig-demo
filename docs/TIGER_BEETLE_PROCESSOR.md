@@ -264,8 +264,11 @@ sends stay acknowledged. The final consumer processes records in delivery order 
 which defaults to one. Each record is finalized independently with a conditional completion
 write. A transient failure retries that message and processing continues with later records.
 
-Both handlers validate the full SQS event before applying effects, including the message IDs
-needed to retry deferred records. Each handler takes up to the first `SQS_BATCH_SIZE` records
+The Lambda runtime parses the entire SQS delivery before native work, publication or
+persistence. A parse error, including a malformed or overflowing system timestamp,
+fails the invocation. The shared adapter asserts that the batch and every message ID
+are nonempty, including IDs needed for deferred retries. Violations abort the process
+in Debug and ReleaseSafe. Each handler takes up to the first `SQS_BATCH_SIZE` records
 in delivery order, then decodes their bodies. Rejected Processor Messages still occupy a
 place in that portion. Records beyond the limit are deferred before body decoding. The
 partial response lists ordinary retries and deferred records by original SQS message ID in
@@ -318,7 +321,7 @@ The executor emits two CloudWatch metrics in the `AwsLambdaZigDemo/Operations`
 namespace with unit `Count` and the dimensions `StackName` and
 `Component=tigerbeetle_executor`.
 
-- `SqsBatchMessages` counts all delivered SQS records after transport validation and
+- `SqsBatchMessages` counts all delivered SQS records after parsing and
   before decoding Processor Messages. It includes deferred records, invalid Processor
   Messages, and redeliveries.
 - `NativeBatchEvents` counts the input events in each attempted Native Request.

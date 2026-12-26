@@ -1,4 +1,5 @@
 const std = @import("std");
+const lambda = @import("aws-lambda");
 const aws = @import("aws");
 const sqs = @import("sqs");
 const logging = @import("outcome_log");
@@ -38,6 +39,31 @@ pub const Attribute = struct {
     key: []const u8,
     value: []const u8,
 };
+
+/// Check every ID before effects, including those needed only for deferred retries.
+/// Records borrow the input and invocation arena.
+pub fn parse_event(arena: Allocator, input: []const u8) ![]const lambda.sqs.Message {
+    const event = try lambda.sqs.parseEvent(arena, input);
+    std.debug.assert(event.records.len > 0);
+    for (event.records) |*record| {
+        std.debug.assert(record.id.len > 0);
+    }
+    return event.records;
+}
+
+/// Number attributes also use the string union variant. Only String carries timing.
+pub fn string_attribute(record: *const lambda.sqs.Message, key: []const u8) ?[]const u8 {
+    for (record.attributes) |*attribute| {
+        if (!std.mem.eql(u8, attribute.name, key)) continue;
+        const base = std.mem.sliceTo(attribute.data_type, '.');
+        if (!std.mem.eql(u8, base, "String")) return null;
+        return switch (attribute.value) {
+            .string => |value| value,
+            .binary => null,
+        };
+    }
+    return null;
+}
 
 /// Owns the reusable SQS client used to send to validated queue URLs.
 pub const Sender = struct {
@@ -352,6 +378,39 @@ const test_queue_url = "https://sqs.example.invalid/tigerbeetle";
 const test_completion_queue_url = "https://sqs.example.invalid/completions";
 const tigerbeetle_queue_url_environment_variable = "TigerBeetleQueue";
 const completion_queue_url_environment_variable = "COMPLETION_QUEUE_URL";
+
+test "SQS delivery accepts missing transport metadata and defaults a missing body" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const records = try parse_event(storage.allocator(),
+        \\{"Records":[{"messageId":"first","body":"work"},{"messageId":"second"}]}
+    );
+    try std.testing.expectEqual(2, records.len);
+    try std.testing.expectEqualStrings("work", records[0].body);
+    try std.testing.expectEqualStrings("", records[1].body);
+    try std.testing.expectEqual(0, records[1].sent_ms);
+}
+
+test "SQS timing reads typed system time and only string message attributes" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const records = try parse_event(storage.allocator(),
+        \\{"Records":[{"messageId":"id","attributes":{"SentTimestamp":"1234"},
+        \\"messageAttributes":{
+        \\"origin":{"dataType":"String.ms","stringValue":"123","binaryValue":null},
+        \\"count":{"dataType":"Number","stringValue":"456","stringListValues":[]},
+        \\"data":{"dataType":"Binary","binaryValue":"YQ==","binaryListValues":[]},
+        \\"unknown":{"dataType":"Unknown","stringValue":"789"},
+        \\"mixed":{"dataType":"String","binaryValue":"YQ=="}
+        \\}}]}
+    );
+    const record = &records[0];
+    try std.testing.expectEqual(1234, record.sent_ms);
+    try std.testing.expectEqualStrings("123", string_attribute(record, "origin").?);
+    for ([_][]const u8{ "count", "data", "unknown", "mixed", "absent" }) |key| {
+        try std.testing.expectEqual(null, string_attribute(record, key));
+    }
+}
 
 test "sender initialization does not require a fixed queue URL" {
     var config: aws.Config = undefined;

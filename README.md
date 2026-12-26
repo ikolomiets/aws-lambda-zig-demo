@@ -86,10 +86,18 @@ The AWS SDK is pinned to
 [`ikolomiets/aws-sdk-zig` revision `5b61c4a8`](https://github.com/ikolomiets/aws-sdk-zig/commit/5b61c4a8fdc6d2399383f1d6570a2c6e3ddde742)
 on `agent/http-transport-failure-diagnostics`. The SDK supports Zig 0.17.0,
 modeled AWS JSON error parsing, and diagnostics for buffered HTTP transport failures.
-The Lambda runtime is pinned to
-[`ikolomiets/aws-lambda-zig` revision `1ad4902b`](https://github.com/ikolomiets/aws-lambda-zig/commit/1ad4902b5a9010612f73cb04f09c7079c830ce80)
-on `sqs-event-source-mapping-zig-0-17`.
-Local runtime forks must also support the selected Zig 0.17.x compiler. The standalone
+
+The Lambda runtime is pinned to upstream
+[`by-nir/aws-lambda-zig` 0.9.0, revision `1c7183bc`](https://github.com/by-nir/aws-lambda-zig/commit/1c7183bcf3f0a7c3f366f909840197b53a082869).
+All four SQS processors use the runtime to parse deliveries and encode partial
+batch responses. The [SQS adapter](src/sqs_queue.zig) asserts a nonempty batch
+and a nonempty ID for every record, including deferred records. Parse errors
+such as an overflowing `SentTimestamp` fail the invocation before processing.
+Each processor decides which messages to retry.
+Local runtime overrides need Zig 0.17.x compatibility and the 0.9.0 SQS API.
+Host tests also use `lambda.testing.Tester`.
+
+The standalone
 [hostname scheduling reproducer](docs/ZIG_0_16_HOSTNAME_CONNECT_STALL.md#standalone-deterministic-reproducer)
 checks the low-worker scheduling defect addressed by the processor's library
 override; see its current results and workaround prerequisites.
@@ -955,7 +963,7 @@ Formatting remains separate from the Zig `check` target; `./check.sh` includes i
 Run the gate separately before deployment. Both deployment modes, including dry
 runs, build and validate packages; full deployment also validates the SAM template.
 
-When developing against a Zig 0.17-compatible sibling checkout of `aws-lambda-zig`, keep
+When developing against a compatible sibling checkout of `aws-lambda-zig`, keep
 `build.zig.zon` pinned and override the dependency at build time:
 
 ```sh

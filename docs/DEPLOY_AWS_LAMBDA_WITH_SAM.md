@@ -1647,8 +1647,9 @@ copy-ready peer configuration before the Operation API route checks.
 
 With the public key and GitHub deployment settings exported, use
 `./deploy.sh --dry-run --use-local-libs` to build with Zig 0.17-compatible
-local dependency checkouts. The `aws_lambda` checkout defaults
-to `../aws-lambda-zig`; override it with `LOCAL_AWS_LAMBDA_ROOT` when needed.
+local dependency checkouts. The `aws_lambda` checkout must support the
+0.9.0 SQS API. Set `LOCAL_AWS_LAMBDA_ROOT` to override the default
+checkout at `../aws-lambda-zig`.
 
 Both deployment modes run `zig build package` with their selected local and
 global caches and any `--use-local-libs` package forks. They validate deployment
@@ -1957,9 +1958,9 @@ code that accepts up to ten, update the code before using `--sam` to set a large
 size. To supply an explicit batch size, use a
 [full SAM deployment's parameter overrides](#6-deploy-with-sam-guided-mode).
 During a CloudFormation update, an event source mapping can temporarily deliver
-more records than the function's current `SQS_BATCH_SIZE`. The function validates
-the full SQS event and processes up to its current limit in delivery order. It
-reports the deferred records by SQS message ID alongside any ordinary retries in
+more records than the function's current `SQS_BATCH_SIZE`. The runtime parses
+the full delivery and the function processes up to its current limit in delivery
+order. It reports deferred records by SQS message ID alongside ordinary retries in
 `batchItemFailures`. Successful records remain acknowledged while the deferred
 records use the queue's existing redelivery policy.
 

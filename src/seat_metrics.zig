@@ -91,8 +91,8 @@ fn count(comptime dimensions: []const []const []const u8, comptime name: []const
     return metrics.count(namespace, dimensions, name);
 }
 
-pub fn read_origin(attributes: anytype) ?i64 {
-    const value = metrics.timestamp_attribute(attributes, origin_attribute) orelse return null;
+pub fn read_origin(input: ?[]const u8) ?i64 {
+    const value = metrics.timestamp_text(input) orelse return null;
     return std.fmt.parseInt(i64, value, 10) catch unreachable;
 }
 

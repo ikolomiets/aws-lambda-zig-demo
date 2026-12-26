@@ -167,12 +167,14 @@ seats in successful reserve Results during the selected period. Confirmations
 are counted as Results. Replays and authoritative winner readbacks are reported
 as `winner_observed` in the shared processing metrics.
 
-Seat Submission reads SQS `SentTimestamp` and carries it in the optional
-`seat_origin_sent_ms` message attribute on local completions and native work.
-TigerBeetle Execution relays the configured attribute on native completions.
+Seat Submission formats a positive SQS `SentTimestamp` from the runtime's `sent_ms`
+as decimal text in the `seat_origin_sent_ms` String attribute on local completions
+and native work. Missing, zero and negative values omit the attribute.
+TigerBeetle Execution relays valid timing text on native completions.
 When Seat Completion observes a successful new write, it measures milliseconds
-from that delivery's first enqueue. Missing, malformed, and future timestamps
-increment the missing-timing count. Processing and acknowledgment proceed
+from that delivery's first enqueue. Missing, malformed or future custom origin
+values increment the missing-timing count. Only String attributes, including
+custom String types, supply timing. Processing and acknowledgment proceed
 independently of metric delivery. See the [dashboard and triage guide](DEPLOY_AWS_LAMBDA_WITH_SAM.md#monitor-operations).
 
 ## Rejection workflow
@@ -260,9 +262,12 @@ remain retryable. Identity or stored-state inconsistencies are diagnosed.
 Each seat processor takes at most its
 [configured batch size](DEPLOY_AWS_LAMBDA_WITH_SAM.md#sqs-queue-settings-and-retention)
 in SQS records from the start of each delivery. Both batch sizes default to ten.
-The processors validate the full SQS event and its message IDs before applying
-effects. The limit applies before body decoding, so rejected records still occupy
-a place and the tail is deferred. Within the limit, the processor handles records
+The Lambda runtime parses the entire delivery before effects. Invalid JSON,
+a wrong event source or a malformed or overflowing system `SentTimestamp` fails
+the invocation, even for a deferred record. The shared adapter asserts a nonempty
+batch and nonempty message IDs throughout the delivery. Violations terminate the
+process in Debug and ReleaseSafe. The limit applies before body decoding, so
+rejected records still occupy a place and the tail is deferred. Within the limit, the processor handles records
 in delivery order and continues after individual failures. Each started record has
 its own scratch space, diagnostics, metrics and origin timestamp. The invocation
 reuses AWS clients and the warm ready-Event cache. With one second or less remaining

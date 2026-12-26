@@ -121,8 +121,10 @@ deployment checks below have additional prerequisites and distinct evidence scop
 | `zig build build-ledger-counter test-ledger-counter test-ledger-counter-cli` | Host counter build and deterministic global allocation/tooling tests |
 | `zig build build-seat-processors` | Compile host seat invocation adapters without live services or Lambda packaging |
 | `zig build test-seat-processors` | Composed seat submission and completion tests with mocked external effects |
+| `zig build test-sqs` | SQS adapter tests and subprocess checks for empty deliveries and missing or empty IDs, including deferred records |
 | `zig build test-seat-metrics` | Seat Reservation business metric series and command label tests |
 | `zig build test-tigerbeetle-processor` | Processor parsing and invocation tests |
+| `zig build test-tigerbeetle-completion-processor` | Completion parsing, persistence and partial retries |
 | `zig build test-tigerbeetle-wrapper` | Offline wrapper tests |
 | `zig build test-tigerbeetle-c-abi` | Native C ABI lifecycle smoke test on ARM64 macOS or glibc Linux. Also runs in the aggregate offline suite. |
 | `zig build test-tigerbeetle-c-abi-linux test-tigerbeetle-wrapper-linux` | Compile ARM64 glibc Linux ABI and wrapper tests; does not execute them |
@@ -405,10 +407,9 @@ resource initialization is bypassed; these tests establish no live AWS or
 TigerBeetle behavior. The socket-free seat processor tests retain their existing
 coverage under `test-seat-processors` and the ordinary `test` target.
 
-Host test wiring uses `sh`, `ln`, and `cp` to place a test facade beside a symlink
-to the active `aws_lambda` source directory. It uses the same
-resolved dependency, including `--fork` overrides, without copying upstream
-sources. The seven runtime test variants enable only cases prefixed
+Host tests use the public `lambda.testing.Tester` from the resolved
+`aws_lambda` module, including any `--fork` override.
+The seven runtime test variants enable only cases prefixed
 `runtime integration:` and support multiple threads for the fake server.
 Ordinary tests disable these cases, and production threading settings are
 unchanged. Restricted environments need loopback socket permission for this

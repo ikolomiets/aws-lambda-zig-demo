@@ -1,7 +1,7 @@
 //! Test-owned observations survive the runtime's invocation arena resets.
 const std = @import("std");
 const lambda = @import("aws-lambda");
-pub const Tester = lambda.Tester;
+pub const Tester = lambda.testing.Tester;
 
 /// Own the fake Runtime API and observations independently of invocation arenas.
 /// Keep the fixture in place after init(), since Tester holds pointers to itself.
@@ -37,7 +37,7 @@ pub const Fixture = struct {
     }
 };
 
-/// Build one SQS delivery using the real event parser's required fields.
+/// Build a single-record SQS delivery with the usual queue metadata.
 pub fn sqs_event(
     allocator: std.mem.Allocator,
     message_id: []const u8,

@@ -38,9 +38,13 @@ cap. Serializer checks include escaping; SQS request and Lambda event wrapping h
 transport costs. TigerBeetle admits at most 64 commands. The complete persisted Result keeps its
 98,304-byte bound; executor admission reserves room for the wrapper the final processor adds.
 
-All four SQS processors validate the full transport event before effects, including the
-message IDs needed for deferred retries. The processing limit counts delivered records
-in order before their bodies are decoded. Records beyond the limit are deferred.
+All four processors delegate SQS parsing and partial response encoding to the Lambda runtime.
+The adapter asserts a nonempty delivery and nonempty message IDs before effects, including
+IDs needed for deferred retries. A transport parse error fails the invocation. An assertion
+failure terminates the process in Debug and ReleaseSafe builds.
+Each processor decides which messages to acknowledge based on native batching,
+publication, deadlines and persistence readback. The processing limit counts
+delivered records in order before body decoding. Records beyond the limit are deferred.
 The partial response combines ordinary retries and deferred records by original SQS
 message ID in delivery order.
 

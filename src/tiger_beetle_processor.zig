@@ -398,29 +398,21 @@ fn handle_invocation_observed(
     std.debug.assert(batch_size >= batch_size_min);
     std.debug.assert(batch_size <= batch_size_max);
     var invocation = logging.Context.init(logger, component);
-    const sqs_event = lambda.sqs.parseEvent(allocator, event) catch |err| {
+    const delivery = sqs_queue.parse_event(allocator, event) catch |err| {
         invocation.finish(.ERROR, "event_parse", "retry", @errorName(err));
         invocation.emit();
         return err;
     };
-    defer sqs_event.deinit(allocator);
-    const record_count = @min(sqs_event.records.len, batch_size);
-    const records = sqs_event.records[0..record_count];
-    for (sqs_event.records[record_count..]) |record| {
-        if (record.message_id.len == 0) {
-            invocation.finish(.ERROR, "event_parse", "retry", "InvalidInput");
-            invocation.emit();
-            return error.InvalidInput;
-        }
-    }
-    logger.metrics.sqs_batch(component, sqs_event.records.len);
+    const record_count = @min(delivery.len, batch_size);
+    const records = delivery[0..record_count];
+    logger.metrics.sqs_batch(component, delivery.len);
     const observations = try allocator.alloc(RecordObservation, record_count);
     defer allocator.free(observations);
-    for (records, observations) |record, *observation| {
+    for (records, observations) |*record, *observation| {
         observation.* = .{ .trace = logging.Context.init(logger, component) };
-        observation.trace.record.sqs_message_id = record.message_id;
+        observation.trace.record.sqs_message_id = record.id;
         if (publisher.origin_timestamp_attribute) |key| {
-            if (logging.metrics.timestamp_attribute(record.message_attributes, key)) |value| {
+            if (logging.metrics.timestamp_text(sqs_queue.string_attribute(record, key))) |value| {
                 observation.attribute = .{ .key = key, .value = value };
             }
         }
@@ -434,18 +426,18 @@ fn handle_invocation_observed(
     defer allocator.free(queued_operations);
     const queued_record_indexes = try allocator.alloc(usize, record_count);
     defer allocator.free(queued_record_indexes);
-    const retry_records = try allocator.alloc(bool, sqs_event.records.len);
+    const retry_records = try allocator.alloc(bool, delivery.len);
     defer allocator.free(retry_records);
     @memset(retry_records[0..record_count], false);
     @memset(retry_records[record_count..], true);
-    const failures = try allocator.alloc(lambda.sqs.BatchItemFailure, sqs_event.records.len);
+    const failures = try allocator.alloc([]const u8, delivery.len);
     defer allocator.free(failures);
     const result_buffer = try allocator.create([operation.result_size_max]u8);
     defer allocator.destroy(result_buffer);
     const completion_buffer = try allocator.alloc(u8, completion_buffer_size);
     defer allocator.free(completion_buffer);
     var queued_count: usize = 0;
-    for (records, 0..) |record, record_index| {
+    for (records, 0..) |*record, record_index| {
         const trace = &observations[record_index].trace;
         switch (parse_record_observed(allocator, record.body, trace)) {
             .acknowledged => {},
@@ -459,7 +451,7 @@ fn handle_invocation_observed(
         }
     }
     try execute_and_publish(allocator, queued_operations[0..queued_count], queued_record_indexes[0..queued_count], retry_records, result_buffer, completion_buffer, execution, publisher, observations, &logger.metrics);
-    return encodeFailureResponse(allocator, sqs_event.records, retry_records, failures) catch |err| {
+    return encodeFailureResponse(allocator, delivery, retry_records, failures) catch |err| {
         for (observations) |*observation| observation.trace.finish(.ERROR, "response_encode", "retry", @errorName(err));
         return err;
     };
@@ -624,23 +616,21 @@ fn publish_results_observed(
 
 fn encodeFailureResponse(
     allocator: Allocator,
-    records: []const lambda.sqs.Record,
+    records: []const lambda.sqs.Message,
     retry_records: []const bool,
-    failures: []lambda.sqs.BatchItemFailure,
+    failures: [][]const u8,
 ) ![]const u8 {
     std.debug.assert(records.len == retry_records.len);
     std.debug.assert(records.len == failures.len);
     var failure_count: usize = 0;
-    for (records, 0..) |record, record_index| {
+    for (records, 0..) |*record, record_index| {
         if (retry_records[record_index]) {
-            failures[failure_count] = .{ .item_identifier = record.message_id };
+            failures[failure_count] = record.id;
             failure_count += 1;
         }
     }
     std.debug.assert(failure_count <= records.len);
-    return lambda.sqs.encodeResponse(allocator, .{
-        .batch_item_failures = failures[0..failure_count],
-    });
+    return lambda.sqs.encodeResponse(allocator, failures[0..failure_count]);
 }
 
 fn parseRecord(
@@ -1184,10 +1174,10 @@ test "malformed SQS events are rejected before native work or publication" {
     var metrics: logging.metrics.TestObserver = .{ .arena = arena.allocator() };
     const logger: logging.Logger = .{ .metrics = metrics.sink() };
     try std.testing.expectError(
-        error.InvalidInput,
+        error.UnexpectedEndOfInput,
         handle_invocation_observed(
             arena.allocator(),
-            "{}",
+            "{",
             ExecutionAdapter.init(&fake),
             CompletionPublisher.init(&publisher),
             batch_size_max,
@@ -1215,26 +1205,21 @@ test "malformed SQS events are rejected before native work or publication" {
     const storage = arena.allocator();
     const message = try test_body_message(storage, 1, execution_body);
     const delivery = try testEvent(storage, &@as([batch_size_min + 1][]const u8, @splat(message)));
-    for ([_][2][]const u8{
-        .{ std.fmt.comptimePrint("\"message-{d}\"", .{batch_size_min}), "\"\"" },
-        .{ std.fmt.comptimePrint("\"receiptHandle\":\"receipt-{d}\"", .{batch_size_min}), "\"receiptHandle\":null" },
-    }) |replacement| {
-        const malformed = try std.mem.replaceOwned(
-            u8,
-            storage,
-            delivery,
-            replacement[0],
-            replacement[1],
-        );
-        try std.testing.expectError(error.InvalidInput, handle_invocation_observed(
-            storage,
-            malformed,
-            ExecutionAdapter.init(&fake),
-            CompletionPublisher.init(&publisher),
-            batch_size_min,
-            logger,
-        ));
-    }
+    const attributes = "\"attributes\":{}";
+    const last = std.mem.findLast(u8, delivery, attributes).?;
+    const malformed = try std.mem.concat(storage, u8, &.{
+        delivery[0..last],
+        "\"attributes\":{\"SentTimestamp\":\"9223372036854775808\"}",
+        delivery[last + attributes.len ..],
+    });
+    try std.testing.expectError(error.Overflow, handle_invocation_observed(
+        storage,
+        malformed,
+        ExecutionAdapter.init(&fake),
+        CompletionPublisher.init(&publisher),
+        batch_size_min,
+        logger,
+    ));
     try std.testing.expectEqual(0, metrics.records.items.len);
     try std.testing.expectEqual(0, fake.trace_count);
     try std.testing.expectEqual(0, publisher.send_count);
@@ -4390,10 +4375,11 @@ test "escaped maximum Processor Message survives SQS request and maximum Lambda 
     const event = try testEvent(allocator, &(@as([batch_size_max][]const u8, @splat(message))));
     try std.testing.expect(event.len > batch_size_max * message.len);
     try std.testing.expect(event.len < 6 * 1024 * 1024);
-    const parsed = try lambda.sqs.parseEvent(allocator, event);
-    defer parsed.deinit(allocator);
-    try std.testing.expectEqual(batch_size_max, parsed.records.len);
-    for (parsed.records) |record| {
+    const records = try sqs_queue.parse_event(allocator, event);
+    try std.testing.expectEqual(batch_size_max, records.len);
+    for (records, 0..) |*record, index| {
+        const expected_id = try std.fmt.allocPrint(allocator, "message-{d}", .{index});
+        try std.testing.expectEqualStrings(expected_id, record.id);
         try std.testing.expectEqualStrings(message, record.body);
         const decoded = try processor_message.decode(allocator, record.body);
         try std.testing.expectEqualStrings(&@as([64]u8, @splat('\x00')), decoded.tenant);

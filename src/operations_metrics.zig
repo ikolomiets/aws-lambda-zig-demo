@@ -226,21 +226,11 @@ pub const TestObserver = struct {
 };
 
 /// Return a positive decimal millisecond timestamp in canonical form, borrowed from the event.
-pub fn timestamp_text(value: []const u8) ?[]const u8 {
+pub fn timestamp_text(input: ?[]const u8) ?[]const u8 {
+    const value = input orelse return null;
     if (value.len == 0 or value.len > 19) return null;
     for (value) |byte| if (!std.ascii.isDigit(byte)) return null;
     const timestamp_ms = std.fmt.parseInt(i64, value, 10) catch return null;
     if (timestamp_ms == 0) return null;
     return std.mem.trimStart(u8, value, "0");
-}
-
-pub fn timestamp_attribute(attributes: anytype, key: []const u8) ?[]const u8 {
-    for (attributes) |attribute| {
-        if (!std.mem.eql(u8, attribute.name, key)) continue;
-        return switch (attribute.value) {
-            .string => |value| timestamp_text(value),
-            else => null,
-        };
-    }
-    return null;
 }

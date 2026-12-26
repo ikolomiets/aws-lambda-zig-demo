@@ -222,17 +222,18 @@ pub fn handle_invocation(
 
 fn handle_record(
     arena: Allocator,
-    record: *const lambda.sqs.Record,
+    record: *const lambda.sqs.Message,
     options: *const Options,
     trace: *logging.Context,
     backend: anytype,
 ) !void {
-    const origin_ms = seat_metrics.read_origin(record.message_attributes);
+    const origin = sqs_queue.string_attribute(record, seat_metrics.origin_attribute);
+    const origin_ms = seat_metrics.read_origin(origin);
     if (comptime @TypeOf(backend) == *Runtime) {
         var effects: RuntimeEffects = .{ .resources = backend, .trace = trace };
-        return process_record(arena, record.message_id, record.body, origin_ms, options, trace, &effects);
+        return process_record(arena, record.id, record.body, origin_ms, options, trace, &effects);
     }
-    return process_record(arena, record.message_id, record.body, origin_ms, options, trace, backend);
+    return process_record(arena, record.id, record.body, origin_ms, options, trace, backend);
 }
 
 fn process_record(
@@ -1891,7 +1892,7 @@ test "seat completion reports retryable finalizations before deferred deliveries
     try std.testing.expectEqual(2, observer.records.items.len);
 }
 
-test "seat completion rejects empty or malformed SQS events before effects" {
+test "seat completion rejects malformed SQS deliveries before effects" {
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
     const arena = storage.allocator();
@@ -1899,10 +1900,21 @@ test "seat completion rejects empty or malformed SQS events before effects" {
     var records: [3]test_support.SqsRecord = undefined;
     try test_support.batch_records(arena, .completion, &records);
     const options: Options = .{ .batch_size = 2, .operations_table = "Operations", .now = 2 };
-    try std.testing.expectError(error.EmptySQSEvent, handle_invocation(arena, "{\"Records\":[]}", &options, &backend));
-    records[2].messageId = "";
-    const malformed = try test_support.batch_event(arena, &records);
-    try std.testing.expectError(error.InvalidSQSEvent, handle_invocation(arena, malformed, &options, &backend));
+    try std.testing.expectError(
+        error.UnexpectedEndOfInput,
+        handle_invocation(arena, "{", &options, &backend),
+    );
+    records[2].eventSource = "aws:sns";
+    try std.testing.expectError(
+        error.UnexpectedEventSource,
+        handle_invocation(arena, try test_support.batch_event(arena, &records), &options, &backend),
+    );
+    records[2].eventSource = "aws:sqs";
+    records[2].attributes.SentTimestamp = "9223372036854775808";
+    try std.testing.expectError(
+        error.Overflow,
+        handle_invocation(arena, try test_support.batch_event(arena, &records), &options, &backend),
+    );
     try backend.expect_effects(.{});
 }
 

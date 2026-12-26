@@ -286,25 +286,24 @@ pub fn handle_batch(
     std.debug.assert(options.batch_size > 0);
     std.debug.assert(options.batch_size <= sqs_queue.batch_size_max);
     var invocation = logging.Context.init(options.logger, batch_component);
-    const event = parse_event(arena, input) catch |err| {
+    const records = sqs_queue.parse_event(arena, input) catch |err| {
         invocation.finish(.ERROR, "event_parse", "retry", @errorName(err));
         invocation.emit();
         return err;
     };
-    defer event.deinit(arena);
-    const record_count = @min(event.records.len, options.batch_size);
-    const failures = try arena.alloc(lambda.sqs.BatchItemFailure, event.records.len);
+    const record_count = @min(records.len, options.batch_size);
+    const failures = try arena.alloc([]const u8, records.len);
     defer arena.free(failures);
     var failure_count: usize = 0;
     var deadline_reached = false;
-    for (event.records[0..record_count]) |*record| {
+    for (records[0..record_count]) |*record| {
         if (!deadline_reached) {
             if (options.deadline) |deadline| deadline_reached = deadline.reached();
         }
         var scratch = std.heap.ArenaAllocator.init(options.scratch_allocator orelse arena);
         defer scratch.deinit();
         var trace = logging.Context.init(options.logger, batch_component);
-        trace.record.sqs_message_id = record.message_id;
+        trace.record.sqs_message_id = record.id;
         const result: anyerror!void = if (deadline_reached) retry: {
             trace.record.stage = "batch_deadline";
             break :retry error.BatchDeadline;
@@ -312,21 +311,22 @@ pub fn handle_batch(
         result catch |err| {
             trace.finish(.ERROR, trace.record.stage, "retry", @errorName(err));
             std.debug.assert(failure_count < failures.len);
-            failures[failure_count] = .{ .item_identifier = record.message_id };
+            failures[failure_count] = record.id;
             failure_count += 1;
         };
         trace.emit();
         trace.emit_record_outcome();
     }
     std.debug.assert(failure_count <= record_count);
-    for (event.records[record_count..]) |record| {
-        failures[failure_count] = .{ .item_identifier = record.message_id };
+    for (records[record_count..]) |*record| {
+        failures[failure_count] = record.id;
         failure_count += 1;
     }
     std.debug.assert(failure_count <= failures.len);
-    return lambda.sqs.encodeResponse(options.response_allocator orelse arena, .{
-        .batch_item_failures = failures[0..failure_count],
-    }) catch |err| {
+    return lambda.sqs.encodeResponse(
+        options.response_allocator orelse arena,
+        failures[0..failure_count],
+    ) catch |err| {
         invocation.finish(.ERROR, "response_encode", "retry", @errorName(err));
         invocation.emit();
         return err;
@@ -335,39 +335,29 @@ pub fn handle_batch(
 
 fn handle_record(
     arena: Allocator,
-    record: *const lambda.sqs.Record,
+    record: *const lambda.sqs.Message,
     options: *const Options,
     trace: *logging.Context,
     backend: anytype,
 ) !void {
     if (comptime @TypeOf(backend) != *Runtime) {
-        return process_record(arena, record.message_id, record.body, options, trace, backend);
+        return process_record(arena, record.id, record.body, options, trace, backend);
     }
-    const origin: ?sqs_queue.Attribute = origin: {
-        for (record.attributes) |attribute| {
-            if (!std.mem.eql(u8, attribute.key, "SentTimestamp")) continue;
-            const value = logging.metrics.timestamp_text(attribute.value) orelse break;
-            break :origin .{ .key = seat_metrics.origin_attribute, .value = value };
+    var timestamp: [std.fmt.count("{d}", .{std.math.maxInt(i64)})]u8 = undefined;
+    const origin: ?sqs_queue.Attribute = if (record.sent_ms > 0)
+        .{
+            .key = seat_metrics.origin_attribute,
+            .value = std.fmt.bufPrint(&timestamp, "{d}", .{record.sent_ms}) catch unreachable,
         }
-        break :origin null;
-    };
+    else
+        null;
     var effects: RuntimeEffects = .{
         .resources = backend,
         .trace = trace,
         .origin = origin,
         .deadline = options.deadline,
     };
-    return process_record(arena, record.message_id, record.body, options, trace, &effects);
-}
-
-fn parse_event(arena: Allocator, input: []const u8) !lambda.sqs.Event {
-    const event = try lambda.sqs.parseEvent(arena, input);
-    errdefer event.deinit(arena);
-    if (event.records.len == 0) return error.EmptySQSEvent;
-    for (event.records) |record| {
-        if (record.message_id.len == 0) return error.InvalidSQSEvent;
-    }
-    return event;
+    return process_record(arena, record.id, record.body, options, trace, &effects);
 }
 
 fn process_record(
@@ -1116,7 +1106,7 @@ test "seat submission defers a delivery beyond the compiled batch limit" {
     try std.testing.expectEqual(2, observer.records.items.len);
 }
 
-test "seat submission rejects empty or malformed SQS events before effects" {
+test "seat submission rejects malformed SQS deliveries before effects" {
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
     const arena = storage.allocator();
@@ -1130,10 +1120,21 @@ test "seat submission rejects empty or malformed SQS events before effects" {
         .account_lookup_queue = "lookup",
         .native_queue = "native",
     };
-    try std.testing.expectError(error.EmptySQSEvent, handle_invocation(arena, "{\"Records\":[]}", &options, &backend));
-    records[2].messageId = "";
-    const malformed = try test_support.batch_event(arena, &records);
-    try std.testing.expectError(error.InvalidSQSEvent, handle_invocation(arena, malformed, &options, &backend));
+    try std.testing.expectError(
+        error.UnexpectedEndOfInput,
+        handle_invocation(arena, "{", &options, &backend),
+    );
+    records[2].eventSource = "aws:sns";
+    try std.testing.expectError(
+        error.UnexpectedEventSource,
+        handle_invocation(arena, try test_support.batch_event(arena, &records), &options, &backend),
+    );
+    records[2].eventSource = "aws:sqs";
+    records[2].attributes.SentTimestamp = "malformed";
+    try std.testing.expectError(
+        error.InvalidCharacter,
+        handle_invocation(arena, try test_support.batch_event(arena, &records), &options, &backend),
+    );
     try backend.expect_effects(.{});
 }
 
@@ -1304,7 +1305,7 @@ fn expect_sqs_publish_recovery(fault: PublishFault) !void {
     );
     const records: [3]test_support.SqsRecord = .{
         .{ .messageId = "service", .body = message, .attributes = .{ .SentTimestamp = "1700000000000" } },
-        .{ .messageId = "transport", .body = message, .attributes = .{ .SentTimestamp = "malformed" } },
+        .{ .messageId = "transport", .body = message },
         .{ .messageId = "recovery", .body = message, .attributes = .{ .SentTimestamp = "1700000002000" } },
     };
     const event = try test_support.batch_event(arena, &records);

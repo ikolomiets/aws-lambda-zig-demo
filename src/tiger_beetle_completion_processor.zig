@@ -246,34 +246,20 @@ fn handle_invocation_observed(
     std.debug.assert(batch_size <= sqs_queue.batch_size_max);
     var trace = logging.Context.init(logger, component);
     trace.record.stage = "event_parse";
-    const sqs_event = lambda.sqs.parseEvent(allocator, event) catch |err| {
+    const records = sqs_queue.parse_event(allocator, event) catch |err| {
         trace.finish(.ERROR, "event_parse", "retry", @errorName(err));
         trace.emit();
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return error.MalformedSQSEvent;
     };
-    defer sqs_event.deinit(allocator);
-    if (sqs_event.records.len == 0) {
-        trace.finish(.ERROR, "event_parse", "retry", "EmptySQSEvent");
-        trace.emit();
-        return error.EmptySQSEvent;
-    }
-    const record_count = @min(sqs_event.records.len, batch_size);
-    const deferred = sqs_event.records[record_count..];
-    for (deferred) |record| {
-        if (record.message_id.len == 0) {
-            trace.finish(.ERROR, "event_parse", "retry", "InvalidInput");
-            trace.emit();
-            return error.MalformedSQSEvent;
-        }
-    }
+    const record_count = @min(records.len, batch_size);
 
-    const failures = try allocator.alloc(lambda.sqs.BatchItemFailure, sqs_event.records.len);
+    const failures = try allocator.alloc([]const u8, records.len);
     defer allocator.free(failures);
     var failure_count: usize = 0;
-    for (sqs_event.records[0..record_count]) |*record| {
+    for (records[0..record_count]) |*record| {
         var record_trace = logging.Context.init(logger, component);
-        record_trace.record.sqs_message_id = record.message_id;
+        record_trace.record.sqs_message_id = record.id;
         const outcome = process_record_observed(
             allocator,
             record.body,
@@ -283,21 +269,19 @@ fn handle_invocation_observed(
         );
         if (outcome == .retry) {
             std.debug.assert(failure_count < failures.len);
-            failures[failure_count] = .{ .item_identifier = record.message_id };
+            failures[failure_count] = record.id;
             failure_count += 1;
         }
         record_trace.emit();
         record_trace.emit_record_outcome();
     }
     std.debug.assert(failure_count <= record_count);
-    for (deferred) |record| {
-        failures[failure_count] = .{ .item_identifier = record.message_id };
+    for (records[record_count..]) |*record| {
+        failures[failure_count] = record.id;
         failure_count += 1;
     }
     std.debug.assert(failure_count <= failures.len);
-    return lambda.sqs.encodeResponse(allocator, .{
-        .batch_item_failures = failures[0..failure_count],
-    }) catch |err| {
+    return lambda.sqs.encodeResponse(allocator, failures[0..failure_count]) catch |err| {
         trace.finish(.ERROR, "response_encode", "retry", @errorName(err));
         trace.emit();
         return err;
@@ -595,23 +579,27 @@ test "valid identity with invalid native body persists diagnostic and decode all
     try std.testing.expectEqual(@as(u8, 0), clock.sample_count);
 }
 
-test "completion rejects empty or malformed SQS events before persistence" {
+test "completion rejects malformed SQS events before persistence" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const storage = arena.allocator();
     var store: FakePersistence = .{};
     var clock = FakeClock.init(&.{1});
     const persistence = CompletionPersistence.init(&store);
-    try std.testing.expectError(error.EmptySQSEvent, handleInvocation(storage, try testEvent(storage, &.{}), persistence, Clock.init(&clock)));
-    try std.testing.expectError(error.MalformedSQSEvent, handleInvocation(storage, "{}", persistence, Clock.init(&clock)));
     const message = "{\"operation_id\":\"" ++ test_uuid ++ "\",\"tenant\":\"tenant-a\"," ++
         "\"context\":null,\"processor_grants\":null,\"body\":true}";
-    const delivery = try testEvent(storage, &.{ message, message });
-    for ([_][2][]const u8{
-        .{ "\"message-1\"", "\"\"" },
-        .{ "\"receiptHandle\":\"receipt-1\"", "\"receiptHandle\":null" },
-    }) |replacement| {
-        const malformed = try std.mem.replaceOwned(u8, storage, delivery, replacement[0], replacement[1]);
+    const delivery = try testEvent(storage, &.{message});
+    for ([_][]const u8{
+        "{",
+        try std.mem.replaceOwned(u8, storage, delivery, "aws:sqs", "aws:sns"),
+        try std.mem.replaceOwned(
+            u8,
+            storage,
+            delivery,
+            "\"attributes\":{}",
+            "\"attributes\":{\"SentTimestamp\":\"bad\"}",
+        ),
+    }) |malformed| {
         try std.testing.expectError(error.MalformedSQSEvent, handleInvocation(
             storage,
             malformed,
