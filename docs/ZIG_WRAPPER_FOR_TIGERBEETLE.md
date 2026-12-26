@@ -270,13 +270,13 @@ prelookup, deduplication, extra native request or bytewise padding comparison is
 
 All typed workspace allocations finish before native effects, and batches reuse the same borrowed
 buffers after results are copied. A request error or malformed reply stops subsequent native calls;
-earlier facts survive and fully determined Operations remain publishable. The ten-record invocation
-bound needs at most three native calls and one Completion send.
+earlier facts survive and fully determined Operations remain publishable. An invocation
+of up to 20 records needs at most three native calls and 20 individual Completion sends.
 
 After execution finishes or stops, publication skips unfinished Operations and sends terminal
-Results in received order. Its ten-Result and byte bounds are independent of native batch and
-invocation capacities. Only a successful serial send clears its represented source retries; the
-first failed/ambiguous send stops publication and leaves that message and later work retryable.
+Results in received order. Each successful serial send clears the retry for its source
+record. The first failed or ambiguous send stops publication and leaves that message and
+later work retryable.
 Redelivery rebuilds from the unchanged Body, with original chains, IDs, timeout intervals and
 inheritance sentinels. It retains no observation or native progress journal. Fresh observations
 and rejection reasons may differ; the first conditional Completion persistence wins. Unresolved

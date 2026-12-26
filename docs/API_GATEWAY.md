@@ -694,8 +694,11 @@ The authentication routes use the gateway's account and Region throttle limits.
 
 | Route | Rate parameter | Default requests/second | Burst parameter | Default |
 | --- | --- | ---: | --- | ---: |
-| `POST /operations` | `SubmissionThrottlingRateLimit` | 10 | `SubmissionThrottlingBurstLimit` | 20 |
-| `GET /operations/{id}` | `QueryThrottlingRateLimit` | 50 | `QueryThrottlingBurstLimit` | 100 |
+| `POST /operations` | `SubmissionThrottlingRateLimit` | 200 | `SubmissionThrottlingBurstLimit` | 40 |
+| `GET /operations/{id}` | `QueryThrottlingRateLimit` | 600 | `QueryThrottlingBurstLimit` | 120 |
+
+Intake has 50 reserved Lambda executions and Query has 150. These reservations
+also cap each function's concurrent executions.
 
 All callers share each route's allowance. Targets are best-effort and subject to
 account/Region constraints. They are not tenant quotas, hard cost ceilings,

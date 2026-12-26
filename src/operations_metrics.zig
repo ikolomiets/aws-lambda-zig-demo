@@ -68,6 +68,27 @@ pub const Sink = struct {
         }, &.{count(namespace, component_dimensions, "DeadlineExceeded")});
     }
 
+    pub fn sqs_batch(self: *const Sink, component: []const u8, message_count: usize) void {
+        self.publish(&.{
+            .Component = component,
+            .SqsBatchMessages = message_count,
+        }, &.{count(namespace, component_dimensions, "SqsBatchMessages")});
+    }
+
+    pub fn native_batch(
+        self: *const Sink,
+        component: []const u8,
+        comptime command_family: []const u8,
+        event_count: u16,
+    ) void {
+        std.debug.assert(event_count > 0);
+        self.publish(&.{
+            .Component = component,
+            .CommandFamily = command_family,
+            .NativeBatchEvents = event_count,
+        }, &.{count(namespace, command_family_dimensions, "NativeBatchEvents")});
+    }
+
     pub fn processor_record(
         self: *const Sink,
         component: []const u8,
@@ -144,11 +165,14 @@ const Fields = struct {
     StatusClass: ?[]const u8 = null,
     Outcome: ?[]const u8 = null,
     Stage: ?[]const u8 = null,
+    CommandFamily: ?[]const u8 = null,
     HttpResponses: ?u8 = null,
     QueuePublishes: ?u8 = null,
     IntakeFaults: ?u8 = null,
     CacheLookups: ?u8 = null,
     DeadlineExceeded: ?u8 = null,
+    SqsBatchMessages: ?usize = null,
+    NativeBatchEvents: ?u16 = null,
     Records: ?u8 = null,
     NativeStageRetries: ?u8 = null,
     NativeExecutionMs: ?i64 = null,
@@ -163,6 +187,8 @@ pub const Directive = struct {
 
 const component_dimensions: []const []const []const u8 = &.{&.{ "StackName", "Component" }};
 const outcome_dimensions: []const []const []const u8 = &.{&.{ "StackName", "Component", "Outcome" }};
+const command_family_dimensions: []const []const []const u8 =
+    &.{&.{ "StackName", "Component", "CommandFamily" }};
 
 pub fn count(
     comptime metric_namespace: []const u8,

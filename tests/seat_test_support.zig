@@ -9,10 +9,59 @@ const events = @import("seat_reservation_persistence");
 const logging = @import("outcome_log");
 const runtime = @import("runtime_test_support");
 const Allocator = std.mem.Allocator;
-const capacity = 8;
+const capacity = 32;
 pub const sqs_event = runtime.sqs_event;
 pub const RuntimeEvent = runtime.Tester.Event;
 pub const Phase = enum { submission, completion };
+
+pub const SqsRecord = struct {
+    messageId: []const u8,
+    body: []const u8,
+    receiptHandle: []const u8 = "receipt",
+    eventSource: []const u8 = "aws:sqs",
+    eventSourceARN: []const u8 = "arn",
+    awsRegion: []const u8 = "ca-central-1",
+    attributes: struct { SentTimestamp: ?[]const u8 = null } = .{},
+    messageAttributes: struct {
+        seat_origin_sent_ms: ?struct {
+            dataType: []const u8 = "String",
+            stringValue: []const u8,
+        } = null,
+    } = .{},
+};
+
+pub fn batch_records(arena: Allocator, phase: Phase, records: []SqsRecord) !void {
+    for (records, 0..) |*record, index| record.* = .{
+        .messageId = try std.fmt.allocPrint(arena, "message-{d}", .{index}),
+        .body = try message(arena, phase, index + 1),
+    };
+}
+
+pub fn batch_event(arena: Allocator, records: []const SqsRecord) ![]const u8 {
+    return std.json.Stringify.valueAlloc(arena, .{ .Records = records }, .{
+        .emit_null_optional_fields = false,
+    });
+}
+
+pub fn expect_failures(arena: Allocator, response: []const u8, expected: []const SqsRecord) !void {
+    const parsed = try std.json.parseFromSliceLeaky(struct {
+        batchItemFailures: []const struct { itemIdentifier: []const u8 },
+    }, arena, response, .{});
+    try std.testing.expectEqual(expected.len, parsed.batchItemFailures.len);
+    for (parsed.batchItemFailures, expected) |failure, record| {
+        try std.testing.expectEqualStrings(record.messageId, failure.itemIdentifier);
+    }
+}
+
+fn message(arena: Allocator, phase: Phase, id: u128) ![]const u8 {
+    return switch (phase) {
+        .submission => submission_message(arena, id,
+            \\{"command":"confirm_seats","event_id":"00000000-0000-0000-0000-000000000001",
+            \\"reservation_id":"00000000-0000-0000-0000-00000000007b"}
+        ),
+        .completion => completion_message(arena, id),
+    };
+}
 
 pub const EffectCounts = struct {
     event_reads: usize = 0,
@@ -59,6 +108,11 @@ pub const Backend = struct {
     read_error: ?anyerror = null,
     fail_next_send: ?anyerror = null,
     fail_next_update: ?anyerror = null,
+    send_failures: u32 = 0,
+    batch_updates: ?struct {
+        failures: u32 = 0,
+        lost_responses: u32 = 0,
+    } = null,
     transactions: ?struct {
         responses: []const dynamodb.types.ItemResponse,
         fail_next_write: ?anyerror = null,
@@ -77,10 +131,18 @@ pub const Backend = struct {
     ) !?[]const events.Attribute {
         try std.testing.expectEqual(true, request.consistent_read.?);
         if (std.mem.eql(u8, request.table_name, "Operations")) {
-            const expected = try operations.read_request(arena, "Operations", self.operation_id);
+            const id_text = try attribute_text(request.key, "id");
+            const id = if (self.batch_updates != null)
+                try seat.canonical_uuid(id_text)
+            else
+                self.operation_id;
+            const expected = try operations.read_request(arena, "Operations", id);
             try std.testing.expectEqualDeep(expected.key, request.key);
             self.effects.operation_reads += 1;
             if (self.read_error) |err| return err;
+            if (self.batch_updates != null) {
+                return try stored_operation_for(arena, id, self.saved_result(id_text));
+            }
             return self.operation_item;
         }
         try std.testing.expectEqualStrings("Events", request.table_name);
@@ -145,7 +207,9 @@ pub const Backend = struct {
 
     pub fn send(self: *Backend, _: Allocator, queue: []const u8, body: []const u8) !void {
         std.debug.assert(self.effects.send_attempts < capacity);
+        const attempt = @as(u32, 1) << @intCast(self.effects.send_attempts);
         self.effects.send_attempts += 1;
+        if (self.send_failures & attempt != 0) return error.SendFailed;
         if (self.fail_next_send) |err| {
             self.fail_next_send = null;
             return err;
@@ -160,6 +224,7 @@ pub const Backend = struct {
 
     pub fn update(self: *Backend, _: Allocator, request: dynamodb.types.Update) !void {
         std.debug.assert(self.effects.update_attempts < capacity);
+        const attempt = @as(u32, 1) << @intCast(self.effects.update_attempts);
         self.effects.update_attempts += 1;
         try std.testing.expectEqualStrings("Operations", request.table_name);
         if (self.fail_next_update) |err| {
@@ -167,14 +232,29 @@ pub const Backend = struct {
             return err;
         }
         std.debug.assert(self.effects.completed < self.writes.len);
+        const id = try attribute_text(request.key, "id");
+        if (self.batch_updates) |script| {
+            if (self.saved_result(id) != null) return error.ConditionalCheckFailed;
+            if (script.failures & attempt != 0) return error.AWSFailure;
+        }
         const values = request.expression_attribute_values.?;
         self.writes[self.effects.completed] = .{
-            .id = try self.allocator.dupe(u8, try attribute_text(request.key, "id")),
+            .id = try self.allocator.dupe(u8, id),
             .tenant = try self.allocator.dupe(u8, try attribute_text(values, ":tenant")),
             .result = try self.allocator.dupe(u8, try attribute_text(values, ":result")),
             .now = try std.fmt.parseInt(i64, try attribute_text(values, ":now"), 10),
         };
         self.effects.completed += 1;
+        if (self.batch_updates) |script| {
+            if (script.lost_responses & attempt != 0) return error.AWSFailure;
+        }
+    }
+
+    fn saved_result(self: *const Backend, id: []const u8) ?[]const u8 {
+        for (self.writes[0..self.effects.completed]) |write| {
+            if (std.mem.eql(u8, write.id, id)) return write.result;
+        }
+        return null;
     }
 
     pub fn report(self: *Backend, diagnostic: []const u8) !void {
@@ -238,9 +318,16 @@ pub fn ready_event(arena: Allocator) !seat.Event {
 }
 
 pub fn stored_operation(arena: Allocator, result_json: ?[]const u8) ![]const events.Attribute {
-    var pending = try operation.parseInputJSON(arena,
-        \\{"id":"00000000-0000-0000-0000-000000000001","name":"SeatReservation","body":null}
-    , .{ .tenant = "tenant-a", .now = 1 });
+    return stored_operation_for(arena, 1, result_json);
+}
+
+fn stored_operation_for(arena: Allocator, id: u128, result_json: ?[]const u8) ![]const events.Attribute {
+    const json = try std.json.Stringify.valueAlloc(arena, .{
+        .id = try seat.uuid_text(arena, id),
+        .name = "SeatReservation",
+        .body = null,
+    }, .{});
+    var pending = try operation.parseInputJSON(arena, json, .{ .tenant = "tenant-a", .now = 1 });
     pending.internal_ulid = test_internal_ulid;
     const request = try operations.create_request(arena, "Operations", &pending);
     if (result_json == null) return request.item;
@@ -318,10 +405,16 @@ pub const RuntimeFixture = struct {
         runtime.run(&self.tester, &self.seen, .{}, handler);
         const after = std.Io.Clock.real.now(std.testing.io).toSeconds();
         try runtime.expect_protocol(&self.tester, &self.seen);
-        try std.testing.expectEqual(script.len, self.observer.records.items.len);
-        for (script, self.observer.records.items) |event, record| {
-            try std.testing.expectEqualStrings(event.request_id, record.lambda_request_id.?);
+        var record_index: usize = 0;
+        for (script) |event| {
+            const start = record_index;
+            for (self.observer.records.items[start..]) |record| {
+                if (!std.mem.eql(u8, event.request_id, record.lambda_request_id.?)) break;
+                record_index += 1;
+            }
+            try std.testing.expect(record_index > start);
         }
+        try std.testing.expectEqual(self.observer.records.items.len, record_index);
         for (self.backend.writes[0..self.backend.effects.completed]) |write| {
             try std.testing.expect(write.now >= before);
             try std.testing.expect(write.now <= after);
@@ -330,19 +423,13 @@ pub const RuntimeFixture = struct {
 
     fn input(self: *RuntimeFixture, phase: Phase, id: u128) ![]const u8 {
         const arena = self.backend.allocator;
-        const message = switch (phase) {
-            .submission => try submission_message(arena, id,
-                \\{"command":"confirm_seats","event_id":"00000000-0000-0000-0000-000000000001",
-                \\"reservation_id":"00000000-0000-0000-0000-00000000007b"}
-            ),
-            .completion => try completion_message(arena, id),
-        };
-        return sqs_event(arena, "seat-message", message);
+        return sqs_event(arena, "seat-message", try message(arena, phase, id));
     }
 
     pub fn warm_events(self: *RuntimeFixture, phase: Phase) ![3]RuntimeEvent {
         var script: [3]RuntimeEvent = undefined;
         const arena = self.backend.allocator;
+        const deadline_ms: u64 = @intCast(std.Io.Clock.real.now(std.testing.io).toMilliseconds() + 15_000);
         for (&script, 0..) |*event, index| {
             event.* = .{
                 .request_id = try std.fmt.allocPrint(arena, "seat-{s}-{d}", .{
@@ -362,7 +449,7 @@ pub const RuntimeFixture = struct {
                 .invoked_arn = try std.fmt.allocPrint(arena, "seat-function-{s}-{d}", .{
                     @tagName(phase), index,
                 }),
-                .deadline_ms = 1001 + @as(u64, @intCast(index)),
+                .deadline_ms = deadline_ms + index,
             };
         }
         return script;
@@ -395,6 +482,16 @@ pub const RuntimeFixture = struct {
     pub fn expect_response(self: *RuntimeFixture, index: usize, body: []const u8) !void {
         try self.expect_path(index, "response");
         try self.tester.expectBody(index, body);
+    }
+
+    pub fn expect_batch_failures(
+        self: *RuntimeFixture,
+        index: usize,
+        failures: []const SqsRecord,
+    ) !void {
+        try self.expect_path(index, "response");
+        const post = try self.tester.post(index);
+        try expect_failures(self.backend.allocator, post.body, failures);
     }
 
     pub fn expect_warm(self: *RuntimeFixture) !void {

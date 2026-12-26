@@ -6,10 +6,18 @@ REGION="${REGION:-ca-central-1}"
 STACK_NAME="${STACK_NAME:-aws-lambda-zig-demo}"
 INTAKE_FUNCTION_NAME="${INTAKE_FUNCTION_NAME:-intake-lambda}"
 QUERY_FUNCTION_NAME="${QUERY_FUNCTION_NAME:-query-lambda}"
-SUBMISSION_THROTTLING_RATE_LIMIT="${SUBMISSION_THROTTLING_RATE_LIMIT-10}"
-SUBMISSION_THROTTLING_BURST_LIMIT="${SUBMISSION_THROTTLING_BURST_LIMIT-20}"
-QUERY_THROTTLING_RATE_LIMIT="${QUERY_THROTTLING_RATE_LIMIT-50}"
-QUERY_THROTTLING_BURST_LIMIT="${QUERY_THROTTLING_BURST_LIMIT-100}"
+SAM_ROUTE_OVERRIDES=''
+for throttle_variable in SUBMISSION_THROTTLING_RATE_LIMIT SUBMISSION_THROTTLING_BURST_LIMIT \
+    QUERY_THROTTLING_RATE_LIMIT QUERY_THROTTLING_BURST_LIMIT; do
+    if [ "${!throttle_variable+x}" = x ]; then
+        SAM_ROUTE_OVERRIDES+=" $throttle_variable "
+    fi
+done
+unset throttle_variable
+SUBMISSION_THROTTLING_RATE_LIMIT="${SUBMISSION_THROTTLING_RATE_LIMIT-200}"
+SUBMISSION_THROTTLING_BURST_LIMIT="${SUBMISSION_THROTTLING_BURST_LIMIT-40}"
+QUERY_THROTTLING_RATE_LIMIT="${QUERY_THROTTLING_RATE_LIMIT-600}"
+QUERY_THROTTLING_BURST_LIMIT="${QUERY_THROTTLING_BURST_LIMIT-120}"
 TIGER_BEETLE_PROCESSOR_NAME="${TIGER_BEETLE_PROCESSOR_NAME:-tiger-beetle-processor}"
 TIGER_BEETLE_COMPLETION_PROCESSOR_NAME="${TIGER_BEETLE_COMPLETION_PROCESSOR_NAME:-tiger-beetle-completion-processor}"
 SEAT_RESERVATION_PROCESSOR_NAME="${SEAT_RESERVATION_PROCESSOR_NAME-seat-reservation-processor}"
@@ -29,6 +37,7 @@ OPERATIONS_BROWSER_ORIGINS="${OPERATIONS_BROWSER_ORIGINS:-}"
 LOCAL_AWS_LAMBDA_ROOT="${LOCAL_AWS_LAMBDA_ROOT:-../aws-lambda-zig}"
 DRY_RUN=0
 DEV=0
+SAM_ONLY=0
 CLEANUP=0
 CHECK_URL=1
 USE_LOCAL_LIBS=0
@@ -58,14 +67,14 @@ Options:
   --query-function-name NAME
                          Query Lambda name. Defaults to query-lambda.
   --submission-throttling-rate-limit NUMBER
-                         POST /operations requests/second target. Defaults to 10.
+                         POST /operations requests/second target. Defaults to 200.
   --submission-throttling-burst-limit INTEGER
-                         POST /operations burst capacity. Defaults to 20.
+                         POST /operations burst capacity. Defaults to 40.
   --query-throttling-rate-limit NUMBER
-                         GET /operations/{id} requests/second target. Defaults to 50.
+                         GET /operations/{id} requests/second target. Defaults to 600.
   --query-throttling-burst-limit INTEGER
-                         GET /operations/{id} burst capacity. Defaults to 100.
-                         Throttle settings require full deployment; --dev syncs code only.
+                         GET /operations/{id} burst capacity. Defaults to 120.
+                         Throttle settings apply to full deployment and --sam.
   --tiger-beetle-processor-name NAME
                          TigerBeetle processor name. Defaults to tiger-beetle-processor.
   --tiger-beetle-completion-processor-name NAME
@@ -88,12 +97,15 @@ Options:
                          aws_lambda defaults to ../aws-lambda-zig.
   --dev                  Build/package with persistent caches and sync only code
                          to an existing development stack. Skips SAM validation.
-                         Configuration changes require full deployment.
                          Automatically accepts SAM's development-stack confirmation.
+  --sam                  Update an existing stack from template.yaml using deployed
+                         Lambda artifacts. Applies Lambda configuration changes,
+                         changed template defaults, and explicit route throttle overrides.
   --cleanup              Tear down the selected stack only. Permanently deletes
                          owned tables (all counters) and queued messages. Completes
                          guarded WireGuard disable first; preserves external resources.
-  --dry-run              Resolve missing ARN references, build, package, and validate.
+  --dry-run              Build and validate. With --sam, prepare and inspect the
+                         infrastructure change set without executing it.
   --no-url-check         Skip the post-deploy Operations API HTTP status checks.
   -h, --help             Show this help.
 
@@ -622,11 +634,15 @@ load_preserved_allocator_binding() {
     PRESERVED_COUNTER_ID="$(jq -r '.id' <<<"$binding")"
     PRESERVED_COUNTER_REFERENCE="$(jq -r '.reference' <<<"$binding")"
     [ -n "$PRESERVED_COUNTER_TABLE" ] || return 0
-    [ "$LEDGER_COUNTER_ID" = "$PRESERVED_COUNTER_ID" ] ||
-        fail "refusing to change the established counter ID; another initialized ID is a different allocator"
-    [ -z "$EXISTING_LEDGER_COUNTER_TABLE_NAME" ] ||
-        [ "$EXISTING_LEDGER_COUNTER_TABLE_NAME" = "$PRESERVED_COUNTER_REFERENCE" ] ||
-        fail "refusing to change the established counter table ownership or physical binding"
+    if [ "$SAM_ONLY" -eq 1 ]; then
+        LEDGER_COUNTER_ID="$PRESERVED_COUNTER_ID"
+    else
+        [ "$LEDGER_COUNTER_ID" = "$PRESERVED_COUNTER_ID" ] ||
+            fail "refusing to change the established counter ID; another initialized ID is a different allocator"
+        [ -z "$EXISTING_LEDGER_COUNTER_TABLE_NAME" ] ||
+            [ "$EXISTING_LEDGER_COUNTER_TABLE_NAME" = "$PRESERVED_COUNTER_REFERENCE" ] ||
+            fail "refusing to change the established counter table ownership or physical binding"
+    fi
     if [ -z "$PRESERVED_COUNTER_REFERENCE" ]; then
         owned_table="$(aws cloudformation describe-stack-resource --stack-name "$STACK_NAME" \
             --logical-resource-id LedgerCounterTable \
@@ -727,6 +743,13 @@ inspect_deployment_changeset() {
             (.NextToken == null or (.NextToken | type == "string" and length > 0))
         ' <<<"$page" >/dev/null ||
             fail "refusing unsafe or ambiguous change set: table removal, replacement, or schema change; nothing executed"
+        if [ "$SAM_ONLY" -eq 1 ]; then
+            jq -e 'all(.Changes[].ResourceChange.ResourceType;
+                IN("AWS::Lambda::Version", "AWS::Lambda::Alias",
+                   "AWS::Lambda::LayerVersion", "AWS::CloudFormation::Stack") | not)
+            ' <<<"$page" >/dev/null ||
+                fail "--sam cannot apply a change set that modifies Lambda releases or nested stacks"
+        fi
         next_token="$(jq -r '.NextToken // empty' <<<"$page")" ||
             fail "could not read change-set pagination"
         [ -n "$next_token" ] || break
@@ -738,8 +761,47 @@ inspect_deployment_changeset() {
     done
 }
 
+prepare_sam_changeset() {
+    local template="$1" sam_output
+    shift
+
+    SAM_CHANGESET_ID=''
+    set -- --template-file "$template" \
+        --stack-name "$STACK_NAME" --region "$REGION" --profile "$PROFILE" \
+        --capabilities CAPABILITY_IAM --resolve-s3 --use-json \
+        --no-confirm-changeset --no-execute-changeset --no-fail-on-empty-changeset \
+        --no-progressbar "$@"
+    if [ "${#SAM_PARAMETER_OVERRIDES[@]}" -gt 0 ]; then
+        set -- "$@" --parameter-overrides "${SAM_PARAMETER_OVERRIDES[@]}"
+    fi
+    sam_output="$(sam deploy "$@" 2>&1)" ||
+        fail "SAM could not prepare a change set: $sam_output"
+    printf '%s\n' "$sam_output"
+    # Use SAM's returned ARN, never a name/latest-change-set lookup that can race.
+    SAM_CHANGESET_ID="$(sed -n 's/^Changeset created successfully\. \(arn:[^[:space:]]*:changeSet\/[^[:space:]]*\)$/\1/p' <<<"$sam_output")"
+    if [ -z "$SAM_CHANGESET_ID" ]; then
+        case $'\n'"$sam_output"$'\n' in
+            *$'\n'"No changes to deploy. Stack $STACK_NAME is up to date"$'\n'*) return 0 ;;
+            *) fail "SAM returned no unambiguous change-set ID; nothing executed" ;;
+        esac
+    fi
+    [[ "$SAM_CHANGESET_ID" != *[[:space:]]* ]] ||
+        fail "SAM returned multiple change-set IDs; nothing executed"
+    inspect_deployment_changeset "$SAM_CHANGESET_ID"
+    inspect_deployment_template "$SAM_CHANGESET_ID"
+}
+
+execute_sam_changeset() {
+    aws cloudformation execute-change-set --change-set-name "$SAM_CHANGESET_ID" \
+        --stack-name "$STACK_NAME" --profile "$PROFILE" --region "$REGION" ||
+        fail "could not execute the inspected change set"
+    aws cloudformation wait "$DEPLOYMENT_WAITER" --stack-name "$STACK_NAME" \
+        --profile "$PROFILE" --region "$REGION" ||
+        fail "the inspected change set did not reach a successful terminal state"
+}
+
 deploy_stack_phase() {
-    local phase_description="$1" sam_output changeset_id
+    local phase_description="$1"
 
     need_command jq
     build_sam_parameter_overrides
@@ -750,48 +812,166 @@ deploy_stack_phase() {
     DEPLOYMENT_ERROR_PHASE="$phase_description"
     printf '==> %s for stack %s in %s\n' \
         "$phase_description" "$STACK_NAME" "$REGION"
-    sam_output="$(sam deploy \
-        --template-file template.yaml \
-        --stack-name "$STACK_NAME" \
-        --region "$REGION" \
-        --profile "$PROFILE" \
-        --capabilities CAPABILITY_IAM \
-        --resolve-s3 \
-        --use-json \
-        --no-confirm-changeset \
-        --no-execute-changeset \
-        --no-fail-on-empty-changeset \
-        --no-progressbar \
-        --parameter-overrides \
-        "${SAM_PARAMETER_OVERRIDES[@]}" 2>&1)" ||
-        fail "SAM could not prepare a change set: $sam_output"
-    printf '%s\n' "$sam_output"
-    # Use SAM's returned ARN, never a name/latest-change-set lookup that can race.
-    changeset_id="$(sed -n 's/^Changeset created successfully\. \(arn:[^[:space:]]*:changeSet\/[^[:space:]]*\)$/\1/p' <<<"$sam_output")"
-    if [ -z "$changeset_id" ]; then
-        case $'\n'"$sam_output"$'\n' in
-            *$'\n'"No changes to deploy. Stack $STACK_NAME is up to date"$'\n'*)
-                [ -n "$PRESERVED_COUNTER_TABLE" ] || fail "stack exposes no allocator binding"
-                printf '==> Empty infrastructure change set; this does not establish Lambda code equality.\n'
-                return 0
-                ;;
-            *) fail "SAM returned no unambiguous change-set ID; nothing executed" ;;
-        esac
+    prepare_sam_changeset template.yaml
+    if [ -z "$SAM_CHANGESET_ID" ]; then
+        [ -n "$PRESERVED_COUNTER_TABLE" ] || fail "stack exposes no allocator binding"
+        printf '==> Empty infrastructure change set; this does not establish Lambda code equality.\n'
+        return 0
     fi
-    [[ "$changeset_id" != *[[:space:]]* ]] ||
-        fail "SAM returned multiple change-set IDs; nothing executed"
-    inspect_deployment_changeset "$changeset_id"
-    inspect_deployment_template "$changeset_id"
-    aws cloudformation execute-change-set --change-set-name "$changeset_id" \
-        --stack-name "$STACK_NAME" --profile "$PROFILE" --region "$REGION" ||
-        fail "could not execute the inspected change set"
-    aws cloudformation wait "$DEPLOYMENT_WAITER" --stack-name "$STACK_NAME" \
-        --profile "$PROFILE" --region "$REGION" ||
-        fail "the inspected change set did not reach a successful terminal state"
+    execute_sam_changeset
     load_preserved_allocator_binding
     [ -n "$PRESERVED_COUNTER_TABLE" ] || fail "deployed stack exposes no allocator binding"
     verify_deployment_counter
 }
+
+deployed_sam_artifacts() {
+    jq -ce '
+        .Resources | with_entries(select(.value.Type == "AWS::Lambda::Function") |
+            .value = (.value.Properties.Code |
+                if (.S3Bucket | type == "string" and length > 0) and
+                   (.S3Key | type == "string" and length > 0) and
+                   (.S3ObjectVersion | . == null or (type == "string" and length > 0))
+                then {Bucket:.S3Bucket, Key:.S3Key, Version:.S3ObjectVersion} |
+                    with_entries(select(.value != null))
+                else error("expected a deployed S3 code package") end)) |
+        select(length > 0)
+    ' <<<"$1"
+}
+
+render_sam_template() {
+    local template="$1" artifacts="$2" artifact_lines
+    artifact_lines="$(jq -r 'to_entries[] | .key + "\t" + (.value | tojson)' <<<"$artifacts")" ||
+        fail "could not format deployed Lambda artifacts"
+
+    # Rewrite the Lambda CodeUri slots in the repository's block YAML layout.
+    # SAM parses the resulting template and resolves all other YAML content.
+    SAM_LAMBDA_ARTIFACTS="$artifact_lines" awk '
+        BEGIN {
+            count = split(ENVIRON["SAM_LAMBDA_ARTIFACTS"], lines, "\n")
+            for (i = 1; i <= count; i++) {
+                separator = index(lines[i], "\t")
+                artifact[substr(lines[i], 1, separator - 1)] = substr(lines[i], separator + 1)
+            }
+        }
+        /^[^[:space:]#]/ {
+            in_resources = ($0 ~ /^Resources:[[:space:]]*(#.*)?$/)
+            resource = ""
+        }
+        in_resources && /^  [[:alpha:]][[:alnum:]]*:/ {
+            resource = $1
+            sub(/:.*/, "", resource)
+        }
+        in_resources && /^    Type:[[:space:]]+AWS::Serverless::Function[[:space:]]*(#.*)?$/ {
+            if (!(resource in artifact)) exit 1
+            function_declaration[resource]++
+        }
+        in_resources && (resource in artifact) && /^      CodeUri:/ {
+            if ($0 !~ /^      CodeUri:[[:space:]]+[^[:space:]#]/ || rewritten[resource]++) exit 1
+            print "      CodeUri: " artifact[resource]
+            next
+        }
+        { print }
+        END {
+            for (resource in artifact) {
+                if (function_declaration[resource] != 1 || rewritten[resource] != 1) exit 1
+            }
+        }
+    ' template.yaml >"$template" ||
+        fail "--sam requires matching deployed Lambda artifacts and a single-line CodeUri for each function"
+}
+
+package_sam_update_template() {
+    local template="$1" artifacts="$2" config="$3" bucket
+    bucket="$(jq -er 'to_entries[0].value.Bucket' <<<"$artifacts")" ||
+        fail "could not resolve the deployed SAM artifact bucket"
+    sam package --template-file "$template" --s3-bucket "$bucket" \
+        --output-template-file "$template.json" --use-json --no-progressbar \
+        --profile "$PROFILE" --region "$REGION" --config-file "$config" >/dev/null ||
+        fail "could not prepare the JSON SAM template"
+    jq -e --argjson artifacts "$artifacts" '
+        .Resources | with_entries(
+            select(.value.Type | IN("AWS::Serverless::Function", "AWS::Lambda::Function")) |
+            .value = .value.Properties.CodeUri
+        ) == $artifacts
+    ' "$template.json" >/dev/null || fail "the SAM template does not match the deployed Lambda artifacts"
+}
+
+write_sam_update_config() {
+    local template="$1" deployed_template="$2" config="$3"
+    local deployed_parameters explicit_overrides='{}' mapping parameter variable
+
+    deployed_parameters="$(jq -ce '.Parameters // {}' <<<"$deployed_template")" ||
+        fail "could not read deployed template parameters"
+    for mapping in SubmissionThrottlingRateLimit=SUBMISSION_THROTTLING_RATE_LIMIT \
+        SubmissionThrottlingBurstLimit=SUBMISSION_THROTTLING_BURST_LIMIT \
+        QueryThrottlingRateLimit=QUERY_THROTTLING_RATE_LIMIT QueryThrottlingBurstLimit=QUERY_THROTTLING_BURST_LIMIT; do
+        parameter="${mapping%%=*}"
+        variable="${mapping#*=}"
+        if [[ "$SAM_ROUTE_OVERRIDES" == *" $variable "* ]]; then
+            explicit_overrides="$(jq -c --arg key "$parameter" --arg value "${!variable}" \
+                '.[$key] = $value' <<<"$explicit_overrides")" ||
+                fail "could not prepare the override for $parameter"
+        fi
+    done
+
+    # SAM unquotes config values once. Protect literal quotes and backslash escapes.
+    jq -e --argjson deployed "$deployed_parameters" --argjson overrides "$explicit_overrides" '
+            def input: if type == "array" then map(tostring) | join(",") else tostring end;
+            def comparable($type):
+                if $type == "Number" then . as $value | tonumber? // $value else input end;
+            def sam_literal: "\u0027" + gsub("\\\\(?=[ \"\u0027])"; "\\\\") + "\u0027";
+            (.Parameters // {}) | with_entries(
+                .key as $key | .value.Type as $type |
+                select(($deployed | has($key)) and .value.Default != null) |
+                select($deployed[$key].Default == null or
+                    (.value.Default | comparable($type)) != ($deployed[$key].Default | comparable($type))) |
+                .value = (.value.Default | input)
+            ) + $overrides |
+            {version:0.1, default:{deploy:{parameters:{parameter_overrides:map_values(sam_literal)}}}}
+        ' "$template" >"$config" || fail "could not prepare SAM template parameter updates"
+}
+
+run_sam_update() (
+    umask 077
+    local template deployed_template artifacts config
+
+    need_command aws
+    need_command sam
+    need_command jq
+    validate_route_throttles
+    prepare_aws_sso_session "$PROFILE"
+    load_preserved_allocator_binding
+    [ "$DEPLOYMENT_WAITER" = stack-update-complete ] && [ -n "$PRESERVED_COUNTER_TABLE" ] ||
+        fail "--sam requires an existing stack with a deployed allocator binding"
+
+    deployed_template="$(aws cloudformation get-template --stack-name "$STACK_NAME" \
+        --template-stage Processed --profile "$PROFILE" --region "$REGION" --output json |
+        jq -ce '.TemplateBody | if type == "string" then fromjson else . end | objects')" ||
+        fail "could not read the deployed template"
+    artifacts="$(deployed_sam_artifacts "$deployed_template")" ||
+        fail "could not resolve deployed Lambda artifacts"
+
+    # Keep the temporary template next to its source so relative references resolve.
+    template="$(mktemp "$PWD/.sam-template.XXXXXX")" || fail "could not stage template.yaml"
+    config="$template.config.yaml"
+    trap 'rm -f -- "$template" "$template.json" "$config"' EXIT
+    printf 'version: 0.1\n' >"$config"
+    render_sam_template "$template" "$artifacts"
+    package_sam_update_template "$template" "$artifacts" "$config"
+    write_sam_update_config "$template.json" "$deployed_template" "$config"
+    printf '==> Preparing SAM template update for stack %s in %s\n' "$STACK_NAME" "$REGION"
+    SAM_PARAMETER_OVERRIDES=()
+    prepare_sam_changeset "$template.json" --config-file "$config"
+    [ -n "$SAM_CHANGESET_ID" ] || return 0
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '==> SAM dry run complete. Change set is ready for inspection.\n'
+        return 0
+    fi
+    DEPLOYMENT_STARTED=1
+    DEPLOYMENT_ERROR_PHASE="SAM template update"
+    execute_sam_changeset
+    printf '==> SAM template update complete.\n'
+)
 
 report_cloudformation_outcome() {
     local local_phase="$1"
@@ -1043,18 +1223,22 @@ run_owned_resource_cleanup() {
 parse_deployment_options() {
     local configuration_option=""
     local build_option=""
+    local sam_incompatible_option=""
 
     reject_retired_processor_overrides
     while [ "$#" -gt 0 ]; do
         case "${1%%=*}" in
+            --submission-throttling-rate-limit | --submission-throttling-burst-limit | \
+                --query-throttling-rate-limit | --query-throttling-burst-limit)
+                configuration_option="${1%%=*}"
+                ;;
             --intake-function-name | --query-function-name | \
-                --submission-throttling-rate-limit | --submission-throttling-burst-limit | \
-                --query-throttling-rate-limit | --query-throttling-burst-limit | \
                 --tiger-beetle-processor-name | --tiger-beetle-completion-processor-name | \
                 --seat-reservation-processor-name | --seat-reservation-completion-processor-name | \
                 --existing-ledger-counter-table-name | --ledger-counter-id | \
                 --tigerbeetle-cluster-id | --tigerbeetle-addresses | --lambda-principal)
                 configuration_option="${1%%=*}"
+                sam_incompatible_option="$configuration_option"
                 ;;
         esac
         case "$1" in
@@ -1123,7 +1307,7 @@ parse_deployment_options() {
                 --submission-throttling-burst-limit | --submission-throttling-burst-limit=* | \
                 --query-throttling-rate-limit | --query-throttling-rate-limit=* | \
                 --query-throttling-burst-limit | --query-throttling-burst-limit=*)
-                local throttle_option="${1%%=*}" throttle_value
+                local throttle_option="${1%%=*}" throttle_value throttle_variable
                 if [[ "$1" = *=* ]]; then
                     throttle_value="${1#*=}"
                     [ -n "$throttle_value" ] || fail "empty value for $throttle_option"
@@ -1134,11 +1318,13 @@ parse_deployment_options() {
                     shift 2
                 fi
                 case "$throttle_option" in
-                    --submission-throttling-rate-limit) SUBMISSION_THROTTLING_RATE_LIMIT="$throttle_value" ;;
-                    --submission-throttling-burst-limit) SUBMISSION_THROTTLING_BURST_LIMIT="$throttle_value" ;;
-                    --query-throttling-rate-limit) QUERY_THROTTLING_RATE_LIMIT="$throttle_value" ;;
-                    --query-throttling-burst-limit) QUERY_THROTTLING_BURST_LIMIT="$throttle_value" ;;
+                    --submission-throttling-rate-limit) throttle_variable=SUBMISSION_THROTTLING_RATE_LIMIT ;;
+                    --submission-throttling-burst-limit) throttle_variable=SUBMISSION_THROTTLING_BURST_LIMIT ;;
+                    --query-throttling-rate-limit) throttle_variable=QUERY_THROTTLING_RATE_LIMIT ;;
+                    --query-throttling-burst-limit) throttle_variable=QUERY_THROTTLING_BURST_LIMIT ;;
                 esac
+                printf -v "$throttle_variable" '%s' "$throttle_value"
+                SAM_ROUTE_OVERRIDES+=" $throttle_variable "
                 ;;
             --tiger-beetle-processor-name)
                 need_value "$1" "${2:-}"
@@ -1228,6 +1414,10 @@ parse_deployment_options() {
                 DEV=1
                 shift
                 ;;
+            --sam)
+                SAM_ONLY=1
+                shift
+                ;;
             --cleanup)
                 CLEANUP=1
                 shift
@@ -1260,6 +1450,14 @@ parse_deployment_options() {
             *) fail "unknown option: $1" ;;
         esac
     done
+    if [ "$SAM_ONLY" -eq 1 ]; then
+        [ "$DEV" -eq 0 ] && [ "$CLEANUP" -eq 0 ] && [ "$USE_LOCAL_LIBS" -eq 0 ] ||
+            fail "--sam cannot be combined with --dev, --cleanup, or --use-local-libs"
+        [ -z "$sam_incompatible_option" ] ||
+            fail "$sam_incompatible_option requires a full deployment; --sam preserves existing stack parameters"
+        [ "$DEPLOYMENT_CONTROLLER" = preserve_wireguard_state ] ||
+            fail "WireGuard lifecycle or custom controllers require a full deployment; --sam updates the existing template"
+    fi
     if [ "$CLEANUP" -eq 1 ]; then
         [ "$DEV" -eq 0 ] && [ "$DRY_RUN" -eq 0 ] ||
             fail "--cleanup is teardown-only and cannot be combined with --dev or --dry-run"
@@ -1366,6 +1564,11 @@ run_deployment() {
     local resolve_missing_arns=0
 
     parse_deployment_options "$@"
+    if [ "$SAM_ONLY" -eq 1 ]; then
+        cd "$(dirname "${BASH_SOURCE[0]}")"
+        run_sam_update
+        return
+    fi
     if [ "$CLEANUP" -eq 1 ]; then
         cd "$(dirname "${BASH_SOURCE[0]}")"
         trap deployment_cleanup EXIT

@@ -167,6 +167,22 @@ pub fn parseInputJSON(
 
 /// Parses the complete output view into values owned by the lifetime arena.
 pub fn parseOutputJSON(arena: Allocator, output_json: []const u8) !Operation {
+    return parseOutput(arena, output_json, null);
+}
+
+pub const OutputObservation = struct {
+    view: Operation,
+    /// When present, the view holds identity and metadata for a claimed terminal state.
+    invalid_result: ?anyerror = null,
+};
+
+pub fn parseOutputObservation(arena: Allocator, output_json: []const u8) !OutputObservation {
+    var invalid_result: ?anyerror = null;
+    const view = try parseOutput(arena, output_json, &invalid_result);
+    return .{ .view = view, .invalid_result = invalid_result };
+}
+
+fn parseOutput(arena: Allocator, output_json: []const u8, invalid_result: ?*?anyerror) !Operation {
     if (output_json.len > output_size_max) return error.OutputTooLarge;
     const fields = try scanOutputFields(arena, output_json);
     const id_text = try parseJSONString(arena, fields.id orelse return error.MissingField);
@@ -191,8 +207,16 @@ pub fn parseOutputJSON(arena: Allocator, output_json: []const u8) !Operation {
             break :state .submitted;
         },
         .completed => state: {
-            const result_json = fields.result orelse return error.MissingResult;
-            break :state .{ .completed = try parseCompletionJSON(arena, result_json) };
+            const completion = if (fields.result) |result_json|
+                parseCompletionJSON(arena, result_json)
+            else
+                error.MissingResult;
+            break :state .{ .completed = completion catch |err| {
+                if (err == error.OutOfMemory) return err;
+                const invalid = invalid_result orelse return err;
+                invalid.* = err;
+                break :state .submitted;
+            } };
         },
     };
     const parsed: Operation = .{

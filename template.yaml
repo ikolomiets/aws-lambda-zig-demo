@@ -29,22 +29,22 @@ Parameters:
     Description: Name of the Authentication Lambda function.
   SubmissionThrottlingRateLimit:
     Type: Number
-    Default: 10
+    Default: 200
     MinValue: 0
     Description: Shared best-effort requests per second for POST /operations.
   SubmissionThrottlingBurstLimit:
     Type: Number
-    Default: 20
+    Default: 40
     MinValue: 0
     Description: Shared best-effort burst capacity for POST /operations (integer).
   QueryThrottlingRateLimit:
     Type: Number
-    Default: 50
+    Default: 600
     MinValue: 0
     Description: Shared best-effort requests per second for GET /operations/{id}.
   QueryThrottlingBurstLimit:
     Type: Number
-    Default: 100
+    Default: 120
     MinValue: 0
     Description: Shared best-effort burst capacity for GET /operations/{id} (integer).
   TigerBeetleProcessorName:
@@ -75,6 +75,30 @@ Parameters:
     MaxLength: 64
     AllowedPattern: '^[A-Za-z0-9_-]+$'
     Description: Name of the seat completion Lambda.
+  TigerBeetleProcessorBatchSize:
+    Type: Number
+    Default: 20
+    MinValue: 10
+    MaxValue: 20
+    Description: Maximum SQS records per TigerBeetle execution invocation (integer).
+  TigerBeetleCompletionProcessorBatchSize:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 20
+    Description: Maximum SQS records per TigerBeetle completion invocation (integer).
+  SeatReservationProcessorBatchSize:
+    Type: Number
+    Default: 10
+    MinValue: 1
+    MaxValue: 20
+    Description: Maximum SQS records per seat submission invocation (integer).
+  SeatReservationCompletionProcessorBatchSize:
+    Type: Number
+    Default: 10
+    MinValue: 1
+    MaxValue: 20
+    Description: Maximum SQS records per seat completion invocation (integer).
   ExistingLedgerCounterTableName:
     Type: String
     Default: ""
@@ -249,6 +273,29 @@ Rules:
       - Assert: !Not [!Equals [!Ref LambdaRouteTableId, ""]]
         AssertDescription: LambdaRouteTableId is required while TigerBeetle processor VPC cleanup resources are retained.
 
+Mappings:
+  SqsBatchingWindowBySize:
+    "1": { Seconds: "0" }
+    "2": { Seconds: "0" }
+    "3": { Seconds: "0" }
+    "4": { Seconds: "0" }
+    "5": { Seconds: "0" }
+    "6": { Seconds: "0" }
+    "7": { Seconds: "0" }
+    "8": { Seconds: "0" }
+    "9": { Seconds: "0" }
+    "10": { Seconds: "0" }
+    "11": { Seconds: "1" }
+    "12": { Seconds: "1" }
+    "13": { Seconds: "1" }
+    "14": { Seconds: "1" }
+    "15": { Seconds: "1" }
+    "16": { Seconds: "1" }
+    "17": { Seconds: "1" }
+    "18": { Seconds: "1" }
+    "19": { Seconds: "1" }
+    "20": { Seconds: "1" }
+
 Conditions:
   OperationsBrowserCorsEnabled: !Not [!Equals [!Ref OperationsBrowserOrigins, ""]]
   OwnLedgerCounterTable: !Equals [!Ref ExistingLedgerCounterTableName, ""]
@@ -313,24 +360,57 @@ Resources:
     UpdateReplacePolicy: Delete
     Properties:
       QueueName: TigerBeetleQueue
-      VisibilityTimeout: 90
+      VisibilityTimeout: 20
+      MessageRetentionPeriod: 345600
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn
+        maxReceiveCount: 3
 
-  CompletionQueue:
+  TigerBeetleAccountLookupQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 20
+      MessageRetentionPeriod: 345600
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn
+        maxReceiveCount: 3
+
+  TigerBeetleCompletionQueue:
     Type: AWS::SQS::Queue
     DeletionPolicy: Delete
     UpdateReplacePolicy: Delete
     Properties:
-      VisibilityTimeout: 90
+      VisibilityTimeout: 20
+      MessageRetentionPeriod: 345600
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn
+        maxReceiveCount: 3
 
   SeatReservationQueue:
     Type: AWS::SQS::Queue
     Properties:
-      VisibilityTimeout: 90
+      VisibilityTimeout: 20
+      MessageRetentionPeriod: 345600
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn
+        maxReceiveCount: 3
 
   SeatReservationCompletionQueue:
     Type: AWS::SQS::Queue
     Properties:
-      VisibilityTimeout: 90
+      VisibilityTimeout: 20
+      MessageRetentionPeriod: 345600
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn
+        maxReceiveCount: 3
+
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      VisibilityTimeout: 20
+      MessageRetentionPeriod: 86400
 
   IntakeFunction:
     Type: AWS::Serverless::Function
@@ -344,6 +424,7 @@ Resources:
         - arm64
       MemorySize: 128
       Timeout: 3
+      ReservedConcurrentExecutions: 50
       Policies:
         - AWSLambdaBasicExecutionRole
         - Version: "2012-10-17"
@@ -620,6 +701,7 @@ Resources:
         - arm64
       MemorySize: 128
       Timeout: 3
+      ReservedConcurrentExecutions: 150
       Policies:
         - AWSLambdaBasicExecutionRole
         - Version: "2012-10-17"
@@ -790,7 +872,9 @@ Resources:
                   - sqs:DeleteMessageBatch
                   - sqs:GetQueueAttributes
                   - sqs:ReceiveMessage
-                Resource: !GetAtt TigerBeetleQueue.Arn
+                Resource:
+                  - !GetAtt TigerBeetleQueue.Arn
+                  - !GetAtt TigerBeetleAccountLookupQueue.Arn
         - PolicyName: TigerBeetleProcessorCompletionPublisher
           PolicyDocument:
             Version: "2012-10-17"
@@ -799,7 +883,7 @@ Resources:
                 Action:
                   - sqs:SendMessage
                 Resource:
-                  - !GetAtt CompletionQueue.Arn
+                  - !GetAtt TigerBeetleCompletionQueue.Arn
                   - !GetAtt SeatReservationCompletionQueue.Arn
         - !If
           - TigerBeetleProcessorVpcCleanupResourcesRetained
@@ -837,8 +921,9 @@ Resources:
             - WireGuardGatewayEnabled
             - "true"
             - "false"
-          COMPLETION_QUEUE_URL: !Ref CompletionQueue
+          COMPLETION_QUEUE_URL: !Ref TigerBeetleCompletionQueue
           ORIGIN_TIMESTAMP_ATTRIBUTE: seat_origin_sent_ms
+          SQS_BATCH_SIZE: !Ref TigerBeetleProcessorBatchSize
           METRICS_STACK_NAME: !Ref AWS::StackName
           TIGERBEETLE_ADDRESSES: !Ref TigerBeetleAddresses
           TIGERBEETLE_CLUSTER_ID: !Ref TigerBeetleClusterId
@@ -857,8 +942,25 @@ Resources:
       FunctionName: !Ref TigerBeetleProcessor
       EventSourceArn: !GetAtt TigerBeetleQueue.Arn
       Enabled: true
+      BatchSize: !Ref TigerBeetleProcessorBatchSize
+      MaximumBatchingWindowInSeconds: !FindInMap [SqsBatchingWindowBySize, !Ref TigerBeetleProcessorBatchSize, Seconds]
+      ScalingConfig:
+        MaximumConcurrency: 2
+      MetricsConfig:
+        Metrics: [EventCount]
+      FunctionResponseTypes:
+        - ReportBatchItemFailures
+
+  TigerBeetleAccountLookupQueueMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      FunctionName: !Ref TigerBeetleProcessor
+      EventSourceArn: !GetAtt TigerBeetleAccountLookupQueue.Arn
+      Enabled: true
       BatchSize: 10
       MaximumBatchingWindowInSeconds: 0
+      ScalingConfig:
+        MaximumConcurrency: 2
       MetricsConfig:
         Metrics: [EventCount]
       FunctionResponseTypes:
@@ -890,7 +992,7 @@ Resources:
                   - sqs:DeleteMessageBatch
                   - sqs:GetQueueAttributes
                   - sqs:ReceiveMessage
-                Resource: !GetAtt CompletionQueue.Arn
+                Resource: !GetAtt TigerBeetleCompletionQueue.Arn
         - PolicyName: TigerBeetleCompletionProcessorOperationUpdate
           PolicyDocument:
             Version: "2012-10-17"
@@ -915,6 +1017,7 @@ Resources:
       Role: !GetAtt TigerBeetleCompletionProcessorRole.Arn
       Environment:
         Variables:
+          SQS_BATCH_SIZE: !Ref TigerBeetleCompletionProcessorBatchSize
           METRICS_STACK_NAME: !Ref AWS::StackName
           OPERATIONS_TABLE_NAME: !Ref OperationsTable
 
@@ -922,10 +1025,12 @@ Resources:
     Type: AWS::Lambda::EventSourceMapping
     Properties:
       FunctionName: !Ref TigerBeetleCompletionProcessor
-      EventSourceArn: !GetAtt CompletionQueue.Arn
+      EventSourceArn: !GetAtt TigerBeetleCompletionQueue.Arn
       Enabled: true
-      BatchSize: 1
-      MaximumBatchingWindowInSeconds: 0
+      BatchSize: !Ref TigerBeetleCompletionProcessorBatchSize
+      MaximumBatchingWindowInSeconds: !FindInMap [SqsBatchingWindowBySize, !Ref TigerBeetleCompletionProcessorBatchSize, Seconds]
+      ScalingConfig:
+        MaximumConcurrency: 4
       MetricsConfig:
         Metrics: [EventCount]
       FunctionResponseTypes:
@@ -962,6 +1067,7 @@ Resources:
               Action: [sqs:SendMessage]
               Resource:
                 - !GetAtt TigerBeetleQueue.Arn
+                - !GetAtt TigerBeetleAccountLookupQueue.Arn
                 - !GetAtt SeatReservationCompletionQueue.Arn
       Environment:
         Variables:
@@ -972,7 +1078,9 @@ Resources:
             - !Ref ExistingLedgerCounterTableName
           LEDGER_COUNTER_ID: !Ref LedgerCounterId
           TigerBeetleQueue: !Ref TigerBeetleQueue
+          TigerBeetleAccountLookupQueue: !Ref TigerBeetleAccountLookupQueue
           SeatReservationCompletionQueue: !Ref SeatReservationCompletionQueue
+          SQS_BATCH_SIZE: !Ref SeatReservationProcessorBatchSize
           METRICS_STACK_NAME: !Ref AWS::StackName
 
   SeatReservationProcessorQueueMapping:
@@ -981,8 +1089,10 @@ Resources:
       FunctionName: !Ref SeatReservationProcessor
       EventSourceArn: !GetAtt SeatReservationQueue.Arn
       Enabled: true
-      BatchSize: 1
-      MaximumBatchingWindowInSeconds: 0
+      BatchSize: !Ref SeatReservationProcessorBatchSize
+      MaximumBatchingWindowInSeconds: !FindInMap [SqsBatchingWindowBySize, !Ref SeatReservationProcessorBatchSize, Seconds]
+      ScalingConfig:
+        MaximumConcurrency: 4
       MetricsConfig:
         Metrics: [EventCount]
       FunctionResponseTypes: [ReportBatchItemFailures]
@@ -1014,6 +1124,7 @@ Resources:
         Variables:
           EVENTS_TABLE_NAME: !Ref SeatEventsTable
           OPERATIONS_TABLE_NAME: !Ref OperationsTable
+          SQS_BATCH_SIZE: !Ref SeatReservationCompletionProcessorBatchSize
           METRICS_STACK_NAME: !Ref AWS::StackName
 
   SeatReservationCompletionProcessorQueueMapping:
@@ -1022,8 +1133,10 @@ Resources:
       FunctionName: !Ref SeatReservationCompletionProcessor
       EventSourceArn: !GetAtt SeatReservationCompletionQueue.Arn
       Enabled: true
-      BatchSize: 1
-      MaximumBatchingWindowInSeconds: 0
+      BatchSize: !Ref SeatReservationCompletionProcessorBatchSize
+      MaximumBatchingWindowInSeconds: !FindInMap [SqsBatchingWindowBySize, !Ref SeatReservationCompletionProcessorBatchSize, Seconds]
+      ScalingConfig:
+        MaximumConcurrency: 4
       MetricsConfig:
         Metrics: [EventCount]
       FunctionResponseTypes: [ReportBatchItemFailures]
@@ -1150,7 +1263,8 @@ Resources:
                   "yAxis": {"left":{"min":0,"label":"Seconds","showUnits":false}}, "legend": {"position":"bottom"},
                   "metrics": [
                     ["AWS/SQS","ApproximateAgeOfOldestMessage","QueueName","${TigerBeetleQueue.QueueName}",{"label":"TigerBeetle Execution","color":"#7b52ab"}],
-                    ["AWS/SQS","ApproximateAgeOfOldestMessage","QueueName","${CompletionQueue.QueueName}",{"label":"TigerBeetle Completion","color":"#c04d82"}],
+                    ["AWS/SQS","ApproximateAgeOfOldestMessage","QueueName","${TigerBeetleAccountLookupQueue.QueueName}",{"label":"TigerBeetle Account Lookup","color":"#3274a1"}],
+                    ["AWS/SQS","ApproximateAgeOfOldestMessage","QueueName","${TigerBeetleCompletionQueue.QueueName}",{"label":"TigerBeetle Completion","color":"#c04d82"}],
                     ["AWS/SQS","ApproximateAgeOfOldestMessage","QueueName","${SeatReservationQueue.QueueName}",{"label":"Seat Submission","color":"#087f8c"}],
                     ["AWS/SQS","ApproximateAgeOfOldestMessage","QueueName","${SeatReservationCompletionQueue.QueueName}",{"label":"Seat Completion","color":"#469a5a"}]
                   ]
@@ -1162,7 +1276,8 @@ Resources:
                   "yAxis": {"left":{"min":0,"label":"Messages","showUnits":false}}, "legend": {"position":"bottom"},
                   "metrics": [
                     ["AWS/SQS","ApproximateNumberOfMessagesVisible","QueueName","${TigerBeetleQueue.QueueName}",{"label":"TigerBeetle Execution","color":"#7b52ab"}],
-                    ["AWS/SQS","ApproximateNumberOfMessagesVisible","QueueName","${CompletionQueue.QueueName}",{"label":"TigerBeetle Completion","color":"#c04d82"}],
+                    ["AWS/SQS","ApproximateNumberOfMessagesVisible","QueueName","${TigerBeetleAccountLookupQueue.QueueName}",{"label":"TigerBeetle Account Lookup","color":"#3274a1"}],
+                    ["AWS/SQS","ApproximateNumberOfMessagesVisible","QueueName","${TigerBeetleCompletionQueue.QueueName}",{"label":"TigerBeetle Completion","color":"#c04d82"}],
                     ["AWS/SQS","ApproximateNumberOfMessagesVisible","QueueName","${SeatReservationQueue.QueueName}",{"label":"Seat Submission","color":"#087f8c"}],
                     ["AWS/SQS","ApproximateNumberOfMessagesVisible","QueueName","${SeatReservationCompletionQueue.QueueName}",{"label":"Seat Completion","color":"#469a5a"}]
                   ]
@@ -1240,6 +1355,7 @@ Resources:
                   "yAxis": {"left":{"min":0,"label":"Records per minute","showUnits":false}}, "legend": {"position":"bottom"},
                   "metrics": [
                     ["AWS/Lambda","FailedInvokeEventCount","EventSourceMappingUUID","${TigerBeetleProcessorQueueMapping}",{"label":"TigerBeetle Execution","color":"#7b52ab"}],
+                    ["AWS/Lambda","FailedInvokeEventCount","EventSourceMappingUUID","${TigerBeetleAccountLookupQueueMapping}",{"label":"TigerBeetle Account Lookup","color":"#3274a1"}],
                     ["AWS/Lambda","FailedInvokeEventCount","EventSourceMappingUUID","${TigerBeetleCompletionProcessorQueueMapping}",{"label":"TigerBeetle Completion","color":"#c04d82"}],
                     ["AWS/Lambda","FailedInvokeEventCount","EventSourceMappingUUID","${SeatReservationProcessorQueueMapping}",{"label":"Seat Submission","color":"#087f8c"}],
                     ["AWS/Lambda","FailedInvokeEventCount","EventSourceMappingUUID","${SeatReservationCompletionProcessorQueueMapping}",{"label":"Seat Completion","color":"#469a5a"}]
@@ -1346,6 +1462,30 @@ Resources:
                   "yAxis": {"left":{"min":0,"label":"Records per minute","showUnits":false}}, "legend": {"position":"bottom"},
                   "metrics": [
                     ["AwsLambdaZigDemo/Operations","NativeStageRetries","StackName","${AWS::StackName}","Component","tigerbeetle_executor",{"label":"Native-phase retries","color":"#7b52ab"}]
+                  ]
+                }
+              },
+              {"type": "metric", "x": 8, "y": 44, "width": 8, "height": 6,
+                "properties": {
+                  "title": "TigerBeetle SQS messages per batch", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "yAxis": {"left":{"min":0,"max":10,"label":"Messages","showUnits":false}}, "legend": {"position":"bottom"},
+                  "metrics": [
+                    ["AwsLambdaZigDemo/Operations","SqsBatchMessages","StackName","${AWS::StackName}","Component","tigerbeetle_executor",{"stat":"Average","label":"Average","color":"#7b52ab"}],
+                    ["AwsLambdaZigDemo/Operations","SqsBatchMessages","StackName","${AWS::StackName}","Component","tigerbeetle_executor",{"stat":"Maximum","label":"Maximum","color":"#4d2a73"}]
+                  ]
+                }
+              },
+              {"type": "metric", "x": 16, "y": 44, "width": 8, "height": 6,
+                "properties": {
+                  "title": "TigerBeetle events per native request", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "yAxis": {"left":{"min":0,"label":"Native events","showUnits":false}}, "legend": {"position":"bottom"},
+                  "metrics": [
+                    ["AwsLambdaZigDemo/Operations","NativeBatchEvents","StackName","${AWS::StackName}","Component","tigerbeetle_executor","CommandFamily","create_accounts",{"stat":"Average","label":"Create accounts avg","color":"#658fcb"}],
+                    ["AwsLambdaZigDemo/Operations","NativeBatchEvents","StackName","${AWS::StackName}","Component","tigerbeetle_executor","CommandFamily","create_accounts",{"stat":"Maximum","label":"Create accounts max","color":"#224c83"}],
+                    ["AwsLambdaZigDemo/Operations","NativeBatchEvents","StackName","${AWS::StackName}","Component","tigerbeetle_executor","CommandFamily","create_transfers",{"stat":"Average","label":"Create transfers avg","color":"#72a77a"}],
+                    ["AwsLambdaZigDemo/Operations","NativeBatchEvents","StackName","${AWS::StackName}","Component","tigerbeetle_executor","CommandFamily","create_transfers",{"stat":"Maximum","label":"Create transfers max","color":"#2e6641"}],
+                    ["AwsLambdaZigDemo/Operations","NativeBatchEvents","StackName","${AWS::StackName}","Component","tigerbeetle_executor","CommandFamily","lookup_accounts",{"stat":"Average","label":"Lookup accounts avg","color":"#a27ac7"}],
+                    ["AwsLambdaZigDemo/Operations","NativeBatchEvents","StackName","${AWS::StackName}","Component","tigerbeetle_executor","CommandFamily","lookup_accounts",{"stat":"Maximum","label":"Lookup accounts max","color":"#623b8f"}]
                   ]
                 }
               },

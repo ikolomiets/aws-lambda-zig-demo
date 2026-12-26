@@ -188,10 +188,14 @@ AWS SDK select the regional public SQS dual-stack endpoint. SAM creates
 targets that EIGW. The same route table carries `WireGuardLambdaRoute`, the
 unchanged IPv4 `10.200.0.0/24` route to the gateway instance.
 
-TigerBeetle processor polls `TigerBeetleQueue` through Lambda's managed event-source mapping
-and uses its SDK only to send to `CompletionQueue`. The Completion processor remains
-outside the VPC. Intake and query also remain outside the customer VPC. TigerBeetle processor has no VPC attachment in steady
-disabled state.
+Lambda's five managed SQS event source mappings poll the five source queues outside
+the customer VPC. Two mappings invoke TigerBeetle processor, one for
+`TigerBeetleQueue` and one for `TigerBeetleAccountLookupQueue`. They share the
+processor's `SQS_BATCH_SIZE` limit of 10–20 records, and each allows two concurrent
+invocations. The processor uses its SDK to send results to
+`TigerBeetleCompletionQueue` and `SeatReservationCompletionQueue`. The seat
+processors, TigerBeetle Completion, Intake, and Query run outside the customer VPC.
+TigerBeetle processor has no VPC attachment in steady disabled state.
 
 ## 6. Security and IAM boundaries
 
@@ -215,8 +219,9 @@ The TigerBeetle processor security group has no ingress and only:
 
 The public IPv6 HTTPS boundary is broader than PrivateLink's private-only reach
 and endpoint policy. Queue-scoped IAM remains the service authorization
-boundary: TigerBeetle processor receives only `sqs:SendMessage` on `CompletionQueue`. The
-design accepts that tradeoff to avoid the fixed hourly and data-processing cost
+boundary. TigerBeetle processor has `sqs:SendMessage` on
+`TigerBeetleCompletionQueue` and `SeatReservationCompletionQueue`. The design
+accepts that tradeoff to avoid the fixed hourly and data-processing cost
 of an SQS interface endpoint or NAT Gateway. The EIGW itself has no fixed hourly
 or processing charge.
 
@@ -606,7 +611,7 @@ After an explicitly authorized cloud deployment, validate in this order:
    [processor command contract](TIGER_BEETLE_PROCESSOR.md#body-schema) and a known
    existing account ID in the configured cluster. Verify that the processor
    receives the account from TigerBeetle through `10.200.0.2:3000` and publishes
-   its result to `CompletionQueue`. This exercises both the routed IPv4 tunnel
+   its result to `TigerBeetleCompletionQueue`. This exercises both the routed IPv4 tunnel
    and IPv6 SQS egress without changing TigerBeetle balances. A handshake alone
    does not establish that either application path works.
 6. Reboot the gateway and repeat the interface, forwarding, handshake, and
@@ -626,7 +631,7 @@ Useful failure boundaries are:
 | Dual-stack hostname resolution fails | Confirm VPC `enableDnsSupport` and `enableDnsHostnames`, then resolve the regional SQS dual-stack hostname from an equivalent dual-stack environment |
 | IPv6 route is absent, mismatched, duplicate, or blackhole | Confirm `LambdaRouteTableId` is the Lambda subnet's effective route table and inspect `TigerBeetleProcessorSqsIpv6Route` and its EIGW target |
 | IPv6 HTTPS times out | Check IPv6 TCP/443 TigerBeetle processor security-group egress plus outbound TCP/443 and inbound TCP/1024-65535 in the effective network ACL |
-| TigerBeetle processor cannot publish Completion messages | Confirm the EIGW attachment and active `::/0` route, `Ipv6AllowedForDualStack=true`, `AWS_USE_DUALSTACK_ENDPOINT=true`, and the regional SQS dual-stack probe; IAM must still allow `sqs:SendMessage` only to `CompletionQueue` |
+| TigerBeetle processor cannot publish Completion messages | Confirm the EIGW attachment and active `::/0` route, `Ipv6AllowedForDualStack=true`, `AWS_USE_DUALSTACK_ENDPOINT=true`, and the regional SQS dual-stack probe. Check `sqs:SendMessage` on the destination completion queue. |
 | SSM or bootstrap fails | Gateway Internet route, instance role, cloud-init output, and exact SSM parameter name/version |
 
 Cloud handshake, routing, reboot recovery, rotation, and TigerBeetle checks are

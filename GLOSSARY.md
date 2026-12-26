@@ -128,14 +128,18 @@ _Avoid_: Native Request, Operation Result, Completion batch
 ## Seat reservation language
 
 **Seat Event**:
-A tenant-owned offering with a configured number of seats in each Seat Class and a reservation
-time limit. It has a description, a creation time, and a Seat Sale Window. Only its owning
+A tenant-owned offering with a configured number of seats in each Seat Class and a Reservation
+Time Limit. It has a description, a creation time, and a Seat Sale Window. Only its owning
 tenant may reserve, confirm, or check its seats.
 _Avoid_: Operation, native event
 
 **Seat Sale Window**:
 The period when a ready Seat Event accepts confirmations, from the sale start up to the sale
-end. Reservations close one reservation time limit before the sale end.
+end. New Seat Reservations close one Reservation Time Limit before the sale end.
+
+**Reservation Time Limit**:
+The duration a Seat Event sets for an unconfirmed Seat Reservation, measured from the creation
+of the hold.
 
 **Seat Class**:
 A tagged category of interchangeable seats with positive configured capacity within one Seat Event,
@@ -148,6 +152,12 @@ ready after all accounts and initial funding succeed, or failed after definitive
 failure. Failed events remain failed; only ready events admit reservations, confirmations,
 and seat checks.
 _Avoid_: Operation State, funding observation
+
+**Seat Availability**:
+The available seat count and configured capacity observed for each Seat Class when a Seat Event
+is checked. A later request to reserve seats depends on the availability and sale conditions then
+in force.
+_Avoid_: Seat Reservation, reservation guarantee
 
 **Capacity Account**:
 The Seat Event's single source account for distributing its configured seat quantities to
@@ -165,9 +175,18 @@ its Seat Classes.
 _Avoid_: Customer account
 
 **Seat Reservation**:
-A positive quantity of seats held in one specified Seat Class of a Seat Event by one successful
-reserve_seats request. Confirmation applies to the full held quantity.
+A temporary hold on a positive quantity of seats in one Seat Class of one Seat Event. Reservation
+Confirmation applies to the entire held quantity.
 _Avoid_: Operation, individual pending transfer
+
+**Reservation Confirmation**:
+The final allocation of the full quantity held by a Seat Reservation in its original Seat Class.
+Confirmed seats remain allocated beyond the Reservation Time Limit.
+
+**Reservation Expiry**:
+The end of an unconfirmed Seat Reservation when its Reservation Time Limit elapses. An expired
+hold is ineligible for Reservation Confirmation, and its seats become available once the hold
+is released.
 
 **Ledger Counter**:
 An independent bounded monotonic sequence of ledger values. Allocations may leave
@@ -178,3 +197,41 @@ _Avoid_: Globally unique ledger number
 The Ledger Counter shared by participating tenants and deployments that require
 one ledger sequence, independently of native cluster identity.
 _Avoid_: Cluster counter, tenant ledger range
+
+### Eventgoer visits
+
+**Eventgoer**:
+The participant role that explores Seat Events, checks Seat Availability, and decides whether to
+reserve seats, confirm a Seat Reservation, or leave. An Eventgoer can make multiple Visits, and
+multiple Eventgoers can act under the same Operation Tenant.
+_Avoid_: Shopper, Operation Tenant
+
+**Visit**:
+A bounded period of activity for one Eventgoer, beginning with Event discovery or opening a known
+Seat Event. It ends when the Eventgoer leaves, observes a Reservation Confirmation, or reaches an
+outcome or limit that stops further decisions.
+_Avoid_: Operation, session
+
+**Visit Policy**:
+The rules for choosing among eligible actions during a Visit, including limits on new decisions
+and delays within and between Visits.
+
+**Party Size**:
+The number of seats an Eventgoer seeks together in one Visit. It stays the same when the Eventgoer
+considers a different Seat Class.
+
+**Availability Refresh**:
+A new check of the selected Seat Event during the same Visit for an updated observation of
+Seat Availability.
+_Avoid_: Polling an existing Operation
+
+**Reservation Abandonment**:
+The outcome of a Visit that ends with an active Seat Reservation whose confirmation is no longer
+being pursued. The unconfirmed hold remains subject to Reservation Expiry.
+_Avoid_: Cancellation
+
+**Shopper** and **Purchase** are prohibited in Seat Reservation language, including all grammatical
+forms and derivatives such as *shop*, *shoppers*, *shopping*, *purchases*, *purchaser*, *purchased*,
+and *purchasing*. Use **Eventgoer** for the actor and **Visit** for the period of activity. For the
+action, use **browse Seat Events**, **check Seat Availability**, **refresh Seat Availability**,
+**reserve seats**, or **confirm a Seat Reservation**, according to what occurs.

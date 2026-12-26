@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const aws = @import("aws");
 pub const metrics = @import("operations_metrics.zig");
 
 pub const size_max = 8 * 1024;
@@ -25,6 +26,7 @@ pub const Record = struct {
     failure_code: ?[]const u8 = null,
     result_type: ?[]const u8 = null,
     http_status: ?u16 = null,
+    service_operation: ?[]const u8 = null,
     service_code: ?[]const u8 = null,
     service_http_status: ?u16 = null,
     service_request_id: ?[]const u8 = null,
@@ -86,7 +88,16 @@ pub const Context = struct {
 
     /// SDK diagnostics are borrowed only during this synchronous call, before deinit.
     pub fn aws_error(self: *const Context, err: anyerror, diagnostic: anytype) void {
-        var detail = self.aws_detail();
+        self.aws_call_error(null, err, diagnostic);
+    }
+
+    fn aws_call_error(
+        self: *const Context,
+        service_operation: ?[]const u8,
+        err: anyerror,
+        diagnostic: anytype,
+    ) void {
+        var detail = self.aws_detail(service_operation);
         if (err == error.ServiceError) {
             const code = diagnostic.kind.code();
             detail.service_code = safe_code(code);
@@ -100,9 +111,13 @@ pub const Context = struct {
     }
 
     /// The SDK's response metadata is valid only while its callback is running.
-    pub fn aws_transport_failure(self: *const Context, failure: anytype) void {
+    fn aws_transport_failure(
+        self: *const Context,
+        service_operation: []const u8,
+        failure: *const aws.http.TransportFailure,
+    ) void {
         std.debug.assert(failure.attempt > 0);
-        var detail = self.aws_detail();
+        var detail = self.aws_detail(service_operation);
         detail.transport_error = @errorName(failure.sdk_error);
         detail.transport_phase = @tagName(failure.phase);
         detail.transport_cause = @errorName(failure.cause);
@@ -114,13 +129,50 @@ pub const Context = struct {
         emit_record(&self.logger, &detail);
     }
 
-    fn aws_detail(self: *const Context) Record {
+    fn aws_detail(self: *const Context, service_operation: ?[]const u8) Record {
         var detail = self.record;
+        detail.service_operation = service_operation;
         detail.outcome = "service_error";
         detail.level = .ERROR;
         detail.result_type = null;
         detail.reason = null;
         return detail;
+    }
+};
+
+/// One synchronous SDK call. Only the local client may borrow this observer.
+pub const AwsCall = struct {
+    trace: ?*const Context,
+    service_operation: []const u8,
+    last_error: ?aws.http.RequestError = null,
+    send_failed: bool = false,
+
+    pub fn options(self: *AwsCall, base: *const aws.http.RequestOptions) aws.http.RequestOptions {
+        var result = base.*;
+        if (self.trace != null) {
+            result.transport_failure_observer = self.transport_observer();
+        }
+        return result;
+    }
+
+    pub fn transport_observer(self: *AwsCall) aws.http.TransportFailureObserver {
+        return .{ .on_failure = on_failure, .user_data = self };
+    }
+
+    fn on_failure(user_data: ?*anyopaque, failure: aws.http.TransportFailure) void {
+        const self: *AwsCall = @ptrCast(@alignCast(user_data.?));
+        self.last_error = failure.sdk_error;
+        if (failure.phase == .send) self.send_failed = true;
+        if (self.trace) |trace| trace.aws_transport_failure(self.service_operation, &failure);
+    }
+
+    pub fn report_error(self: *const AwsCall, err: anyerror, diagnostic: anytype) void {
+        const trace = self.trace orelse return;
+        // A parsed service error can follow an earlier failed transport attempt.
+        if (self.last_error) |observed| {
+            if (observed == err) return;
+        }
+        trace.aws_call_error(self.service_operation, err, diagnostic);
     }
 };
 

@@ -73,6 +73,20 @@ pub const Claims = struct {
     }
 };
 
+/// Structurally valid claims read without signature verification.
+pub const UnverifiedClaims = struct {
+    subject_bytes: [subject_size_max]u8,
+    subject_len: u8,
+    deadline: std.Io.Timestamp,
+    processor_grants: enum { absent, null_value, non_null },
+
+    pub fn subject(claims: *const UnverifiedClaims) []const u8 {
+        std.debug.assert(claims.subject_len > 0);
+        std.debug.assert(claims.subject_len <= subject_size_max);
+        return claims.subject_bytes[0..claims.subject_len];
+    }
+};
+
 const ClaimsJson = struct {
     sub: []const u8,
     exp: []const u8,
@@ -249,18 +263,51 @@ pub fn verify(
         public_key,
         parts.footer,
         "",
-    ) catch |err| return operationError(err);
+    ) catch |err| return map_token_error(err);
     defer allocator.free(payload);
 
     try verifyFooter(allocator, parts.footer, public_key);
     return verifyClaims(allocator, payload, now);
 }
 
-/// Check the wire format of a token received from Operations before emitting it.
+/// Check the wire format of a serialized token.
 pub fn validate_token_format(token: []const u8) Error!void {
     var buffers: TokenBuffers = undefined;
     defer std.crypto.secureZero(u8, std.mem.asBytes(&buffers));
     _ = try parseTokenInto(token, &buffers);
+}
+
+pub fn inspect_unverified_claims(
+    allocator: Allocator,
+    token: []const u8,
+) Error!UnverifiedClaims {
+    var buffers: TokenBuffers = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&buffers));
+    const parts = try parseTokenInto(token, &buffers);
+
+    const footer = try parse_footer(allocator, parts.footer);
+    defer footer.deinit();
+    const kid = footer.value.kid;
+    if (kid.len != paserk_id_size) return error.InvalidToken;
+    if (!std.mem.startsWith(u8, kid, paserk_id_prefix)) return error.InvalidToken;
+    var kid_bytes: [33]u8 = undefined;
+    _ = decodeBase64Url(kid[paserk_id_prefix.len..], &kid_bytes, &buffers.canonical) catch
+        return error.InvalidToken;
+
+    const payload_len = parts.signed.len - Ed25519.Signature.encoded_length;
+    const parsed = try parse_claims(allocator, parts.signed[0..payload_len]);
+    defer parsed.deinit();
+    var claims: UnverifiedClaims = .{
+        .subject_bytes = @splat(0),
+        .subject_len = @intCast(parsed.value.sub.len),
+        .deadline = parsed.value.exp.deadline,
+        .processor_grants = if (parsed.value.processor_grants.value) |grants|
+            if (grants == .null) .null_value else .non_null
+        else
+            .absent,
+    };
+    @memcpy(claims.subject_bytes[0..claims.subject_len], parsed.value.sub);
+    return claims;
 }
 
 pub fn writeClaims(writer: *std.Io.Writer, claims: *const Claims) !void {
@@ -506,12 +553,7 @@ fn verifyFooter(
     footer_json: []const u8,
     public_key: Ed25519.PublicKey,
 ) Error!void {
-    var parsed = std.json.parseFromSlice(Footer, allocator, footer_json, .{
-        .duplicate_field_behavior = .@"error",
-        .ignore_unknown_fields = false,
-        .max_value_len = footer_size_max,
-        .allocate = .alloc_if_needed,
-    }) catch |err| return operationError(err);
+    const parsed = try parse_footer(allocator, footer_json);
     defer parsed.deinit();
 
     var expected_buffer: [paserk_id_size]u8 = undefined;
@@ -521,21 +563,23 @@ fn verifyFooter(
     std.debug.assert(std.mem.startsWith(u8, parsed.value.kid, paserk_id_prefix));
 }
 
+fn parse_footer(allocator: Allocator, footer_json: []const u8) Error!std.json.Parsed(Footer) {
+    return std.json.parseFromSlice(Footer, allocator, footer_json, .{
+        .duplicate_field_behavior = .@"error",
+        .ignore_unknown_fields = false,
+        .max_value_len = footer_size_max,
+        .allocate = .alloc_if_needed,
+    }) catch |err| return map_token_error(err);
+}
+
 fn verifyClaims(
     allocator: Allocator,
     payload_json: []const u8,
     now: std.Io.Timestamp,
 ) Error!Claims {
-    if (payload_json.len > payload_size_max) return error.InvalidToken;
-    var parsed = std.json.parseFromSlice(ParsedClaims, allocator, payload_json, .{
-        .duplicate_field_behavior = .@"error",
-        .ignore_unknown_fields = false,
-        .max_value_len = payload_size_max,
-        .allocate = .alloc_always,
-    }) catch |err| return operationError(err);
+    const parsed = try parse_claims(allocator, payload_json);
     errdefer parsed.deinit();
 
-    validateSubject(parsed.value.sub) catch return error.InvalidToken;
     const expiration = parsed.value.exp;
     if (now.nanoseconds >= expiration.deadline.nanoseconds) return error.InvalidToken;
     return .{
@@ -545,6 +589,19 @@ fn verifyClaims(
         .processor_grants = parsed.value.processor_grants.value,
         .parsed = parsed,
     };
+}
+
+fn parse_claims(allocator: Allocator, payload_json: []const u8) Error!std.json.Parsed(ParsedClaims) {
+    if (payload_json.len > payload_size_max) return error.InvalidToken;
+    const parsed = std.json.parseFromSlice(ParsedClaims, allocator, payload_json, .{
+        .duplicate_field_behavior = .@"error",
+        .ignore_unknown_fields = false,
+        .max_value_len = payload_size_max,
+        .allocate = .alloc_always,
+    }) catch |err| return map_token_error(err);
+    errdefer parsed.deinit();
+    validateSubject(parsed.value.sub) catch return error.InvalidToken;
+    return parsed;
 }
 
 fn format_expiration(seconds: i64, buffer: *[expiration_utc_size]u8) error{InvalidTtl}![]const u8 {
@@ -659,7 +716,7 @@ fn days_before_year(year: i64) i64 {
     return year * 365 + leap_days;
 }
 
-fn operationError(err: anyerror) Error {
+fn map_token_error(err: anyerror) Error {
     if (err == error.OutOfMemory) return error.InternalFailure;
     return error.InvalidToken;
 }
@@ -1152,7 +1209,7 @@ test "PASETO V4.local dependency compatibility" {
     const key = "0123456789abcdef0123456789abcdef";
     const message = "zig-paseto compatibility";
     const footer = "kid=integration-test";
-    const implicit = "tenant=intake-lambda";
+    const implicit = "fixture assertion";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -1200,7 +1257,7 @@ test "PASETO V4.local rejects invalid key sizes" {
 
 test "PASETO V4.local rejects authenticated mutations" {
     const key = "0123456789abcdef0123456789abcdef";
-    const implicit = "tenant=intake-lambda";
+    const implicit = "fixture assertion";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -1235,7 +1292,7 @@ test "PASETO V4.local rejects the wrong implicit assertion" {
     var encoder = implementation.V4Local.init(allocator);
     defer encoder.deinit();
     try encoder.withMessage("zig-paseto compatibility");
-    try encoder.withImplicit("tenant=intake-lambda");
+    try encoder.withImplicit("fixture assertion");
     var random = std.Random.DefaultPrng.init(0x494d504c49434954);
     encoder.withRandom(random.random());
     const token = try encoder.encode(key);
@@ -1243,7 +1300,7 @@ test "PASETO V4.local rejects the wrong implicit assertion" {
 
     var decoder = implementation.V4Local.init(allocator);
     defer decoder.deinit();
-    try decoder.withImplicit("tenant=other");
+    try decoder.withImplicit("different assertion");
     try std.testing.expectError(
         error.PasetoInvalidPreAuthenticationHeader,
         decoder.decode(token, key),

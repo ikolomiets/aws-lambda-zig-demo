@@ -356,6 +356,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "processor_message", .module = lambda_processor_message },
             .{ .name = "operation", .module = lambda_operation },
             .{ .name = "operation_persistence", .module = lambda_operation_persistence },
+            .{ .name = "sqs_queue", .module = lambda_sqs_queue },
         },
     });
     const tiger_beetle_completion_processor_exe = b.addExecutable(.{
@@ -433,6 +434,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "seat_reservation", .module = lambda_seat },
             .{ .name = "seat_reservation_persistence", .module = lambda_seat_persistence },
             .{ .name = "seat_reservation_processor", .module = lambda_seat_submission },
+            .{ .name = "sqs_queue", .module = lambda_sqs_queue },
         },
     });
     const seat_submission_lambda = b.addExecutable(.{
@@ -845,6 +847,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "processor_message", .module = host_processor_message },
             .{ .name = "operation", .module = host_operation },
             .{ .name = "operation_persistence", .module = host_operation_persistence },
+            .{ .name = "sqs_queue", .module = host_sqs_queue },
         },
     });
     const tiger_beetle_completion_processor_tests = b.addTest(.{
@@ -911,6 +914,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "seat_reservation", .module = host_seat_reservation },
             .{ .name = "seat_reservation_persistence", .module = host_seat_persistence },
             .{ .name = "seat_reservation_processor", .module = seat_submission_mod },
+            .{ .name = "sqs_queue", .module = host_sqs_queue },
         },
     });
     const seat_submission_exe = b.addExecutable(.{
@@ -1127,6 +1131,7 @@ pub fn build(b: *std.Build) void {
         .target = lambda_target,
         .optimize = optimize,
         .root_source_file = b.path("src/outcome_log.zig"),
+        .imports = &.{.{ .name = "aws", .module = lambda_aws }},
     });
     for ([_]*std.Build.Module{
         lambda_ledger_counter,
@@ -1150,6 +1155,7 @@ pub fn build(b: *std.Build) void {
         .target = tiger_beetle_processor_target,
         .optimize = optimize,
         .root_source_file = b.path("src/outcome_log.zig"),
+        .imports = &.{.{ .name = "aws", .module = tiger_beetle_processor_aws }},
     });
     for ([_]*std.Build.Module{
         tiger_beetle_processor_sqs_queue,
@@ -1168,6 +1174,7 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
         .optimize = optimize,
         .root_source_file = b.path("src/outcome_log.zig"),
+        .imports = &.{.{ .name = "aws", .module = host_aws }},
     });
     for ([_]*std.Build.Module{
         host_ledger_counter,
@@ -1222,7 +1229,7 @@ pub fn build(b: *std.Build) void {
     });
     const runtime_test_step = b.step(
         "test-runtime",
-        "Run loopback Lambda and PASETO CLI integration tests",
+        "Run loopback Lambda, PASETO CLI and load HTTP integration tests",
     );
     const login_http_tests = b.addTest(.{ .root_module = b.createModule(.{
         .target = b.graph.host,
@@ -1292,6 +1299,147 @@ pub fn build(b: *std.Build) void {
     http_test_step.dependOn(&run_bearer_auth_tests.step);
     http_test_step.dependOn(&run_authentication_tests.step);
     const test_step = b.step("test", "Run offline Zig unit and integration tests");
+    const load_http = b.createModule(.{
+        .target = b.graph.host,
+        .optimize = .safe,
+        .root_source_file = b.path("src/load_http.zig"),
+    });
+    for ([_]bool{ false, true }) |runtime| {
+        const source = if (runtime) "tests/load_http_runtime.zig" else "tests/load_http.zig";
+        const suite = b.addTest(.{ .root_module = b.createModule(.{
+            .target = b.graph.host,
+            .optimize = .safe,
+            .root_source_file = b.path(source),
+            .imports = &.{.{ .name = "load_http", .module = load_http }},
+        }) });
+        const run = b.addRunArtifact(suite);
+        run.has_side_effects = runtime;
+        const step = if (runtime) runtime_test_step else test_step;
+        step.dependOn(&run.step);
+    }
+    const load_operation = b.createModule(.{
+        .target = b.graph.host,
+        .optimize = .safe,
+        .root_source_file = b.path("src/load_operation.zig"),
+        .imports = &.{
+            .{ .name = "load_http", .module = load_http },
+            .{ .name = "operation", .module = host_operation },
+        },
+    });
+    const load_operation_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .target = b.graph.host,
+        .optimize = .safe,
+        .root_source_file = b.path("tests/load_operation.zig"),
+        .imports = &.{
+            .{ .name = "load_http", .module = load_http },
+            .{ .name = "load_operation", .module = load_operation },
+        },
+    }) });
+    const run_load_operation_tests = b.addRunArtifact(load_operation_tests);
+    const load_operation_test_step = b.step(
+        "test-load-operation",
+        "Run scripted Operation lifecycles",
+    );
+    load_operation_test_step.dependOn(&run_load_operation_tests.step);
+    test_step.dependOn(load_operation_test_step);
+    const seat_simulator = b.createModule(.{
+        .target = b.graph.host,
+        .optimize = .safe,
+        .root_source_file = b.path("src/seat_simulator.zig"),
+        .imports = &.{
+            .{ .name = "load_http", .module = load_http },
+            .{ .name = "load_operation", .module = load_operation },
+            .{ .name = "operation", .module = host_operation },
+            .{ .name = "seat_reservation", .module = host_seat_reservation },
+        },
+    });
+    const seat_simulator_test_step = b.step(
+        "test-seat-simulator",
+        "Run scripted Seat Reservation visits and CLI tests",
+    );
+    const seat_simulator_test = b.addTest(.{ .root_module = b.createModule(.{
+        .target = b.graph.host,
+        .optimize = .safe,
+        .root_source_file = b.path("tests/seat_simulator.zig"),
+        .imports = &.{
+            .{ .name = "load_http", .module = load_http },
+            .{ .name = "operation", .module = host_operation },
+            .{ .name = "seat_reservation", .module = host_seat_reservation },
+            .{ .name = "seat_simulator", .module = seat_simulator },
+        },
+    }) });
+    const run_seat_simulator_test = b.addRunArtifact(seat_simulator_test);
+    seat_simulator_test_step.dependOn(&run_seat_simulator_test.step);
+    const seat_simulator_cli = b.createModule(.{
+        .target = b.graph.host,
+        .optimize = optimize,
+        .link_libc = true,
+        .root_source_file = b.path("src/seat_simulator_cli.zig"),
+        .imports = &.{
+            .{ .name = "load_http", .module = load_http },
+            .{ .name = "load_operation", .module = load_operation },
+            .{ .name = "operation", .module = host_operation },
+            .{ .name = "paseto", .module = host_paseto },
+            .{ .name = "seat_reservation", .module = host_seat_reservation },
+            .{ .name = "seat_simulator", .module = seat_simulator },
+        },
+    });
+    const seat_simulator_exe = b.addExecutable(.{
+        .name = "seat-simulator",
+        .root_module = seat_simulator_cli,
+    });
+    const install_seat_simulator = b.addInstallArtifact(seat_simulator_exe, .{});
+    b.getInstallStep().dependOn(&install_seat_simulator.step);
+    b.step("build-seat-simulator", "Build the host Seat Reservation simulator")
+        .dependOn(&install_seat_simulator.step);
+    const seat_simulator_cli_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .target = b.graph.host,
+        .optimize = .safe,
+        .root_source_file = b.path("tests/seat_simulator_cli.zig"),
+        .imports = &.{
+            .{ .name = "seat_simulator_cli", .module = seat_simulator_cli },
+            .{ .name = "load_http", .module = load_http },
+            .{ .name = "operation", .module = host_operation },
+            .{ .name = "paseto", .module = host_paseto },
+        },
+    }) });
+    const run_seat_simulator_cli_tests = b.addRunArtifact(seat_simulator_cli_tests);
+    seat_simulator_test_step.dependOn(&run_seat_simulator_cli_tests.step);
+    test_step.dependOn(seat_simulator_test_step);
+    const seat_simulator_interrupt = b.addExecutable(.{
+        .name = "seat-simulator-interrupt-test",
+        .root_module = b.createModule(.{
+            .target = b.graph.host,
+            .optimize = .safe,
+            .root_source_file = b.path("tests/seat_simulator_interrupt.zig"),
+            .imports = &.{
+                .{ .name = "seat_simulator_cli", .module = seat_simulator_cli },
+                .{ .name = "load_http", .module = load_http },
+            },
+        }),
+    });
+    const run_seat_simulator_interrupt = b.addRunArtifact(seat_simulator_interrupt);
+    run_seat_simulator_interrupt.has_side_effects = true;
+    runtime_test_step.dependOn(&run_seat_simulator_interrupt.step);
+    const seat_simulator_live = b.addExecutable(.{
+        .name = "seat-simulator-live-test",
+        .root_module = b.createModule(.{
+            .target = b.graph.host,
+            .optimize = .safe,
+            .root_source_file = b.path("tests/seat_simulator.zig"),
+            .imports = &.{
+                .{ .name = "seat_simulator_cli", .module = seat_simulator_cli },
+                .{ .name = "load_http", .module = load_http },
+                .{ .name = "operation", .module = host_operation },
+                .{ .name = "paseto", .module = host_paseto },
+                .{ .name = "seat_reservation", .module = host_seat_reservation },
+                .{ .name = "seat_simulator", .module = seat_simulator },
+            },
+        }),
+    });
+    const run_seat_simulator_live = b.addRunArtifact(seat_simulator_live);
+    run_seat_simulator_live.has_side_effects = true;
+    runtime_test_step.dependOn(&run_seat_simulator_live.step);
     test_step.dependOn(&run_log_tests.step);
     test_step.dependOn(&run_seat_metrics_tests.step);
     test_step.dependOn(&run_seat_reservation_tests.step);

@@ -9,18 +9,17 @@ updates, operational commands, and cleanup.
 
 SAM deploys seven Lambda functions as one CloudFormation-managed stack. It creates
 their execution roles, one public HTTP API for intake and query, the DynamoDB
-operations table, the TigerBeetle queue sent by intake and consumed by the TigerBeetle processor,
-and the Completion queue sent by the TigerBeetle processor and consumed by the Completion processor.
-It also creates seat submission/completion queues, durable Events and an owned or
+operations table, five SQS source queues and mappings, durable Events, and an owned or
 referenced Ledger Counter table. The data flows are:
 
 ```text
-intake -> TigerBeetleQueue -> tiger-beetle-processor -> CompletionQueue -> tiger-beetle-completion-processor -> DynamoDB
-intake -> SeatReservationQueue -> seat-reservation-processor -> TigerBeetleQueue
+intake -> TigerBeetleQueue -> tiger-beetle-processor -> TigerBeetleCompletionQueue -> tiger-beetle-completion-processor -> DynamoDB
+intake -> SeatReservationQueue -> seat-reservation-processor
+  -> TigerBeetleAccountLookupQueue (check_seats) or TigerBeetleQueue (native writes)
   -> tiger-beetle-processor -> SeatReservationCompletionQueue -> seat-reservation-completion-processor -> DynamoDB
 ```
 
-Seat submission sends local rejections directly to seat completion. Events and
+Seat submission sends local reads and rejections directly to seat completion. Events and
 Ledger Counters are retained independently of the Operations TTL.
 
 The Authentication Lambda serves GitHub exchange, managed sign-in, and Processor
@@ -201,7 +200,8 @@ zig build package --release -Darch=arm
 
 The build also installs the host-native `paseto` utility and the local command
 implementations invoked by `persistence.sh`, `queue.sh`, `events.sh`, and
-`ledger-counter.sh`. The utilities can also be built separately with
+`ledger-counter.sh`, along with the [offline Seat Reservation simulator](LOAD_SIMULATOR.md#run-settings-and-shutdown).
+The Events and Ledger Counter utilities can also be built separately with
 `zig build build-events` and `zig build build-ledger-counter`.
 Each Lambda zip
 contains only its handler's root-level `bootstrap`.
@@ -326,7 +326,8 @@ Both commands should report that `template.yaml` is valid.
 - `SeatReservationProcessor` and `SeatReservationCompletionProcessor`: Lambda functions with generated execution roles
 - `SeatReservationProcessorQueueMapping` and `SeatReservationCompletionProcessorQueueMapping`: SQS event-source mappings
 - `TigerBeetleQueue`: `AWS::SQS::Queue`
-- `CompletionQueue`: `AWS::SQS::Queue`
+- `TigerBeetleAccountLookupQueue`: standard SQS queue for admitted `check_seats` requests
+- `TigerBeetleCompletionQueue`: `AWS::SQS::Queue`
 - `IntakeFunction`: `AWS::Serverless::Function`
 - `QueryFunction`: `AWS::Serverless::Function`
 - `OperationsApi`: `AWS::Serverless::HttpApi` and its generated `$default` stage
@@ -343,6 +344,7 @@ Both commands should report that `template.yaml` is valid.
 - `TigerBeetleProcessor`: `AWS::Serverless::Function`
 - `TigerBeetleProcessorRole`: `AWS::IAM::Role`
 - `TigerBeetleProcessorQueueMapping`: `AWS::Lambda::EventSourceMapping`
+- `TigerBeetleAccountLookupQueueMapping`: `AWS::Lambda::EventSourceMapping` for the same processor
 - `TigerBeetleCompletionProcessor`: `AWS::Serverless::Function`
 - `TigerBeetleCompletionProcessorRole`: `AWS::IAM::Role`
 - `TigerBeetleCompletionProcessorQueueMapping`: `AWS::Lambda::EventSourceMapping`
@@ -446,8 +448,8 @@ The query function receives its own inline policy containing only
 The TigerBeetle processor function uses the same `provided.al2023` ARM64 runtime, 128 MB
 memory, a 15-second timeout, and basic logging policy. It has no Function URL
 or authentication configuration. Its explicit role grants queue-scoped
-polling permissions for `TigerBeetleQueue` and `sqs:SendMessage` only for
-`CompletionQueue` and `SeatReservationCompletionQueue`. It has no DynamoDB permission. When the gateway is enabled,
+polling permissions for `TigerBeetleQueue` and `TigerBeetleAccountLookupQueue` and `sqs:SendMessage` only for
+`TigerBeetleCompletionQueue` and `SeatReservationCompletionQueue`. It has no DynamoDB permission. When the gateway is enabled,
 the role also receives the six EC2 network-interface actions required by a
 VPC-attached Lambda. The function receives `COMPLETION_QUEUE_URL` plus the
 TigerBeetle settings.
@@ -463,24 +465,26 @@ the stack.
 
 The Completion processor function uses `provided.al2023`, ARM64, 128 MB, and a 15-second
 timeout. It has no Function URL, authentication configuration, or VPC
-attachment. Its explicit role can poll only `CompletionQueue` and can call
+attachment. Its explicit role can poll only `TigerBeetleCompletionQueue` and can call
 only `dynamodb:UpdateItem` on `OperationsTable`. It reads
 `OPERATIONS_TABLE_NAME` and `METRICS_STACK_NAME` from the environment.
 
 Both seat processors use `provided.al2023`, ARM64, 128 MiB and a 15-second
 timeout, with basic CloudWatch logging, no Function URL and no VPC attachment.
-Their mappings use batch size 1, zero batching delay and
-`ReportBatchItemFailures`, without `ScalingConfig` or a reserved concurrency cap.
-Each standard seat queue has 90-second visibility, default retention and no
-redrive policy. Existing native mappings retain batch sizes 10 and 1.
+Their mappings default to a batch size of 10, with zero batching delay and
+`ReportBatchItemFailures`. Each mapping sets `ScalingConfig.MaximumConcurrency`
+to 4. Additional messages wait in the mapping's queue when four invocations are
+in flight. Both functions draw from the Region's unreserved Lambda concurrency.
+See [SQS queue settings and retention](#sqs-queue-settings-and-retention) for
+source retention and retry exhaustion.
 
 The stack owns the Operations CloudWatch dashboard and four metric filters
-on the Operations API access log group. All four SQS event source mappings
+on the Operations API access log group. All five SQS event source mappings
 enable `EventCount` metrics.
 
 | Function | Table permissions | Queue permissions |
 | --- | --- | --- |
-| Seat submission | `GetItem`/`PutItem`/`Query` on Events; `GetItem`/`UpdateItem` on the selected counter table | Poll seat submissions; send native work and seat completions |
+| Seat submission | `GetItem`/`PutItem`/`Query` on Events; `GetItem`/`UpdateItem` on the selected counter table | Poll `SeatReservationQueue`. Publish to `TigerBeetleQueue`, `TigerBeetleAccountLookupQueue`, and `SeatReservationCompletionQueue`. |
 | Seat completion | `GetItem`/`UpdateItem` on Events and Operations | Poll seat completions |
 
 Polling grants `sqs:ReceiveMessage`, `sqs:DeleteMessage` and
@@ -491,7 +495,9 @@ finalization and coherent readback use underlying item permissions, as described
 Events and Operations share this stack's account and Region.
 
 Submission receives `EVENTS_TABLE_NAME`, `LEDGER_COUNTER_TABLE_NAME`,
-`LEDGER_COUNTER_ID`, `TigerBeetleQueue` and `SeatReservationCompletionQueue`.
+`LEDGER_COUNTER_ID`, `TigerBeetleQueue`, `TigerBeetleAccountLookupQueue`, and
+`SeatReservationCompletionQueue`. It validates all three destination queue URL bindings
+at startup.
 Completion receives `EVENTS_TABLE_NAME` and `OPERATIONS_TABLE_NAME`. Neither
 seat function receives a native cluster ID or links the native client.
 
@@ -520,10 +526,10 @@ and do not authorize deployment.
 
 The least-privilege boundary is deliberate: intake creates an Operation and
 routes `"name":"TigerBeetle"` to `TigerBeetleQueue`; query reads the table;
-TigerBeetle processor polls `TigerBeetleQueue` and publishes results to
-`CompletionQueue` or seat completion; and
-the Completion processor polls `CompletionQueue` and updates the table. Lambda's managed
-event-source pollers consume all four source queues outside the function
+TigerBeetle processor consumes both execution queues and publishes results to
+`TigerBeetleCompletionQueue` or seat completion; and
+the Completion processor polls `TigerBeetleCompletionQueue` and updates the table. Lambda's managed
+event-source pollers consume all five source queues outside the function
 environment. Therefore only TigerBeetle processor's AWS SDK `SendMessage` call needs the
 VPC SQS egress path. Completion remains outside the VPC and reaches DynamoDB
 normally.
@@ -537,18 +543,15 @@ address-syntax validation during cold start. `deploy.sh` exposes matching
 `--tigerbeetle-cluster-id` and `--tigerbeetle-addresses` options plus matching
 environment overrides.
 
-The TigerBeetle processor event source mapping is enabled with `BatchSize: 10`,
-`MaximumBatchingWindowInSeconds: 0`, and `ReportBatchItemFailures`. Neither this
-mapping nor the Completion mapping configures `ScalingConfig` or maximum
-concurrency. Lambda can therefore use its standard low-traffic SQS scaling
-optimization to reduce polling requests while the queues are quiet, without
-promising a fixed request rate. Under heavy traffic, more
-concurrent TigerBeetle processors may increase demand for TigerBeetle's default
-64 client sessions. Warm processors retain native clients, so invocation
-concurrency is not a client-session count; monitor session errors, processing
-errors, and queue backlog under load. Lambda polls the queue and invokes
-TigerBeetle processor with SQS events. The mapping remains enabled when the
-managed WireGuard gateway is disabled; operators must provide another trusted
+The `TigerBeetleQueue` mapping defaults to 20 records and a one-second batching
+window. The `TigerBeetleAccountLookupQueue` mapping delivers up to ten records
+with a zero-second batching window. The processor uses the same configured
+execution limit for both queues. Each mapping allows two concurrent invocations,
+for up to four concurrent TigerBeetle processor invocations across both queues.
+Additional work waits in the corresponding queue when its mapping is busy.
+Warm processors retain native clients across invocations. Monitor client-session
+errors, processing errors, and queue backlog under load. Both mappings remain
+enabled when the managed WireGuard gateway is disabled. Operators must provide another trusted
 route to the configured TigerBeetle address or accept timeout-driven
 partial-batch retries. Each record is a minimal Processor Message with canonical `operation_id`,
 trusted `tenant`, JSON `body`, explicit `context` and `processor_grants`, and an optional internal
@@ -570,15 +573,19 @@ its outgoing `body`, without a `type`/`payload` wrapper. See the maintained
 Each fully determined output is one SQS message. The input route overrides `COMPLETION_QUEUE_URL`;
 TigerBeetle chooses no outgoing route. Sends are serial; the first failed or ambiguous send stops
 publication and retries its source and every unpublished source. Successful earlier sends stay
-acknowledged. At most ten sends are needed for a ten-record invocation, rather than one aggregate.
+acknowledged. A full invocation can send up to 20 individual results.
 
-TigerBeetleCompletionProcessor uses `BatchSize: 1`, zero batching delay, and
-`ReportBatchItemFailures`. It interprets each native result body and computes the stored terminal
-Result. First-member `exists` with a linked-failed suffix is successful replay; other definite
-creation rejections, skipped transfers, missing lookups and admission diagnostics produce FAILURE.
+TigerBeetleCompletionProcessor defaults to a batch size of one, with zero batching delay and
+`ReportBatchItemFailures`. Its mapping sets `ScalingConfig.MaximumConcurrency`
+to 4. Additional results wait in the completion queue when four invocations are
+in flight. The processor interprets each native result body and computes the
+stored terminal Result. First-member `exists` with a linked-failed suffix
+indicates successful replay. Other definite creation rejections, skipped
+transfers, missing lookups and admission diagnostics produce FAILURE.
 The executor retains chain classification needed to decide whether transfers can run.
 
-The final processor issues one ID-only conditional `UpdateItem` requiring stored `SUBMITTED`.
+For each valid result, the final processor issues an ID-only conditional `UpdateItem`
+requiring stored `SUBMITTED`.
 A successful write sets `COMPLETED`, the existing `{type,payload}` Result, the actual write-time
 `last_updated`, and `expires_at` exactly 86,400 seconds later. No read or tenant/hash comparison
 is required. Missing/already completed items acknowledge as conflicts, preserving the first Result.
@@ -587,91 +594,14 @@ bodies too large to wrap produce deterministic failure diagnostics. Executor adm
 room for that wrapper. Malformed message envelopes acknowledge without writes; allocation and
 transient DynamoDB failures retry the individual message.
 
-The final function retains its 15-second timeout, 128 MiB memory, non-VPC configuration and
-90-second queue visibility timeout. Each invocation now makes at most one completion write.
+The Completion processor uses a 15-second timeout and 128 MiB of memory and runs
+outside the VPC. See [SQS queue settings and retention](#sqs-queue-settings-and-retention)
+for the visibility timeout.
 
-### Processor message rollout
-
-For the Internal ULID rollout, update Operations table readers, queue consumers, and host
-tools before enabling the updated Intake and CLI create paths. Older decoders reject the new
-DynamoDB attribute and envelope field. Updated readers accept existing rows and queued
-messages without the `internal_ulid` key, which decodes as `u128` zero. A matching retry of
-such an Operation keeps zero and omits the key in its outgoing message. For rollback, keep
-compatible readers until rows containing the attribute have
-expired and been deleted and messages containing it have drained, including replayable
-dead-letter messages.
-
-When switching seat reservation and confirmation to ULID-based transfer IDs,
-pause submissions and let outstanding work finish before updating the Seat
-Reservation submission handler. Replaying an Operation that already dispatched
-with a generated transfer ID across this cutover can submit a second transfer
-under the new ID. Existing native messages retain their original IDs in Body
-and Context. Use the same cutover order when reverting the handler.
-
-The internal envelope requires trusted tenant, explicit Context, and explicit `processor_grants`.
-Messages missing required metadata are invalid and acknowledge without native work or completion
-writes. Intake derives tenant and Processor Grants from the verified PASETO, using null for an
-omitted grant, and supplies null Context. Stored Operations, public Results, and the input hash
-are independent of the grant.
-
-Deploy compatible producers and consumers together through full deployment before using code-only
-`--dev` sync. The codec has no dual parser. Stop producers and drain incompatible queued, delayed
-and in-flight messages, including retained dead-letter messages eligible for later replay, before
-replacing the pipeline and updating queue tooling. Resume submissions after the pipeline is updated.
-Start issuing grant-bearing tokens after both Intake and Query support the claim. Existing two-claim
-tokens produce `processor_grants: null` in new messages. Re-submit incompatible historical work
-through authenticated Intake as needed. Build validation does not refresh zip packages automatically.
-
-For rollback, stop grant-bearing token issuance and let issued tokens expire before reverting the
-verifiers. Pause producers and drain new-format messages, including replayable dead-letter messages
-and messages with null grants, before restoring the old envelope decoders.
-
-Before switching the SeatReservation processor to command lists, pause submissions using
-flat grants or grants with a singular `command` field. Drain or retire matching queued,
-delayed, and in-flight work, including dead-letter messages eligible for replay. After
-deployment, reissue restricted tokens using the
-[SeatReservation grant shape](SEAT_RESERVATION.md#rejection-workflow).
-Use `reserve_seats` in the list when migrating a `reserve_seat` grant. Use a new
-Operation UUID when resubmitting a request that already completed with `invalid_request`.
-
-For [`get_event`](SEAT_RESERVATION.md#event-details-workflow), activate the updated
-Seat Reservation completion handler before the updated submission handler. The
-completion handler accepts the new Event details success Body alongside the existing
-messages. If rolling back, stop new `get_event` submissions and drain their queued
-and in-flight work, including completions, before reverting the completion handler.
-
-For [`get_events`](SEAT_RESERVATION.md#event-listing-workflow), apply the Events
-table's new Query permission through a full SAM deployment. Enable callers
-after both Seat Reservation handlers and submission IAM are current. When
-updating function code separately, activate completion support before the
-submission handler. For rollback, stop new list submissions and drain queued
-and in-flight list work, including completions, before reverting completion support.
-
-For [reservation UUIDs](SEAT_RESERVATION.md#commands) and
-[confirmation IDs](SEAT_RESERVATION.md#confirmation-workflow), pause Seat
-Reservation submissions and drain or retire queued, delayed and in-flight
-confirmation work, including native completions and replayable dead-letter
-messages. Earlier confirmation Context lacks the posting ID required to produce
-the new Result. Activate the updated completion handler before the submission
-handler. It can finish earlier Reserve work with decimal transfer IDs.
-Update callers to send `reservation_id` and Result consumers to read
-`confirmation_id` before resuming submissions.
-
-Saved decimal Results remain readable. To confirm a hold from one of those
-Results, convert the decimal `reservation_id` to hexadecimal using exact
-128-bit or arbitrary-precision arithmetic. Pad it on the left to 32 lowercase
-hex digits and group them as 8-4-4-4-12 with hyphens. For example, `123` becomes
-`00000000-0000-0000-0000-00000000007b`. The conversion preserves the native
-transfer and its original expiry. Event metadata and TigerBeetle records need
-no migration.
-
-For rollback, pause submissions and drain Reserve and Confirm work carrying
-the new Context before reverting either handler. Previously completed
-Operations keep their saved Results.
-
-Per-message routing does not expand IAM: the template still permits the executor to send only to
-CompletionQueue. Adding an internal processor destination requires an explicit send grant and
-appropriate queue policy. An unauthorized override fails publication and follows normal retries.
+Per-message routing uses the executor's existing send grants on
+`TigerBeetleCompletionQueue` and `SeatReservationCompletionQueue`. Adding an
+internal processor destination requires an explicit send grant and appropriate
+queue policy. An unauthorized override fails publication and follows normal retries.
 No arbitrary queue access or chain orchestration is introduced. Individual publication increases
 SQS send requests and final Lambda invocations to one per operation; measure the added cost/latency
 before changing invocation timeouts or queue visibility settings.
@@ -707,26 +637,63 @@ single Completion message.
 The second intake inline-policy statement grants that function only
 `SendMessage` access to this stack's TigerBeetle queue. The handler sends a
 compact Processor Message containing the trusted tenant, Processor Grants, null Context, and original
-Body, and has no receive, delete, purge, or queue-management permissions. TigerBeetle processor receives its separate TigerBeetle queue
-queue-scoped poller policy and Completion queue-scoped `SendMessage` policy.
+Body, and has no receive, delete, purge, or queue-management permissions. TigerBeetle processor
+receives a poller policy scoped to both execution queues and a `SendMessage` policy scoped to
+both Completion queues.
 Completion receives its separate Completion queue-scoped poller policy and
 table-scoped `UpdateItem`; neither role grants queue-management access. The
 `queue.sh` command uses the local caller's AWS identity and does not expand any
 Lambda role. Its `receive` command competes with the selected queue's enabled
-event source mapping: TigerBeetle processor for `TigerBeetleQueue` or the Completion processor for
-`CompletionQueue`.
+event source mapping. Both execution queues feed TigerBeetle processor.
+`TigerBeetleCompletionQueue` feeds the Completion processor.
 
-`TigerBeetleQueue` and `CompletionQueue` are standard queues with 90-second
-visibility timeouts, six times
-their consumer functions' 15-second timeouts. The template does not configure
-FIFO behavior or a dead-letter queue for either queue. No additional
-retention or replay path is introduced. `DeletionPolicy: Delete` and
-`UpdateReplacePolicy: Delete` mean deleting the stack or replacing either
-queue permanently deletes its queued messages; retries do not outlive the
-queue's configured retention period.
-`TigerBeetleQueue` has that exact fixed physical name, while CloudFormation
-generates the Completion queue name. Renaming from the former queue resource
-replaces it and deletes any messages left in the old queue under these policies.
+`TigerBeetleQueue` has that exact fixed physical name. CloudFormation generates
+the account lookup and Completion queue names. Renaming the fixed queue resource
+replaces it and deletes any messages left in the old queue under its delete policy.
+
+### SQS queue settings and retention
+
+All five source queues are standard SQS queues with four-day retention. Each
+event source mapping uses `ReportBatchItemFailures` and enables `EventCount`.
+
+| Source queue | SAM batch size parameter | Default | Supported range |
+| --- | --- | ---: | ---: |
+| `TigerBeetleQueue` | `TigerBeetleProcessorBatchSize` | 20 | 10–20 |
+| `TigerBeetleAccountLookupQueue` | Fixed mapping batch size | 10 | 10 |
+| `TigerBeetleCompletionQueue` | `TigerBeetleCompletionProcessorBatchSize` | 1 | 1–20 |
+| `SeatReservationQueue` | `SeatReservationProcessorBatchSize` | 10 | 1–20 |
+| `SeatReservationCompletionQueue` | `SeatReservationCompletionProcessorBatchSize` | 10 | 1–20 |
+
+Each parameter sets its configurable mapping's `BatchSize` and its Lambda's
+`SQS_BATCH_SIZE`. Both execution mappings use the same Lambda, whose
+`SQS_BATCH_SIZE` comes from `TigerBeetleProcessorBatchSize`. Supply a whole decimal
+number in the supported range. For configurable mappings the stack selects a batching
+window of zero seconds for sizes 1–10 and one second for sizes 11–20. The lookup
+mapping always uses zero seconds. With a nonzero
+window and very low queue traffic, Lambda can wait up to 20 seconds before invoking
+the processor. [AWS SQS batching behavior](https://docs.aws.amazon.com/lambda/latest/dg/with-sqs.html)
+
+The Lambda reads `SQS_BATCH_SIZE` at cold start and rejects missing or invalid
+configuration. Invocations can contain fewer records than the configured maximum.
+All six queues have a 20-second visibility timeout. The visibility timer starts
+when SQS delivers a message to the poller. The SQS processors have 15-second
+Lambda timeouts, leaving five seconds for batching, dispatch, and acknowledgment
+when an invocation uses its full time budget. A message can become eligible for
+redelivery if it is still in flight when its visibility timeout expires.
+
+Each source queue allows three receives, including the initial receive, before
+SQS moves an exhausted message to the shared standard `DeadLetterQueue`. The DLQ
+has one-day retention and no redrive policy, consumer, or automatic replay.
+After transfer, expiration uses the original enqueue time. A message
+that transfers after two hours has about 22 hours left. A message that transfers
+at one day old or older is already eligible to expire. Source queue retention
+continues to apply before transfer. [Amazon SQS dead-letter queue retention](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/setting-up-dead-letter-queue-retention.html)
+
+Exhausted messages expire without reconciliation. An Operation can remain
+`SUBMITTED`, and previously committed native effects remain intact.
+[Stack cleanup](#13-delete-the-sam-stack) deletes all six queues and their contents.
+
+### Operations table
 
 The operations table uses on-demand `PAY_PER_REQUEST` billing and has one
 string partition key named `id`. It has no sort key, secondary indexes,
@@ -931,8 +898,16 @@ Full deployment configures the following settings on the `$default` stage:
 
 | Route | SAM rate parameter (requests/second) | Default | SAM burst parameter | Default |
 | --- | --- | ---: | --- | ---: |
-| `POST /operations` | `SubmissionThrottlingRateLimit` | 10 | `SubmissionThrottlingBurstLimit` | 20 |
-| `GET /operations/{id}` | `QueryThrottlingRateLimit` | 50 | `QueryThrottlingBurstLimit` | 100 |
+| `POST /operations` | `SubmissionThrottlingRateLimit` | 200 | `SubmissionThrottlingBurstLimit` | 40 |
+| `GET /operations/{id}` | `QueryThrottlingRateLimit` | 600 | `QueryThrottlingBurstLimit` | 120 |
+
+The template sets reserved concurrency to 50 for Intake and 150 for Query.
+These settings dedicate 200 executions from the regional Lambda quota and cap
+each function at its reservation. The deployment Region needs room for both
+reservations and the regional unreserved minimum. With the standard AWS
+minimum of 100 unreserved executions and no other reservations, the regional
+quota must be at least 300. Apply the settings with a full stack update.
+[AWS Lambda concurrency quotas](https://docs.aws.amazon.com/lambda/latest/dg/lambda-concurrency.html#concurrency-quotas)
 
 `deploy.sh` accepts `SUBMISSION_THROTTLING_RATE_LIMIT`,
 `SUBMISSION_THROTTLING_BURST_LIMIT`, `QUERY_THROTTLING_RATE_LIMIT`, and
@@ -944,10 +919,11 @@ defaults when unset; it does not inherit throttle values saved in `samconfig.tom
 or read previous stack throttle values. Repeat custom values in the environment or
 options on later full deployments to retain them.
 
-For example, with deployment credentials and PASETO keys configured as above:
+For example, apply route throttles to an existing stack with a
+[SAM template update](#sam-template-updates):
 
 ```sh
-./deploy.sh --profile dev --region ca-central-1 --stack-name aws-lambda-zig-demo \
+./deploy.sh --sam --profile dev --region ca-central-1 --stack-name aws-lambda-zig-demo \
   --submission-throttling-rate-limit 12.5 --submission-throttling-burst-limit 25 \
   --query-throttling-rate-limit 60 --query-throttling-burst-limit 120
 ```
@@ -955,10 +931,10 @@ For example, with deployment credentials and PASETO keys configured as above:
 For direct SAM deployment, supply these same four SAM parameter names through
 `sam deploy --guided` or add them to the existing `--parameter-overrides` list;
 SAM can save them in local `samconfig.toml` for later direct SAM deployments.
-Keep all other required parameters when supplying that list. Throttle changes
-require a full stack update. `--dev` syncs function code only, ignores throttle
+Keep all other required parameters when supplying that list. Both a full deployment
+and `--sam` apply throttle changes. `--dev` syncs function code, ignores throttle
 environment values, and rejects explicit throttle options. `--cleanup` also
-rejects those options. Changing throttles does not change processor concurrency.
+rejects those options.
 
 [AWS documents route throttles](https://docs.aws.amazon.com/apigateway/latest/developerguide/http-api-throttling.html)
 as best-effort targets with account/Region constraints. Local template and mocked
@@ -1292,10 +1268,10 @@ Stack Name: aws-lambda-zig-demo
 AWS Region: ca-central-1
 Parameter IntakeFunctionName: <existing-physical-name-or-intake-lambda>
 Parameter QueryFunctionName: query-lambda
-Parameter SubmissionThrottlingRateLimit: 10
-Parameter SubmissionThrottlingBurstLimit: 20
-Parameter QueryThrottlingRateLimit: 50
-Parameter QueryThrottlingBurstLimit: 100
+Parameter SubmissionThrottlingRateLimit: 200
+Parameter SubmissionThrottlingBurstLimit: 40
+Parameter QueryThrottlingRateLimit: 600
+Parameter QueryThrottlingBurstLimit: 120
 Parameter TigerBeetleProcessorName: tiger-beetle-processor
 Parameter TigerBeetleCompletionProcessorName: tiger-beetle-completion-processor
 Parameter LambdaPrincipal: *
@@ -1632,14 +1608,22 @@ billing, has only the `id` string partition key, and has no local or global
 secondary indexes. It then resolves the `TigerBeetleQueue` physical resource and calls
 `GetQueueAttributes` to print a concise SQS summary. This probe verifies that
 the deployed queue can be queried but does not enforce SQS attribute values.
-Resolve and inspect `CompletionQueue` separately when verifying the complete
-deployment:
+
+For an existing stack with the logical ID `CompletionQueue`, use a
+[CloudFormation stack refactor](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/stack-refactoring.html)
+to map it to `TigerBeetleCompletionQueue` before a regular stack update.
+Confirm in the refactor preview that the mapping preserves the physical queue.
+A regular update that changes the logical ID creates a new queue and deletes
+the old one, including any messages still on it.
+
+Resolve and inspect `TigerBeetleCompletionQueue` separately when verifying the
+complete deployment:
 
 ```sh
 completion_queue_url="$(
   aws cloudformation describe-stack-resource \
     --stack-name aws-lambda-zig-demo \
-    --logical-resource-id CompletionQueue \
+    --logical-resource-id TigerBeetleCompletionQueue \
     --query StackResourceDetail.PhysicalResourceId \
     --output text \
     --profile dev \
@@ -1931,7 +1915,53 @@ wire contract, usage across invocations, and the DynamoDB SDK commands.
 Gateway-generated preflights and headers, effective IAM, TTL cleanup, and
 GitHub approval require separate checks on an authorized deployment.
 
+### SAM template updates
+
+Use `./deploy.sh --sam` to apply template changes, including Lambda configuration,
+from the checkout's `template.yaml` to an existing stack. The script reuses the S3 Lambda packages
+referenced by the deployed stack, including object versions where configured.
+It skips Zig builds, Lambda package uploads, and Operations API smoke probes.
+It automatically checks and executes the CloudFormation change set and waits for
+the update to complete. New Lambda packages and changes to Lambda versions,
+aliases, layers, or nested stacks require a full deployment.
+
+The mode uses the AWS and SAM CLIs and `jq`. It requires an SSO-backed profile
+with access to read and update the stack and stage the SAM template. When a
+parameter default in `template.yaml` differs from the deployed
+template's default, `--sam` applies the edited value to the existing stack. New
+parameters use their template defaults. Other existing parameters retain their
+deployed values. The [route throttle options](#route-throttle-configuration) and
+their environment variables take precedence over template defaults for those settings.
+
+```sh
+./deploy.sh --sam --profile dev --region ca-central-1 --stack-name aws-lambda-zig-demo
+```
+
+Add `--dry-run` to create and check the change set for manual inspection. The same
+SSO and template staging permissions apply to the dry run.
+
+Before deploying the account lookup queue update, raise any existing
+`TigerBeetleProcessorBatchSize` below 10 to at least 10. `--sam` retains the
+deployed value for this parameter when its template default is unchanged. Apply
+the new queue, mapping, permissions, and Seat Submission environment binding
+before syncing the updated code, or use a full SAM deployment with the current
+Lambda packages and a supported parameter value.
+
 ### Development code updates
+
+When the deployed processors support the requested `SQS_BATCH_SIZE`, use
+`./deploy.sh --sam` to apply edited batch size defaults. Each parameter updates
+the event source mapping, its batching window, and the Lambda environment in the
+same stack update. For an existing stack with older Completion or Seat processor
+code that accepts up to ten, update the code before using `--sam` to set a larger
+size. To supply an explicit batch size, use a
+[full SAM deployment's parameter overrides](#6-deploy-with-sam-guided-mode).
+During a CloudFormation update, an event source mapping can temporarily deliver
+more records than the function's current `SQS_BATCH_SIZE`. The function validates
+the full SQS event and processes up to its current limit in delivery order. It
+reports the deferred records by SQS message ID alongside any ordinary retries in
+`batchItemFailures`. Successful records remain acknowledged while the deferred
+records use the queue's existing redelivery policy.
 
 Use `./deploy.sh --dev` for compatible code changes on an existing development
 stack. Introducing the Operation HTTP API requires a full stack update; code-only
@@ -1940,10 +1970,8 @@ update removes the former public Function URLs and grants and creates the API,
 route-scoped grants, and `OperationsApiUrl` together. There is no manual URL teardown
 or compatibility period. Use separate stacks for separate deployments; the default
 API stage is unrelated to development code-update mode.
-Changing route rate or burst parameters also requires full deployment; a code-only
-sync does not apply gateway configuration.
-Adding or changing access-log resources, delivery permissions, retention, or the
-stage log format also requires a full stack update.
+Use a [SAM template update](#sam-template-updates) for changes to route rate or
+burst parameters, access logs, delivery permissions, retention, or the stage log format.
 
 Applying `AuthenticationFunctionName` to a stack with a generated function
 name requires a full stack update. CloudFormation replaces the Authentication
@@ -2004,9 +2032,10 @@ or counter setup. It rejects explicit function-name, TigerBeetle configuration,
 counter-table/counter-ID, and Lambda-principal flags, lifecycle options including `--cleanup`, and custom
 deployment controllers. Environment configuration overrides such as
 `PASETO_PUBLIC_KEY`, function names, GitHub settings, and TigerBeetle settings are not applied by
-code sync. Use full deployment for new resources, IAM, environment/runtime/network
-settings, and coordinated incompatible message-envelope changes; those require
-a new compatible baseline before further code-only iterations.
+code sync. Use a stack deployment for changes to resources, IAM, and Lambda
+environment, runtime, or network settings. Use a full deployment for coordinated
+incompatible message-envelope changes to establish a new compatible baseline
+before further code-only iterations.
 
 Multi-function code sync is not atomic: a failed run may leave some functions
 updated. Synchronized code can differ from the artifact recorded by
@@ -2950,9 +2979,8 @@ needed, without treating it as a durable execution journal.
 Build, run the complete offline checks, and refresh the Lambda packages using
 [the packaging procedure](#2-build-and-package-the-zig-lambdas). Deploy the same
 revision across intake, both seat processors and both TigerBeetle processors.
-Follow the [coordinated processor procedure](#processor-message-rollout) before
-resuming producers. Use development sync after establishing a compatible
-seven-function stack. Run the acceptance checks manually.
+Resume producers once all processor updates are active. Use development sync
+after establishing a compatible seven-function stack. Run the acceptance checks manually.
 Run cloud updates and scenarios only after
 explicit deployment authorization.
 
@@ -3135,8 +3163,8 @@ Inspect failures and uncertain delivery separately from expected conditional
 conflicts:
 
 ```text
-fields @timestamp, component, operation_id, sqs_message_id, lambda_request_id,
-       stage, outcome, reason, service_code, service_http_status,
+fields @timestamp, @logStream, component, operation_id, sqs_message_id, lambda_request_id,
+       stage, outcome, reason, service_operation, service_code, service_http_status,
        service_request_id, transport_error, transport_phase, transport_cause,
        transport_attempt, transport_elapsed_ms, transport_connection_reused,
        diagnostic_code
@@ -3154,17 +3182,29 @@ completion's `winner_observed` describes a validated durable winner. Service
 records preserve safe code/status/request ID without including AWS error text.
 For Seat Event listing, filter `stage = "events_query"` to compare transport
 attempts with the final SQS retry summary using the Lambda request and SQS
-message IDs. The attempt counter starts at one for each DynamoDB Query page.
+message IDs. The attempt counter starts at one for each DynamoDB Query page
+or SQS send.
+
+To investigate a warm Seat Submission environment, replace the second query's
+filter with `| filter schema_version = 1 and component = "seat_submission" and stage = "native_publish"`.
+Compare `SQS.SendMessage` details with `retry` and `dispatched` summaries in
+each `@logStream`. Match a detail to its summary by Lambda request ID, then
+follow the SQS message ID across redeliveries. A null
+`transport_connection_reused` means the SDK could not determine reuse.
+A failure on a reused connection alone does not establish a pool defect.
 
 ### Monitor Operations
 
 Use a full SAM update with the current Lambda packages to replace the Seat
 Reservation dashboard with the Operations dashboard. The update adds
-`METRICS_STACK_NAME` to all seven Lambdas, enables `EventCount` on all four
+`METRICS_STACK_NAME` to all seven Lambdas, enables `EventCount` on all five
 SQS mappings, and sets `ORIGIN_TIMESTAMP_ATTRIBUTE` on TigerBeetle Execution
 to the existing `seat_origin_sent_ms` attribute. Refresh saved dashboard links
 using the new `OperationsDashboardName` output. Development code sync handles
 later code-only updates.
+
+A full SAM update with the current Lambda packages deploys the TigerBeetle
+batch charts and the processor code that emits their samples.
 
 The deployer needs permissions to manage the stack's CloudWatch dashboard,
 Logs metric filters, and Lambda event source mappings. Custom metrics, log
@@ -3185,7 +3225,9 @@ aws cloudformation describe-stacks \
 Start with Lambda invocations, errors, throttles, and p95 duration. Compare
 queue age and depth with event source mapping failures and final SQS record
 outcomes. A Lambda can report partial-batch retries while its invocation error
-count stays at zero. The API access-log charts count route-level responses,
+count stays at zero. The queue age, depth, and mapping failure charts show
+separate series for the account lookup queue and the general execution queue.
+The API access-log charts count route-level responses,
 including throttles and errors returned by API Gateway before invoking a function.
 
 Application metrics use the `AwsLambdaZigDemo/Operations` namespace with
@@ -3195,6 +3237,14 @@ cache hits and misses before tenant filtering. Authentication counts invocations
 that exhaust the handler's time budget. TigerBeetle Execution measures native
 duration once per batch that reaches native execution, including failed native
 work, and counts native-phase record retries.
+
+Two TigerBeetle Execution charts show average and maximum batch sizes over
+one-minute periods. `SqsBatchMessages` measures all messages per SQS delivery,
+including deferred records. `NativeBatchEvents` measures events per Native Request and
+shows each command family. Use `SampleCount` for the number of observed batches
+and `Sum` for the total messages or events across those samples. These measures
+include redeliveries or native attempts that fail. See the
+[batch metrics contract](TIGER_BEETLE_PROCESSOR.md#batch-metrics).
 
 The Seat Reservation section retains the business series under
 `AwsLambdaZigDemo/SeatReservation`. Compare publishes and newly observed
@@ -3218,6 +3268,8 @@ For acceptance in an authorized test stack, exercise the
 and representative Query, Authentication, and TigerBeetle workloads. Verify
 that the dashboard shows activity in the correct component and that the
 business section distinguishes stalled processing from capacity rejection.
+Verify that the SQS chart reports delivery sizes from 1 to 20 and the native
+chart shows samples for each command family exercised.
 Use observed reserve and confirm latency, the configured hold duration, and
 the sale deadline to establish separate latency targets.
 
@@ -3854,8 +3906,9 @@ region `ca-central-1`, and stack `aws-lambda-zig-demo`. It exports the selected
 profile's temporary credentials and requires a queue SAM logical resource ID as
 its first argument. It resolves that resource's physical queue URL, exports the
 URL under the same logical ID used by the CLI, and runs the requested operation.
-Use `TigerBeetleQueue` or `CompletionQueue` for this template. Override the
-environment defaults with `PROFILE`, `REGION`, or `STACK_NAME`.
+Use `TigerBeetleQueue` for general execution, `TigerBeetleAccountLookupQueue`
+to inspect the dedicated seat lookup queue, or `TigerBeetleCompletionQueue` for Completion.
+Override the environment defaults with `PROFILE`, `REGION`, or `STACK_NAME`.
 
 Send an internal Processor Message with explicit trusted tenant, Context, and Processor Grants:
 
@@ -3872,8 +3925,8 @@ value up to 512 compact bytes. `tenant` is required and permits 1–64 decoded U
 An optional nonempty `result_queue` permits 2,048 decoded bytes. The envelope permits 115,328 bytes. The command
 rejects `--tenant` and full Operation snapshots. After a successful send, stdout contains the
 exact message plus a newline. It never reads or updates DynamoDB. Use authenticated intake to
-create the Operation and enqueue it together. To target CompletionQueue, supply a native result
-body for an existing submitted Operation, rather than execution commands.
+create the Operation and enqueue it together. To target `TigerBeetleCompletionQueue`,
+supply a native result body for an existing submitted Operation.
 
 Request every queue attribute and print one JSON object. Unknown future keys
 are retained:
@@ -3889,8 +3942,8 @@ Consume queued messages until interrupted:
 ```
 
 On a deployed stack, this local consumer competes with the selected queue's
-enabled Lambda event source mapping. `TigerBeetleQueue` feeds TigerBeetle processor and
-`CompletionQueue` feeds the Completion processor. Use `receive` only when intentionally
+enabled Lambda event source mapping. Both execution queues feed TigerBeetle processor and
+`TigerBeetleCompletionQueue` feeds the Completion processor. Use `receive` only when intentionally
 taking messages away from that handler.
 
 This is a destructive long-running consumer. It requests one message at a time
@@ -3957,7 +4010,7 @@ Explicit owned-resource teardown is a separate mode:
 
 **This permanently deletes owned data.** Cleanup removes the deployed SAM-managed
 functions and roles, Operations and Events, every counter in an owned counter
-table, all four queues and queued messages, the HTTP API and stage, invocation
+table, all six queues and their messages, the HTTP API and stage, invocation
 permissions, the API access-log group and its remaining records, its delivery
 policy, and the remaining stack resources. It preserves a referenced counter table and every
 counter in that table, regardless of the selected counter ID.
@@ -4019,9 +4072,8 @@ stack or replacing the table permanently deletes its data. Point-in-time
 recovery is disabled; this demo configuration provides no recovery capability.
 Events and the owned counter table also use `Delete` policies. Stack deletion
 permanently removes Events and every counter in an owned table; referenced
-counter tables remain with their owner. All four queues are deleted with their
-queued messages. None has a dead-letter queue
-or another retention/replay resource.
+counter tables remain with their owner. Stack cleanup deletes the five source
+queues, the shared dead-letter queue, and all messages in those queues.
 
 Recreating AWS tables does not reset the externally hosted TigerBeetle state or
 repair lost allocator history. Native accounts and transfers can still contain
@@ -4074,10 +4126,10 @@ it is not needed and account for its EC2 and Elastic IP cost while enabled.
 
 TigerBeetle processor's IPv6 TCP/443 egress to `::/0` can reach public IPv6 HTTPS
 destinations; it is not the private-only, endpoint-policy boundary an SQS
-interface endpoint would provide. Queue-scoped IAM limits the function's SQS
-action to `SendMessage` on `CompletionQueue`. The EIGW adds no fixed hourly or
-processing charge, but ordinary data-transfer, SQS, Lambda, EC2, and Elastic
-IP charges still apply.
+interface endpoint would provide. Queue-scoped IAM grants `SendMessage` on
+`TigerBeetleCompletionQueue` and `SeatReservationCompletionQueue` for result
+delivery. The EIGW adds no fixed hourly or processing charge, but ordinary
+data-transfer, SQS, Lambda, EC2, and Elastic IP charges still apply.
 
 No private WireGuard key is a CloudFormation parameter, template value, tag,
 log, or stack output. The instance role can read only the configured external

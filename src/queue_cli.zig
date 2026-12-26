@@ -559,7 +559,7 @@ const test_input =
     "\"body\":{\"message\":\"hello\",\"count\":2}," ++
     "\"result_queue\":\"https://sqs.example.invalid/next\"}";
 const test_tigerbeetle_queue_name = "TigerBeetleQueue";
-const test_completion_queue_name = "CompletionQueue";
+const test_completion_queue_name = "TigerBeetleCompletionQueue";
 
 const FakeQueue = struct {
     message: ?sqs_queue.Message = null,
