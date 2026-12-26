@@ -315,6 +315,12 @@ lifecycle test on the host without a live TigerBeetle cluster.
 
 ## Live integration tests
 
+Run [`./start_tigerbeetle.sh`](../start_tigerbeetle.sh) in a separate terminal to start
+`./tigerbeetle/tigerbeetle` in development mode with the existing `tigerbeetle/0_0.tigerbeetle`
+database. The replica listens on all IPv4 interfaces (`0.0.0.0:3000`).
+The script prints server output to the console and appends it to
+`tigerbeetle/tigerbeetle.log`. Press Ctrl+C to stop the replica.
+
 `tests/tigerbeetle_integration.zig` exercises the public wrapper against the existing development
 cluster ID `0` at `127.0.0.1:3000`. Each test uses a fresh random ID namespace, so repeated runs
 leave their records in the cluster without colliding with earlier test runs. The suite logs before
