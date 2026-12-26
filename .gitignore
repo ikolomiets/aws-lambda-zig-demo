@@ -1,14 +1,15 @@
-.zig-*/
-.aws-sam/
-zig-out/
-zig-pkg/
-.aws-sam/
+/.zig-*/
+/.aws-sam/
+/zig-out/
+/zig-pkg/
+/tigerbeetle/
+/.cloudflare/
+/output/
+
+# Seat tools create these directories relative to the working directory.
+.scratch/
+run-*/
+
 *.zip
 *.log
 .DS_Store
-.scratch
-.cloudflare
-output
-
-# Seat simulator run directories
-run-*/
