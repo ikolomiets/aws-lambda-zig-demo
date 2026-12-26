@@ -9,7 +9,7 @@ thousands of participants can share a small connection pool.
 
 The [HTTP module](../src/load_http.zig) and
 [`PendingOperation`](../src/load_operation.zig) drive
-[concurrent Seat Reservation Visits](#proposed-seat-reservation-scenario)
+[concurrent Seat Reservation Visits](#seat-reservation-scenario)
 against shared virtual inventory or a prepared HTTPS origin. The
 [host CLI](#run-settings-and-shutdown) runs configurable open and closed
 workloads in either mode and offers [a redacted live plan](#live-plan).
@@ -76,7 +76,7 @@ can run, and the HTTP backend executes one attempt at a time per slot.
 
 | Layer | Decision | State it owns |
 |---|---|---|
-| [Seat Reservation scenario](#proposed-seat-reservation-scenario) | Should the eventgoer reserve, refresh, confirm or leave? | Visit phase, selected Event and Seat Class, quantity, typed command and any reservation ID. |
+| [Seat Reservation scenario](#seat-reservation-scenario) | Should the Eventgoer reserve, refresh, confirm or leave? | Visit phase, selected Event and Seat Class, quantity, typed command and any reservation ID. |
 | [Pending Operation](#operations-api-lifecycle) | Should the client submit, poll, retry or stop? | Operation UUID, original submission, expected identity, deadlines and attempt counts. |
 | [Scheduler](#scheduler) | Which participant can act now? | Participant IDs, timers, route queues, rate budgets and the mapping from HTTP handles to participants. |
 | [HTTP backend](#asynchronous-interface) | How does this GET or POST finish? | Attempt slots, handles, transport timing and one completion per accepted handle. |
@@ -801,7 +801,7 @@ that reaches it switches back to GET within the remaining observation budget.
 The [Reserve example](#reservation-specific-recovery-deadline) shows how a
 scenario can set tighter limits.
 
-## Proposed Seat Reservation scenario
+## Seat Reservation scenario
 
 An eventgoer decides **what to do next**. `PendingOperation` decides **how
 to learn the Result**. The scheduler decides **when each can advance**.
@@ -852,13 +852,10 @@ run, including initial availability observations and expired holds.
 
 An [Eventgoer](../GLOSSARY.md#eventgoer-visits) can make multiple Visits.
 Multiple Eventgoers can act under the same Operation Tenant and compete for the
-same Seat Event. For a full Visit, use a pre-issued unscoped Operations PASETO
-for the owning tenant. For delegated Visits, restrict actions to the
-[granted commands and Event](SEAT_RESERVATION.md#rejection-workflow).
-Listing and confirmation require an unscoped credential. Keep sign-in outside
-the measurement, verify credential lifetime through drain and keep tokens
-out of URLs, arguments, traces and reports. The [live plan](#live-plan) reads
-one owner credential from `PASETO_TOKEN`.
+same Seat Event. The live CLI reads one pre-issued, unscoped Operations PASETO
+for the Event owner from `PASETO_TOKEN`. Keep sign-in outside the measurement,
+verify credential lifetime through drain and keep tokens out of URLs, arguments,
+traces and reports. See [live plan](#live-plan) for the local checks.
 
 Allowlist test Events. Prepare them separately through `create_event` and
 observe readiness, or use prearranged fixtures. The simulator uses fresh
@@ -872,19 +869,18 @@ the end of the Seat Sale Window.
 
 ### Eventgoer decisions
 
-Use `Eventgoer` and `Visit` for the planned state split. State that persists
-across Visits belongs to the `Eventgoer`. State for one Visit belongs to `Visit`.
+The simulator keeps one participant record per Eventgoer. It retains
+Eventgoer state across Visits and resets Visit state before the next Visit.
 
 | Name | State it owns |
 | --- | --- |
-| `Eventgoer` | Participant ID, credential reference, preferences, Visit Policy, random streams, Visit counter and wait before the next Visit. |
-| `Visit` | One numbered Visit's phase, selected Seat Event and Seat Class, Party Size, observed Seat Availability, any Seat Reservation, pending Operation and outcome. |
+| Eventgoer | Participant ID, credential reference, preferences, Visit Policy, random streams, Visit counter and wait before the next Visit. |
+| Visit | One numbered Visit's phase, selected Seat Event and Seat Class, Party Size, observed Seat Availability, any Seat Reservation, pending Operation and outcome. |
 
-The Eventgoer holds an optional `active_visit` and retains its random streams
-between Visits. Initialize `http.Streams.init(run_seed, id)` once per Eventgoer.
-Use distinct Eventgoer IDs across processes and keep the Visit number for replay.
-Allow one active Operation per Eventgoer. Thinking and idle delays use scheduler
-timers.
+The simulator initializes random streams once per Eventgoer. Use distinct
+Eventgoer IDs across processes and keep the Visit number for replay. Each
+Eventgoer has at most one pending Operation. Thinking and idle delays use
+scheduler timers.
 
 Draw once per decision from the relative weights of eligible choices. When their
 sum is zero, leave. The table shows the scripted defaults.
@@ -893,21 +889,24 @@ sum is zero, leave. The table shows the scripted defaults.
 | --- | --- |
 | Enter | 40% list with `get_events` and select an eligible test Event, 60% open a known Event. Read details with `get_event`. |
 | Ready Event | Choose a Party Size and a Seat Class that fits, browse for 1–5 s, then `check_seats`. |
-| Seats appear available | 65% `reserve_seats`, 20% think and refresh Seat Availability, 15% leave. Limit refreshes to two. Seat Availability can change before Reserve executes. |
+| Seats appear available | 65% `reserve_seats` after the configured delay, 20% think and refresh Seat Availability, 15% leave. Limit refreshes to two. Seat Availability can change before Reserve executes. |
 | Insufficient seats | Try a different eligible class once or leave. Record contention. |
 | Reserved | Keep the Seat Event and `reservation_id`. 75% think 2–15 s then confirm the entire Seat Reservation. 15% end the Visit with the hold unconfirmed. 10% wait the full Reservation Time Limit plus 1 s from observing Reserve, then try to confirm. |
 | Confirmed, expired, or other terminal outcome | Record the outcome once. After an idle delay of 1 s, begin the next numbered Visit with fresh selections and the same random streams. |
 | Unresolved or invalid response | End the Visit. A later Visit starts with its own commands and Operation UUIDs. |
 
-On a successful Reserve, check Event, class and quantity against the original
-command using the [seat contract](../src/seat_reservation.zig) before saving
-`reservation_id`. A [Reservation Confirmation](SEAT_RESERVATION.md#confirmation-workflow)
-covers the full hold. Each Availability Refresh submits a fresh Check. Reserve
-and Confirm must enter the HTTP slot before their respective sale cutoffs. A
-Confirm Result of `reservation_expired` establishes that the attempted hold had
-expired. By default the Visit Policy allows up to 16 Operations and stops new
-decisions after 120 s. The Visit limits allow the current Operation to finish
-observation within the run.
+On a successful Reserve, the simulator checks Event, class and quantity against
+the original command and validates `reservation_id` using the
+[seat contract](../src/seat_reservation.zig). A
+[Reservation Confirmation](SEAT_RESERVATION.md#confirmation-workflow) covers the
+full hold. Its Result must match the Event and supply a valid `confirmation_id`
+distinct from the hold ID. Abandoned seats remain held until Reservation Expiry.
+Each Availability Refresh submits a fresh Check. Reserve and Confirm must enter
+the HTTP slot before their respective sale cutoffs. A Confirm Result of
+`reservation_expired` establishes that the attempted hold had expired. By
+default the Visit Policy allows up to 16 Operations and stops new decisions
+after 120 s. The Visit limits allow the current Operation to finish observation
+within the run.
 
 Vary Party Size, Seat Class preferences and Event popularity. Compare one
 contested Event with traffic spread over many. Use fresh, equivalent inventory
@@ -1085,6 +1084,10 @@ This mode needs no credentials or network connection.
 derives each Operation UUID from the run seed, synthetic user ID, Visit number
 and command position. The Operation keeps that UUID across polling and retries.
 
+Use `--help` for the available options. Before starting a run, the CLI rejects
+unknown options, duplicate occurrences of non-repeatable options, conflicting
+settings and values outside the documented bounds.
+
 This fixture reserves and confirms seats at a custom Seat Event with a two-seat
 class, a 30-second hold, and a delay before terminal Results become visible.
 
@@ -1127,6 +1130,7 @@ with an `ns`, `us`, `ms` or `s` suffix.
 | `--max-steps N` | Cap new Operations per visit at a positive `N`. Defaults to `16`. Polls and retries of the same Operation share its step. |
 | `--visit-timeout DURATION` | Limit new decisions by a positive elapsed duration from visit entry. Defaults to `120s`. |
 | `--browse-delay DELAY` | Wait after reading Event details before the first Check. Defaults to `1s..5s`. |
+| `--reserve-delay DELAY` | Wait after a Check Result before submitting a chosen Reserve. Defaults to `0ns`. The simulator rechecks the Visit and sale cutoffs before sending the Reserve. |
 | `--refresh-delay DELAY` | Wait before the next Check after choosing refresh. Defaults to `1s..5s`. |
 | `--confirm-delay DELAY` | Wait before prompt Confirm. Defaults to `2s..15s`. |
 | `--idle-delay DELAY` | Wait before the next closed-model Visit. Defaults to `1s` and requires a positive minimum. |
@@ -1219,16 +1223,18 @@ zig-out/bin/seat-simulator scripted --plan --model open --capacity 100 \
 The plan shows fixture capacity as `planned_capacity`, marks inventory as
 `unobserved`, and prints phase times relative to the end of setup. It includes
 route rates and bursts, the joint HTTP ceiling and the minimum setup attempts.
-Each allowlisted Event needs two POSTs. With scripted terminal Result delay,
-each also needs at least two GETs. Zero dispatch rates throughout the profile
-for a required route, a ceiling below the setup minimum, and contradictory
-options fail validation. A pending sweep warning is advisory.
+Each allowlisted Event needs two POSTs. The plan also budgets at least two GETs
+per Event in live mode and in scripted mode with a terminal Result delay. Zero
+dispatch rates throughout the profile for a required route, a ceiling below
+the setup minimum, and contradictory options fail validation. A pending sweep
+warning is advisory.
 
-Each scripted run submits and resolves `get_event` and then `check_seats` for every
-allowlisted Event, in declaration order. Preflight hashes the run seed, Seat
-Event UUID and command. Scripted preflight and Visits both use BLAKE3-derived
-UUIDv8 IDs with a reserved payload bit for the role, so their namespaces are
-disjoint. Setup uses one pending place and the workload's Operation policy.
+Live and scripted preflight submit and resolve `get_event` and then `check_seats`
+for every allowlisted Event in declaration order. Scripted preflight hashes the
+run seed, Seat Event UUID and command. Scripted preflight and Visits both use
+BLAKE3-derived UUIDv8 IDs with a reserved payload bit for the role, so their
+namespaces are disjoint. Setup uses one pending place and the workload's
+Operation policy.
 Each setup route uses the first positive rate and corresponding burst configured
 in the profile, including the drain GET budget if all earlier GET rates are paused.
 A ramp that opens at zero supplies its positive endpoint. Unused route credit
@@ -1483,11 +1489,11 @@ summary to stdout when it is still available.
 
 #### Visit output
 
-`--help` lists available options. The CLI writes one plain-text outcome line
-per numbered Visit with the entry path, any chosen Seat Event, Seat Class and
-Party Size, Operation and HTTP attempt counts, and the number of insufficient-stock
-observations or definitive Reserve rejections. The `outcome` field records how
-the Visit ended. The `period` field indicates when the outcome was observed.
+The CLI writes one plain-text outcome line per numbered Visit with the entry
+path, any chosen Seat Event, Seat Class and Party Size, Operation and HTTP attempt
+counts, and the number of insufficient-stock observations or definitive Reserve
+rejections. The `outcome` field records how the Visit ended. The `period` field
+indicates when the outcome was observed.
 The `dispositions` field lists one entry per Operation in command order.
 `success` and `failure` denote validated terminal Results. `unsent` means
 the first POST never dispatched. `unresolved` marks an accepted or uncertain

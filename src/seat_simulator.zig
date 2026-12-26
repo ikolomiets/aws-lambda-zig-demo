@@ -76,6 +76,7 @@ pub const VisitPolicy = struct {
     steps_max: u32 = 16,
     visit_timeout_ns: u64 = 120 * std.time.ns_per_s,
     browse_delay: Delay = .{ .min_ns = std.time.ns_per_s, .max_ns = 5 * std.time.ns_per_s },
+    reserve_delay: Delay = .fixed(0),
     refresh_delay: Delay = .{ .min_ns = std.time.ns_per_s, .max_ns = 5 * std.time.ns_per_s },
     confirm_delay: Delay = .{ .min_ns = 2 * std.time.ns_per_s, .max_ns = 15 * std.time.ns_per_s },
     idle_delay: Delay = .fixed(std.time.ns_per_s),
@@ -104,8 +105,8 @@ pub const VisitPolicy = struct {
         if (visit_policy.visit_timeout_ns == 0) return error.InvalidVisitTimeout;
         if (visit_policy.idle_delay.min_ns == 0) return error.ZeroIdleDelay;
         for ([_]Delay{
-            visit_policy.browse_delay, visit_policy.refresh_delay, visit_policy.confirm_delay,
-            visit_policy.idle_delay,   visit_policy.expiry_delay,
+            visit_policy.browse_delay,  visit_policy.reserve_delay, visit_policy.refresh_delay,
+            visit_policy.confirm_delay, visit_policy.idle_delay,    visit_policy.expiry_delay,
         }) |delay| {
             if (delay.min_ns > delay.max_ns) return error.InvertedDelayRange;
         }
@@ -707,7 +708,8 @@ pub const Visit = struct {
                     .class = class.tag,
                     .quantity = self.quantity.?,
                 } };
-                return .{ .wait_ns = 0 };
+                const delay_ns = visit_policy.reserve_delay.sample(self.streams.think.random());
+                return .{ .wait_ns = delay_ns };
             },
             1 => {
                 assert(self.command == .check_seats);

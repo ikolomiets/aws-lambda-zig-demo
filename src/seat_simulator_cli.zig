@@ -114,6 +114,7 @@ const usage =
     \\  --max-steps N               Limit Operations started per visit (default 16).
     \\  --visit-timeout DURATION    Limit time for new decisions per visit (default 120s).
     \\  --browse-delay DELAY        Before the first seat check (default 1s..5s).
+    \\  --reserve-delay DELAY       After Check before a chosen Reserve (default 0ns).
     \\  --refresh-delay DELAY       Before a fresh seat check (default 1s..5s).
     \\  --confirm-delay DELAY       Before prompt confirmation (default 2s..15s).
     \\  --idle-delay DELAY          Between closed visits, with a positive minimum (default 1s).
@@ -285,6 +286,7 @@ const Option = enum {
     @"--max-steps",
     @"--visit-timeout",
     @"--browse-delay",
+    @"--reserve-delay",
     @"--refresh-delay",
     @"--confirm-delay",
     @"--idle-delay",
@@ -904,6 +906,7 @@ fn apply_singleton(settings: *Settings, option: Option, value: []const u8) !void
         .@"--max-steps" => visit_policy.steps_max = try decimal(u32, value),
         .@"--visit-timeout" => visit_policy.visit_timeout_ns = try duration_ns(value),
         .@"--browse-delay" => visit_policy.browse_delay = try parse_delay(value),
+        .@"--reserve-delay" => visit_policy.reserve_delay = try parse_delay(value),
         .@"--refresh-delay" => visit_policy.refresh_delay = try parse_delay(value),
         .@"--confirm-delay" => visit_policy.confirm_delay = try parse_delay(value),
         .@"--idle-delay" => visit_policy.idle_delay = try parse_delay(value),

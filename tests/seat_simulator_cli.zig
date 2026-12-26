@@ -1315,6 +1315,30 @@ test "zero decision weights can force a visit to leave before Reserve" {
     try contains(result, "operations=2 posts=2 gets=0");
 }
 
+test "Reserve waits after Check and rechecks the sale cutoff" {
+    const arguments = reserve_and_confirm ++ .{
+        "--event-id",      first_event, "--entry-weights", "0,1",
+        "--reserve-delay", "2s..3s",    "--phase",         "5s,1,10,20,50,100",
+    };
+    var capture: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer capture.deinit();
+    try run_test(&arguments, &capture.writer);
+    const waiting = try find_line(
+        capture.written(),
+        "progress phase=active phase_index=1 elapsed_ns=1000000000",
+    );
+    try contains(waiting, "pending_operations=0 posts=4");
+    try contains(waiting, "reservations=0 confirmed=0");
+    try contains(capture.written(), "outcome=confirmed");
+
+    var buffer: [2048]u8 = undefined;
+    const closed = try output(&(arguments ++ .{
+        "--sale-window", first_event, "1700000000", "1700000032",
+    }), &buffer);
+    try contains(closed, "outcome=outside_sale_window");
+    try contains(closed, "operations=2 posts=2 gets=0");
+}
+
 test "closed scripted population starts fresh visits after abandonment" {
     var buffer: [2048]u8 = undefined;
     const result = try output(&.{
@@ -1537,6 +1561,7 @@ test "help lists scripted options and the live plan interface" {
         "--max-steps",
         "--visit-timeout",
         "--browse-delay",
+        "--reserve-delay",
         "--refresh-delay",
         "--confirm-delay",
         "--idle-delay",
@@ -1670,6 +1695,7 @@ test "invalid invocations fail before writing a visit outcome" {
             .err = error.WeightSumOverflow,
         },
         .{ .arguments = &.{ "--browse-delay", "1s..9ms" }, .err = error.InvertedDelayRange },
+        .{ .arguments = &.{ "--reserve-delay", "35s..25s" }, .err = error.InvertedDelayRange },
         .{ .arguments = &.{ "--refresh-delay", "1..2s" }, .err = error.InvalidDuration },
         .{ .arguments = &.{ "--confirm-delay", "1s..2s..3s" }, .err = error.InvalidDuration },
         .{ .arguments = &.{ "--idle-delay", "0ns..1s" }, .err = error.ZeroIdleDelay },
