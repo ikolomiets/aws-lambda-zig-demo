@@ -83,7 +83,7 @@ to `global`; consumers requiring one sequence share both binding components. See
   resources.
 
 The AWS SDK is pinned to
-[`ikolomiets/aws-sdk-zig` revision `5b61c4a8`](https://github.com/ikolomiets/aws-sdk-zig/commit/5b61c4a8fdc6d2399383f1d6570a2c6e3ddde742)
+[`ikolomiets/aws-sdk-zig` revision `83e5cbbb`](https://github.com/ikolomiets/aws-sdk-zig/commit/83e5cbbb6651c4c11580b9a3a45e03c47dbcd7b1)
 on `agent/http-transport-failure-diagnostics`. The SDK supports Zig 0.17.0,
 modeled AWS JSON error parsing, and diagnostics for buffered HTTP transport failures.
 

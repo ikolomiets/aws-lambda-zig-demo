@@ -4,12 +4,12 @@ set -euo pipefail
 
 repository=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 server=${1:?Usage: bash tests/tigerbeetle_isolated_test.sh /absolute/server verified-sha256}
-server_sha256=${2:?Supply the verified SHA-256 of the TigerBeetle 0.18.0 server binary}
+server_sha256=${2:?Supply the verified SHA-256 of the TigerBeetle 0.18.2 server binary}
 [[ "$server" = /* && -x "$server" ]]
 [[ "$server_sha256" =~ ^[0-9a-f]{64}$ ]]
 [[ $(shasum -a 256 "$server" | awk '{print $1}') = "$server_sha256" ]]
 version=$("$server" version)
-[[ "$version" = 'TigerBeetle version 0.18.0+ae0bcbc' ]]
+[[ "$version" = 'TigerBeetle version 0.18.2+45b27ba' ]]
 printf '%s\nserver_sha256=%s\n' "$version" "$server_sha256"
 uname -sm
 zig version

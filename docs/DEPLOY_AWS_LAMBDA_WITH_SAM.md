@@ -149,10 +149,22 @@ The build resolves the Zig 0.17-compatible Lambda runtime pinned in
 [hostname scheduling reproducer](ZIG_0_16_HOSTNAME_CONNECT_STALL.md#standalone-deterministic-reproducer)
 documents the low-worker scheduling defect, the patch, and current checks.
 
-The processor uses the official TigerBeetle 0.18.0 client. Upgrade the replica to 0.18.0 or a
+The processor uses the official TigerBeetle 0.18.2 client. Upgrade the replica to 0.18.2 or a
 compatible newer release before deploying this client. For a future client upgrade, update the
 release URL and Zig content hash in the manifest and the archive directory in `build.zig`, then
-rerun the native and cross-build checks. [TigerBeetle 0.18.0 compatibility](https://github.com/tigerbeetle/tigerbeetle/releases/tag/0.18.0)
+rerun the native and cross-build checks. [TigerBeetle 0.18.2 compatibility](https://github.com/tigerbeetle/tigerbeetle/releases/tag/0.18.2)
+
+**AWS SDK retry limits.** The upgrade from `5b61c4a8` to `83e5cbbb` applies
+`Config.max_attempts` to the shared HTTP client. For Seat Submission and Seat
+Completion, this reduces the effective limit for DynamoDB and SQS calls from
+three attempts to one, including the initial request. A transient failure on
+the initial `create_event` read can now require SQS redelivery because the SDK
+no longer retries that read. After an uncertain write, the processor still
+issues a separate readback to determine the outcome.
+
+For clients without an explicit attempt limit, the SDK now honors
+`AWS_MAX_ATTEMPTS`, then the selected AWS profile's `max_attempts`, with a
+default of three total attempts. Check both settings before rollout.
 
 After [provisioning the pinned packages](agents/local-checks.md#host-and-package-prerequisites),
 run the repository check gate separately before deployment. It checks Zig
@@ -619,6 +631,12 @@ TigerBeetle client across warm invocations. Missing or invalid cold-start
 configuration prevents the affected Lambda from handling invocations. The
 local persistence and queue command implementations use the same modules and
 contracts.
+
+All four SQS processors set `max_connection_idle_ms = 60_000` on their AWS
+SDK clients. Warm invocations can reuse direct connections to DynamoDB and SQS.
+Before sending a request, the SDK discards connections idle for at least 60
+seconds and opens a fresh connection if needed. This happens within the first
+attempt. Proxied requests use the SDK's ordinary pooling.
 
 Startup validation makes no DynamoDB or SQS request. A missing, empty, or
 oversized intake route mapping returns HTTP 400 before persistence or send. A
@@ -3168,8 +3186,10 @@ fields @timestamp, @logStream, component, operation_id, sqs_message_id, lambda_r
        stage, outcome, reason, service_operation, service_code, service_http_status,
        service_request_id, transport_error, transport_phase, transport_cause,
        transport_attempt, transport_elapsed_ms, transport_connection_reused,
-       diagnostic_code
-| filter schema_version = 1 and (level = "ERROR" or outcome = "retry")
+       transport_connection_idle_ms, transport_connection_marked_closing,
+       transport_effective_max_attempts, sdk_invocation_id, transport_result,
+       transport_attempts, transport_failures, diagnostic_code
+| filter schema_version = 1 and (level = "ERROR" or outcome in ["retry", "transport_outcome"])
 | sort @timestamp asc
 ```
 
@@ -3186,13 +3206,32 @@ attempts with the final SQS retry summary using the Lambda request and SQS
 message IDs. The attempt counter starts at one for each DynamoDB Query page
 or SQS send.
 
-To investigate a warm Seat Submission environment, replace the second query's
-filter with `| filter schema_version = 1 and component = "seat_submission" and stage = "native_publish"`.
-Compare `SQS.SendMessage` details with `retry` and `dispatched` summaries in
-each `@logStream`. Match a detail to its summary by Lambda request ID, then
-follow the SQS message ID across redeliveries. A null
-`transport_connection_reused` means the SDK could not determine reuse.
-A failure on a reused connection alone does not establish a pool defect.
+To investigate a warm Seat Submission environment, include INFO records so
+conditional conflicts and successful dispatches appear alongside failures.
+Use this filter in place of the second query's filter.
+
+```text
+| filter schema_version = 1 and component = "seat_submission"
+    and operation_id = "<operation-uuid>"
+```
+
+Match details to the final summary by `lambda_request_id` and `sqs_message_id`.
+Follow the SQS message ID across redeliveries. Within each delivery, group
+failed attempts and their `transport_outcome` by `sdk_invocation_id`.
+For `create_event`, `DynamoDB.GetItem` at `event_read` can be the initial
+lookup or a separate readback after `DynamoDB.PutItem` at `event_insert`.
+A missing insert response can still lead to `dispatched` at `native_publish`
+after a successful readback. Clean calls emit no transport details.
+Compare `SQS.SendMessage` failures with the summary in the same `@logStream`.
+A null `transport_connection_reused` means the SDK could not determine reuse.
+
+For Seat Completion, filter on `component = "seat_completion"` to follow each
+DynamoDB write and its separate winner read. A reused send with
+`transport_connection_marked_closing = true` shows the SDK flagged the socket
+for cleanup. Compare `transport_connection_idle_ms` across warm invocations.
+For both seat handlers, verify that failed transport attempts report
+`transport_effective_max_attempts = 1`.
+Check the processor summary for the delivery decision after a failed call.
 
 ### Monitor Operations
 

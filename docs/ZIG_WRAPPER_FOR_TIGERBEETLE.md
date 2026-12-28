@@ -27,11 +27,11 @@ counter, or concurrent-shutdown machinery.
 
 ## Build boundary
 
-`build.zig.zon` pins TigerBeetle's official 0.18.0 Rust package as `tigerbeetle_client`. Zig
+`build.zig.zon` pins TigerBeetle's official 0.18.2 Rust package as `tigerbeetle_client`. Zig
 translates the C header and links the static archive for the target. The build uses the prebuilt C
 assets directly and requires only the repository's Zig toolchain for this dependency. Application
 code imports the Zig wrapper as `tigerbeetle`.
-[TigerBeetle 0.18.0 release](https://github.com/tigerbeetle/tigerbeetle/releases/tag/0.18.0)
+[TigerBeetle 0.18.2 release](https://github.com/tigerbeetle/tigerbeetle/releases/tag/0.18.2)
 
 Zig strips the crate's outer directory when fetching it. These paths are relative to the fetched
 package root.
@@ -48,7 +48,7 @@ glibc 2.34 runtime. An ARM64 glibc Linux development host uses the same Linux ar
 
 `zig build --fetch` verifies and provisions the package using the content hash in
 [`build.zig.zon`](../build.zig.zon). The published crate has SHA-256
-`794530c5c79395dad7aa5877b462cee718e5a0ae0f9c969000cb17edb12a1d26`.
+`237ffcdd311c2a2f57272f974feb6d1d8619a04d7c241b310962799771db8db8`.
 [Crate release checksum](https://index.crates.io/ti/ge/tigerbeetle)
 
 ## Public API
@@ -341,9 +341,9 @@ bash tests/tigerbeetle_isolated_test.sh /absolute/path/to/verified/tigerbeetle <
 
 Verify the platform ZIP against the official release digest, then extract it and compute the
 server binary's SHA-256 for the runner. The runner checks the binary checksum and requires version
-`0.18.0+ae0bcbc`. It starts a development replica on loopback port 33171. Zig resolves the same
+`0.18.2+45b27ba`. It starts a development replica on loopback port 33171. Zig resolves the same
 pinned client used by the main build.
-[TigerBeetle 0.18.0 server downloads](https://github.com/tigerbeetle/tigerbeetle/releases/tag/0.18.0)
+[TigerBeetle 0.18.2 server downloads](https://github.com/tigerbeetle/tigerbeetle/releases/tag/0.18.2)
 
 The suite uses fresh random ID namespaces with stable offsets within each test, ledger 7101 and its
 own account pairs. No operator account is used. Baseline creation, singleton replay, sparse lookup, a posted

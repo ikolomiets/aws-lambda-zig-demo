@@ -75,7 +75,7 @@ on `PATH`. On macOS, check `openssl version` to distinguish it from LibreSSL.
 The load HTTP fixture generates a temporary certificate and private key,
 starts a loopback HTTPS server and removes the files on teardown. Trust
 changes apply only to the test client.
-The official TigerBeetle 0.18.0 package provides the macOS ARM64 archive and the Linux ARM64
+The official TigerBeetle 0.18.2 package provides the macOS ARM64 archive and the Linux ARM64
 archive for glibc 2.27 or newer.
 
 Provision every pinned dependency from [build.zig.zon](../../build.zig.zon),
@@ -380,6 +380,11 @@ valid after invocation arena resets.
 An additional loopback DynamoDB peer verifies the seat submission SDK Query
 request, including tenant, consistency and pagination keys, and the returned
 ledger order.
+The Event storage peer reads complete SDK requests before dropping responses.
+It checks warm read failures, conditional insertion, dispatch from the saved
+Event, failed readback, and the correlation of SDK details with SQS summaries.
+The peer also verifies a fresh socket per request at a zero idle limit and
+authoritative readback after a lost insert response below a positive limit.
 A loopback SQS peer verifies Seat Submission diagnostics for a parsed service
 error and a truncated response on a pooled connection, followed by a successful
 send within the same batch. The peer checks the origin timestamp carried by each

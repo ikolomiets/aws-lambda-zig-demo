@@ -134,22 +134,53 @@ SDK diagnostic release; transport errors have a separate `transport_error` field
 Service messages and response bodies are omitted. Expected DynamoDB conditional
 failures are INFO; other AWS failures are ERROR.
 
-The shared SQS sender labels AWS details for traced publishes with
-`service_operation = "SQS.SendMessage"`. Seat Submission uses stage
-`native_publish` when forwarding native work. For `get_events`, the listing
-request uses `DynamoDB.Query` at `events_query`.
+Seat Submission identifies the SDK call in `service_operation` and its purpose in `stage`.
 
-Both calls emit one ERROR detail per failed transport attempt. It records the
+| Stage | Service operation | When the call runs |
+| --- | --- | --- |
+| `event_read` | `DynamoDB.GetItem` | Initial creation lookup, authoritative insert readback or admission lookup on a cache miss |
+| `event_insert` | `DynamoDB.PutItem` | Conditional insertion of a `creating` Event |
+| `events_query` | `DynamoDB.Query` | Each page of a `get_events` listing |
+| `native_publish` | `SQS.SendMessage` | Dispatch of admitted native work |
+
+The shared SQS sender labels all traced publishes with `SQS.SendMessage`.
+Seat Completion labels its Event and winner reads with `DynamoDB.GetItem`, conditional writes with
+`DynamoDB.UpdateItem`, and creation writes and readbacks with
+`DynamoDB.TransactWriteItems` and `DynamoDB.TransactGetItems`.
+
+These calls emit one ERROR detail per failed transport attempt. It records the
 mapped SDK error in `transport_error`, the underlying error in `transport_cause`,
 the failing `transport_phase` (`connect`, `send`, `receive_headers` or
 `receive_body`), the one-based `transport_attempt`, and the monotonic
 `transport_elapsed_ms` for that attempt. `transport_connection_reused` is
 true for a pooled connection, false for a fresh one and null when unknown.
-Parsed response headers supply `service_http_status` and `service_request_id`
-when available. Details share the Operation, Lambda request and SQS message
-IDs of the final summary. An incomplete response leaves delivery uncertain
-even with HTTP 200. Seat Submission reports `retry` and returns the source
-message ID in `batchItemFailures` when publication fails.
+`transport_connection_idle_ms` measures observed pool time before reuse.
+The SDK needs observations on both release and checkout. A reused connection
+can have a null idle age after an unobserved ledger counter call.
+On a failed send, `transport_connection_marked_closing` reports whether the
+SDK marked the socket for closure before cleanup. Either field can be null
+when unavailable. `transport_effective_max_attempts` includes the initial
+attempt. Seat Submission and Completion configure one attempt per SDK call.
+Both set `max_connection_idle_ms = 60_000`. Before each direct request the SDK
+retires connections idle for at least 60 seconds. A peer can still close a
+younger connection, so a failed call can still require SQS redelivery.
+Parsed headers supply `service_http_status` and `service_request_id` when available.
+
+After any transport failure the SDK emits one `transport_outcome` detail with
+the same `sdk_invocation_id` as the failed attempts. `transport_attempts` counts
+all attempts, including retries triggered by HTTP responses. `transport_failures`
+counts failed transport attempts. `transport_result` records the final HTTP
+result before service decoding (`success`, `service_error` or `transport_error`).
+Calls with only HTTP responses omit transport diagnostics. Details share the
+Operation, Lambda request and SQS message IDs of the final summary.
+
+For `create_event`, a failed initial read stops processing before allocation.
+A lost insert response leaves the write uncertain. Submission reads the Event
+again with a separate SDK invocation ID and dispatches only from the saved
+configuration if it is still `creating`. A clean readback emits no transport
+detail. A transport failure on either read or on publication yields `retry`
+and returns the source message ID in `batchItemFailures`. An incomplete response
+can leave delivery uncertain even with HTTP 200.
 
 See the deployment guide for
 [rollout and manual acceptance](DEPLOY_AWS_LAMBDA_WITH_SAM.md#outcome-log-rollout-and-manual-acceptance)

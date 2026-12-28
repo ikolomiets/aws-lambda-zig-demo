@@ -118,7 +118,7 @@ const Runtime = struct {
             process_init.gpa,
             process_init.io,
             process_init.environ_map,
-            .{ .max_attempts = 1 },
+            sqs_queue.processor_aws_options(1),
         );
         errdefer self.config.deinit();
         try self.persistence.init(process_init.gpa, &self.config, process_init.environ_map);
@@ -136,6 +136,22 @@ const Runtime = struct {
 const RuntimeEffects = struct {
     resources: *Runtime,
     trace: *logging.Context,
+
+    fn observed_client(self: *RuntimeEffects, call: *logging.AwsCall) dynamodb.Client {
+        const base = &self.resources.persistence.client;
+        return dynamodb.Client.initWithOptions(base.allocator, base.config, call.options(&base.options));
+    }
+
+    fn request_failed(
+        call: *const logging.AwsCall,
+        err: anyerror,
+        diagnostic: *dynamodb.ServiceError,
+    ) error{AWSFailure} {
+        call.report_error(err, diagnostic);
+        if (err == error.ServiceError) diagnostic.deinit();
+        return error.AWSFailure;
+    }
+
     pub fn get(
         self: *RuntimeEffects,
         arena: Allocator,
@@ -143,33 +159,31 @@ const RuntimeEffects = struct {
     ) !?[]const aws.map.MapEntry(dynamodb.types.AttributeValue) {
         self.trace.record.stage = if (std.mem.eql(u8, request.table_name, self.resources.persistence.table_name)) "winner_read" else "event_read";
         var diagnostic: dynamodb.ServiceError = undefined;
-        const response = self.resources.persistence.client.getItem(
+        var call: logging.AwsCall = .{ .trace = self.trace, .service_operation = "DynamoDB.GetItem" };
+        var client = self.observed_client(&call);
+        defer client.deinit();
+        const response = client.getItem(
             arena,
             request,
             .{ .diagnostic = &diagnostic },
-        ) catch |err| {
-            self.trace.aws_error(err, &diagnostic);
-            if (err == error.ServiceError) diagnostic.deinit();
-            return error.AWSFailure;
-        };
+        ) catch |err| return request_failed(&call, err, &diagnostic);
         return response.item;
     }
 
     pub fn update(self: *RuntimeEffects, arena: Allocator, request: dynamodb.types.Update) !void {
         self.trace.record.stage = "persist";
         var diagnostic: dynamodb.ServiceError = undefined;
-        _ = self.resources.persistence.client.updateItem(arena, .{
+        var call: logging.AwsCall = .{ .trace = self.trace, .service_operation = "DynamoDB.UpdateItem" };
+        var client = self.observed_client(&call);
+        defer client.deinit();
+        _ = client.updateItem(arena, .{
             .table_name = request.table_name,
             .key = request.key,
             .condition_expression = request.condition_expression,
             .expression_attribute_names = request.expression_attribute_names,
             .expression_attribute_values = request.expression_attribute_values,
             .update_expression = request.update_expression,
-        }, .{ .diagnostic = &diagnostic }) catch |err| {
-            self.trace.aws_error(err, &diagnostic);
-            if (err == error.ServiceError) diagnostic.deinit();
-            return error.AWSFailure;
-        };
+        }, .{ .diagnostic = &diagnostic }) catch |err| return request_failed(&call, err, &diagnostic);
     }
 
     pub fn report(_: *RuntimeEffects, diagnostic: []const u8) !void {
@@ -183,13 +197,15 @@ const RuntimeEffects = struct {
     ) !void {
         self.trace.record.stage = "creation_persist";
         var diagnostic: dynamodb.ServiceError = undefined;
-        _ = self.resources.persistence.client.transactWriteItems(arena, request, .{
-            .diagnostic = &diagnostic,
-        }) catch |err| {
-            self.trace.aws_error(err, &diagnostic);
-            if (err == error.ServiceError) diagnostic.deinit();
-            return error.AWSFailure;
+        var call: logging.AwsCall = .{
+            .trace = self.trace,
+            .service_operation = "DynamoDB.TransactWriteItems",
         };
+        var client = self.observed_client(&call);
+        defer client.deinit();
+        _ = client.transactWriteItems(arena, request, .{
+            .diagnostic = &diagnostic,
+        }) catch |err| return request_failed(&call, err, &diagnostic);
     }
 
     pub fn transact_get(
@@ -199,13 +215,15 @@ const RuntimeEffects = struct {
     ) !dynamodb.TransactGetItemsOutput {
         self.trace.record.stage = "creation_winner_read";
         var diagnostic: dynamodb.ServiceError = undefined;
-        const response = self.resources.persistence.client.transactGetItems(arena, request, .{
-            .diagnostic = &diagnostic,
-        }) catch |err| {
-            self.trace.aws_error(err, &diagnostic);
-            if (err == error.ServiceError) diagnostic.deinit();
-            return error.AWSFailure;
+        var call: logging.AwsCall = .{
+            .trace = self.trace,
+            .service_operation = "DynamoDB.TransactGetItems",
         };
+        var client = self.observed_client(&call);
+        defer client.deinit();
+        const response = client.transactGetItems(arena, request, .{
+            .diagnostic = &diagnostic,
+        }) catch |err| return request_failed(&call, err, &diagnostic);
         self.trace.record.stage = "creation_finalize";
         return response;
     }
@@ -1933,6 +1951,208 @@ test "seat completion retries deadline-stopped and deferred records without fina
     }, &fixture.backend);
     try test_support.expect_failures(arena, response, &records);
     try fixture.backend.expect_effects(.{});
+}
+
+test "runtime integration: seat completion retires shared sockets between authoritative reads" {
+    if (comptime !runtime_tests_enabled) return error.SkipZigTest;
+    try expect_completion_pool(null, .{ 1, 1, 1 });
+    try expect_completion_pool(0, .{ 1, 2, 3 });
+    const processor_limit = sqs_queue.processor_aws_options(1).max_connection_idle_ms;
+    try expect_completion_pool(processor_limit, .{ 1, 1, 2 });
+}
+
+fn expect_completion_pool(limit_ms: ?u64, expected: [3]u8) !void {
+    const io = std.testing.io;
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const loopback: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try loopback.listen(io, .{ .mode = .stream });
+    defer listener.deinit(io);
+    var environment = std.process.Environ.Map.init(arena);
+    defer environment.deinit();
+    var resources: Runtime = undefined;
+    var vtable: std.Io.VTable = undefined;
+    try init_completion_peer(&resources, arena, &environment, listener.socket.address, limit_ms);
+    defer resources.config.deinit();
+    defer resources.persistence.deinit();
+    resources.config.http_client.io = test_support.IdleClock.install(&vtable);
+    var observer = logging.TestObserver.init(arena);
+    var trace = logging.Context.init(observer.logger(), component);
+    trace.identify(1);
+    var effects: RuntimeEffects = .{ .resources = &resources, .trace = &trace };
+    var peer = try io.concurrent(serve_completion_reads, .{&listener});
+    defer _ = peer.cancel(io) catch {};
+    const event = try events.read_request(arena, "Events", &.{
+        .tenant = "tenant-a",
+        .event_id = 1,
+    });
+    const winner = try operations.read_request(arena, "Operations", 1);
+    try std.testing.expectEqual(null, try effects.get(arena, event));
+    test_support.IdleClock.advance(59_999);
+    try std.testing.expectEqual(null, try effects.get(arena, winner));
+    test_support.IdleClock.advance(195_797);
+    const pair = try effects.transact_get(arena, .{ .transact_items = &.{
+        .{ .get = .{ .table_name = event.table_name, .key = event.key } },
+        .{ .get = .{ .table_name = winner.table_name, .key = winner.key } },
+    } });
+    try std.testing.expectEqual(2, pair.responses.?.len);
+    const sockets = try peer.await(io);
+    try std.testing.expectEqualSlices(u8, &expected, &sockets);
+    try std.testing.expectEqual(0, observer.records.items.len);
+    try std.testing.expectEqual(1, resources.config.http_client.default_max_attempts);
+    const options = &resources.persistence.client.options;
+    try std.testing.expectEqual(null, options.transport_failure_observer);
+}
+
+fn serve_completion_reads(listener: *std.Io.net.Server) ![3]u8 {
+    const io = std.testing.io;
+    const targets = [_][]const u8{
+        "DynamoDB_20120810.GetItem",
+        "DynamoDB_20120810.GetItem",
+        "DynamoDB_20120810.TransactGetItems",
+    };
+    var sockets: [targets.len]u8 = undefined;
+    var index: usize = 0;
+    for (1..targets.len + 1) |accepts| {
+        const connection = try listener.accept(io);
+        defer connection.close(io);
+        var input: [4096]u8 = undefined;
+        var output: [1024]u8 = undefined;
+        var reader = connection.reader(io, &input);
+        var writer = connection.writer(io, &output);
+        var server: std.http.Server = .init(&reader.interface, &writer.interface);
+        for (targets[index..]) |target| {
+            var request = server.receiveHead() catch |err| switch (err) {
+                error.HttpConnectionClosing => break,
+                else => return err,
+            };
+            var buffer: [4096]u8 = undefined;
+            const body = try test_support.read_aws_test_body(&request, target, &buffer);
+            sockets[index] = @intCast(accepts);
+            if (index == 2) {
+                try std.testing.expect(std.mem.indexOf(u8, body, "Events") != null);
+                try std.testing.expect(std.mem.indexOf(u8, body, "Operations") != null);
+                try request.respond("{\"Responses\":[{},{}]}", .{ .keep_alive = false });
+                return sockets;
+            }
+            const table = if (index == 0) "Events" else "Operations";
+            try std.testing.expect(std.mem.indexOf(u8, body, table) != null);
+            try request.respond("{}", .{ .keep_alive = true });
+            index += 1;
+        }
+    }
+    return error.MissingRead;
+}
+
+test "runtime integration: seat completion correlates uncertain writes with separate winner reads" {
+    if (comptime !runtime_tests_enabled) return error.SkipZigTest;
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const io = std.testing.io;
+    const loopback: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try loopback.listen(io, .{ .mode = .stream });
+    defer listener.deinit(io);
+    var environment = std.process.Environ.Map.init(arena);
+    defer environment.deinit();
+    var resources: Runtime = undefined;
+    try init_completion_peer(&resources, arena, &environment, listener.socket.address, null);
+    defer resources.config.deinit();
+    defer resources.persistence.deinit();
+
+    try expect_uncertain_writes(arena, &resources);
+}
+
+fn init_completion_peer(
+    resources: *Runtime,
+    arena: Allocator,
+    environment: *std.process.Environ.Map,
+    address: std.Io.net.IpAddress,
+    limit_ms: ?u64,
+) !void {
+    try environment.put("AWS_ACCESS_KEY_ID", "fixture");
+    try environment.put("AWS_SECRET_ACCESS_KEY", "fixture");
+    try environment.put("AWS_EC2_METADATA_DISABLED", "true");
+    try environment.put("AWS_CONFIG_FILE", "/dev/null");
+    try environment.put("AWS_SHARED_CREDENTIALS_FILE", "/dev/null");
+    try environment.put("OPERATIONS_TABLE_NAME", "Operations");
+    resources.config = try aws.Config.load(arena, std.testing.io, environment, .{
+        .region = "ca-central-1",
+        .endpoint_url = try std.fmt.allocPrint(arena, "http://{f}", .{address}),
+        .max_attempts = 1,
+        .max_connection_idle_ms = limit_ms,
+    });
+    errdefer resources.config.deinit();
+    try resources.persistence.init(arena, &resources.config, environment);
+}
+
+fn expect_uncertain_writes(arena: Allocator, resources: *Runtime) !void {
+    const io = std.testing.io;
+    // Fail each write before any bytes reach the peer, including any unexpected retry.
+    var vtable = io.vtable.*;
+    vtable.operate = struct {
+        fn fail_write(data: ?*anyopaque, op: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
+            if (op == .net_write) return .{ .net_write = error.ConnectionResetByPeer };
+            return std.testing.io.vtable.operate(data, op);
+        }
+    }.fail_write;
+    resources.config.http_client.inner.io = .{ .vtable = &vtable, .userdata = io.userdata };
+
+    var observer = logging.TestObserver.init(arena);
+    var trace = logging.Context.init(observer.logger(), component);
+    trace.identify(1);
+    trace.record.sqs_message_id = "completion";
+    var effects: RuntimeEffects = .{ .resources = resources, .trace = &trace };
+    const options: Options = .{ .operations_table = "Operations", .batch_size = 10, .now = 2 };
+    const message = try messages.decode(arena, try test_support.completion_message(arena, 1));
+    var saved = try test_support.ready_event(arena);
+    saved.state = .creating;
+    const proposal = try operation.parseCompletionJSON(arena,
+        \\{"type":"FAILURE","payload":{"code":"operation_rejected"}}
+    );
+    try std.testing.expectError(error.AWSFailure, finalize_operation(
+        arena,
+        &message,
+        &proposal,
+        &options,
+        &trace,
+        &effects,
+    ));
+    try std.testing.expectError(error.AWSFailure, events.finalize_creation(arena, &.{
+        .events_table = "Events",
+        .operations_table = "Operations",
+        .now = 2,
+    }, &saved, &proposal, &effects));
+    try std.testing.expectEqual(null, resources.persistence.client.options.transport_failure_observer);
+    try std.testing.expectEqual(8, observer.records.items.len);
+    const operations_seen = [_][]const u8{
+        "DynamoDB.UpdateItem",         "DynamoDB.GetItem",
+        "DynamoDB.TransactWriteItems", "DynamoDB.TransactGetItems",
+    };
+    const stages = [_][]const u8{ "persist", "winner_read", "creation_persist", "creation_winner_read" };
+    for (operations_seen, stages, 0..) |name, stage, index| {
+        const records = observer.records.items;
+        const attempt = records[2 * index];
+        const final = records[2 * index + 1];
+        for (records[2 * index ..][0..2]) |record| {
+            try std.testing.expectEqualStrings(name, record.service_operation.?);
+            try std.testing.expectEqualStrings(stage, record.stage);
+            try std.testing.expectEqualStrings("completion", record.sqs_message_id.?);
+            try std.testing.expectEqualStrings(trace.record.operation_id.?, record.operation_id.?);
+        }
+        try std.testing.expectEqualStrings("send", attempt.transport_phase.?);
+        try std.testing.expectEqual(true, attempt.transport_connection_marked_closing);
+        try std.testing.expectEqual(1, attempt.transport_effective_max_attempts.?);
+        try std.testing.expectEqualStrings(attempt.sdk_invocation_id.?, final.sdk_invocation_id.?);
+        try std.testing.expectEqualStrings("transport_error", final.transport_result.?);
+        try std.testing.expectEqual(1, final.transport_attempts.?);
+        try std.testing.expectEqual(1, final.transport_failures.?);
+        for (0..index) |earlier| {
+            const previous = records[2 * earlier].sdk_invocation_id.?;
+            try std.testing.expect(!std.mem.eql(u8, previous, final.sdk_invocation_id.?));
+        }
+    }
 }
 
 test "runtime integration: seat completion reuses ready metadata across warm invocations" {

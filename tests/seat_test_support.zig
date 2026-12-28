@@ -14,6 +14,31 @@ pub const sqs_event = runtime.sqs_event;
 pub const RuntimeEvent = runtime.Tester.Event;
 pub const Phase = enum { submission, completion };
 
+// Only the SDK's boot clock advances. Socket I/O, signing and elapsed time stay real.
+pub const IdleClock = struct {
+    // The synchronous SDK runs on the test thread, one installation at a time.
+    // Forwarding all other operations requires keeping the test I/O userdata intact.
+    threadlocal var idle_ms: u64 = 0;
+
+    pub fn install(vtable: *std.Io.VTable) std.Io {
+        vtable.* = std.testing.io.vtable.*;
+        vtable.now = now;
+        idle_ms = 0;
+        return .{ .vtable = vtable, .userdata = std.testing.io.userdata };
+    }
+
+    pub fn advance(ms: u64) void {
+        idle_ms += ms;
+    }
+
+    fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+        if (clock == .boot) {
+            return .{ .nanoseconds = @as(i96, idle_ms) * std.time.ns_per_ms };
+        }
+        return std.testing.io.vtable.now(userdata, clock);
+    }
+};
+
 pub const SqsRecord = struct {
     messageId: []const u8,
     body: []const u8,
@@ -527,3 +552,22 @@ pub const RuntimeFixture = struct {
         try self.expect_response(1, "{\"batchItemFailures\":[]}");
     }
 };
+
+pub fn read_aws_test_body(
+    request: *std.http.Server.Request,
+    expected_target: []const u8,
+    buffer: *[4096]u8,
+) ![]const u8 {
+    try std.testing.expectEqual(.POST, request.head.method);
+    try std.testing.expectEqualStrings("/", request.head.target);
+    var headers = request.iterateHeaders();
+    var target: ?[]const u8 = null;
+    while (headers.next()) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "x-amz-target")) target = header.value;
+    }
+    try std.testing.expectEqualStrings(expected_target, target orelse return error.MissingTarget);
+    const length = request.head.content_length orelse return error.MissingRequestBody;
+    if (length > buffer.len) return error.OversizedRequestBody;
+    const reader = try request.readerExpectContinue(buffer);
+    return reader.take(@intCast(length));
+}

@@ -132,6 +132,7 @@ const Runtime = struct {
     io: std.Io,
     previous_account_id: u128,
     ready_cache: events.ReadyCache,
+    response_id: ResponseId,
 
     fn init(self: *Runtime, process_init: std.process.Init) !void {
         self.batch_size = try sqs_queue.configured_batch_size(process_init.environ_map);
@@ -153,15 +154,29 @@ const Runtime = struct {
             process_init.gpa,
             process_init.io,
             process_init.environ_map,
-            .{ .max_attempts = 1 },
+            sqs_queue.processor_aws_options(1),
         );
         errdefer self.config.deinit();
-        try self.events.init(process_init.gpa, &self.config, process_init.environ_map);
+        try self.init_events(process_init.gpa, process_init.environ_map);
         errdefer self.events.deinit();
         try self.counter.init(process_init.gpa, &self.config, process_init.environ_map);
         errdefer self.counter.deinit();
         try self.ready_cache.init(process_init.gpa, events.ReadyCache.budget_bytes_max);
         sqs_queue.Sender.init(&self.sender, process_init.gpa, &self.config);
+    }
+
+    fn init_events(
+        self: *Runtime,
+        allocator: Allocator,
+        environment: *const std.process.Environ.Map,
+    ) !void {
+        try self.events.init(allocator, &self.config, environment);
+        std.debug.assert(self.config.http_client.interceptors.len == 0);
+        self.response_id = .{ .hooks = .{.{
+            .post_receive = ResponseId.capture,
+            .user_data = &self.response_id,
+        }} };
+        self.config.http_client.interceptors = &self.response_id.hooks;
     }
 
     fn deinit(self: *Runtime) void {
@@ -173,11 +188,54 @@ const Runtime = struct {
     }
 };
 
+// The pinned DynamoDB decoder gets only the body and status. Copy the error header
+// before the SDK releases it. This single-threaded runtime owns the hook and buffer
+// for the full Config lifetime, and processes only one request at a time.
+const ResponseId = struct {
+    hooks: [1]aws.http.Interceptor,
+    bytes: [256]u8 = undefined,
+    len: usize = 0,
+
+    fn capture(data: ?*anyopaque, response: *const aws.http.Response) aws.http.RequestError!void {
+        const self: *ResponseId = @ptrCast(@alignCast(data.?));
+        self.len = 0;
+        if (response.isSuccess()) return;
+        const id = response.headers.get("x-amzn-requestid") orelse
+            response.headers.get("x-amz-request-id") orelse
+            response.headers.get("x-amzn-request-id") orelse return;
+        self.len = @min(id.len, self.bytes.len);
+        @memcpy(self.bytes[0..self.len], id[0..self.len]);
+    }
+};
+
 const RuntimeEffects = struct {
     resources: *Runtime,
     trace: *logging.Context,
     origin: ?sqs_queue.Attribute = null,
     deadline: ?BatchDeadline = null,
+
+    fn observed_client(self: *RuntimeEffects, call: *logging.AwsCall) dynamodb.Client {
+        const base = &self.resources.events.client;
+        self.resources.response_id.len = 0;
+        return dynamodb.Client.initWithOptions(
+            base.allocator,
+            base.config,
+            call.options(&base.options),
+        );
+    }
+
+    fn request_failed(
+        self: *RuntimeEffects,
+        call: *logging.AwsCall,
+        err: anyerror,
+        diagnostic: *dynamodb.ServiceError,
+    ) error{AWSFailure} {
+        const id = &self.resources.response_id;
+        if (id.len > 0) call.response_request_id = id.bytes[0..id.len];
+        call.report_error(err, diagnostic);
+        if (err == error.ServiceError) diagnostic.deinit();
+        return error.AWSFailure;
+    }
 
     pub fn get(
         self: *RuntimeEffects,
@@ -185,16 +243,18 @@ const RuntimeEffects = struct {
         request: dynamodb.GetItemInput,
     ) !?[]const events.Attribute {
         self.trace.record.stage = "event_read";
+        var call: logging.AwsCall = .{
+            .trace = self.trace,
+            .service_operation = "DynamoDB.GetItem",
+        };
+        var client = self.observed_client(&call);
+        defer client.deinit();
         var diagnostic: dynamodb.ServiceError = undefined;
-        const response = self.resources.events.client.getItem(
+        const response = client.getItem(
             arena,
             request,
             .{ .diagnostic = &diagnostic },
-        ) catch |err| {
-            self.trace.aws_error(err, &diagnostic);
-            if (err == error.ServiceError) diagnostic.deinit();
-            return error.AWSFailure;
-        };
+        ) catch |err| return self.request_failed(&call, err, &diagnostic);
         return response.item;
     }
 
@@ -207,22 +267,12 @@ const RuntimeEffects = struct {
             if (deadline.reached()) return error.EventQueryDeadline;
         }
 
-        // Scope correlation to one Query while keeping the warm Config and connection pool.
-        const events_client = &self.resources.events.client;
         var call: logging.AwsCall = .{ .trace = self.trace, .service_operation = "DynamoDB.Query" };
-        var client = dynamodb.Client.initWithOptions(
-            events_client.allocator,
-            events_client.config,
-            call.options(&events_client.options),
-        );
+        var client = self.observed_client(&call);
         defer client.deinit();
-
         var diagnostic: dynamodb.ServiceError = undefined;
-        return client.query(arena, request, .{ .diagnostic = &diagnostic }) catch |err| {
-            call.report_error(err, &diagnostic);
-            if (err == error.ServiceError) diagnostic.deinit();
-            return error.AWSFailure;
-        };
+        return client.query(arena, request, .{ .diagnostic = &diagnostic }) catch |err|
+            return self.request_failed(&call, err, &diagnostic);
     }
 
     pub fn send(self: *RuntimeEffects, arena: Allocator, queue: []const u8, body: []const u8) !void {
@@ -252,12 +302,15 @@ const RuntimeEffects = struct {
 
     pub fn put(self: *RuntimeEffects, arena: Allocator, request: dynamodb.PutItemInput) !void {
         self.trace.record.stage = "event_insert";
-        var diagnostic: dynamodb.ServiceError = undefined;
-        _ = self.resources.events.client.putItem(arena, request, .{ .diagnostic = &diagnostic }) catch |err| {
-            self.trace.aws_error(err, &diagnostic);
-            if (err == error.ServiceError) diagnostic.deinit();
-            return error.AWSFailure;
+        var call: logging.AwsCall = .{
+            .trace = self.trace,
+            .service_operation = "DynamoDB.PutItem",
         };
+        var client = self.observed_client(&call);
+        defer client.deinit();
+        var diagnostic: dynamodb.ServiceError = undefined;
+        _ = client.putItem(arena, request, .{ .diagnostic = &diagnostic }) catch |err|
+            return self.request_failed(&call, err, &diagnostic);
     }
 
     pub fn report(_: *RuntimeEffects, diagnostic: []const u8) !void {
@@ -1283,7 +1336,7 @@ fn expect_sqs_publish_recovery(fault: PublishFault) !void {
     defer environment.deinit();
     var resources: Runtime = undefined;
     var vtable = io.vtable.*;
-    try init_aws_test_runtime(&resources, arena, &environment, listener.socket.address);
+    try init_aws_test_runtime(&resources, arena, &environment, listener.socket.address, null);
     defer resources.config.deinit();
     if (fault == .stale_write) {
         StaleWrite.socket = null;
@@ -1295,7 +1348,6 @@ fn expect_sqs_publish_recovery(fault: PublishFault) !void {
     defer resources.events.deinit();
     sqs_queue.Sender.init(&resources.sender, arena, &resources.config);
     defer resources.sender.deinit();
-    resources.sender.client.options.max_attempts = 1;
     try resources.ready_cache.init(arena, events.ReadyCache.budget_bytes_max);
     defer resources.ready_cache.deinit();
     try resources.ready_cache.put(&try test_support.ready_event(arena));
@@ -1344,8 +1396,8 @@ fn expect_sqs_publish_recovery(fault: PublishFault) !void {
 }
 
 fn expect_publish_records(records: []const logging.Record, fault: PublishFault) !void {
-    try std.testing.expectEqual(5, records.len);
-    const ids = [_][]const u8{ "service", "service", "transport", "transport", "recovery" };
+    try std.testing.expectEqual(6, records.len);
+    const ids = [_][]const u8{ "service", "service", "transport", "transport", "transport", "recovery" };
     for (records, ids) |record, id| {
         try std.testing.expectEqualStrings(component, record.component);
         try std.testing.expectEqualStrings("native_publish", record.stage);
@@ -1359,24 +1411,32 @@ fn expect_publish_records(records: []const logging.Record, fault: PublishFault) 
         try std.testing.expectEqual(.ERROR, records[index].level);
         try std.testing.expectEqualStrings("service_error", records[index].outcome);
         try std.testing.expectEqualStrings("SQS.SendMessage", records[index].service_operation.?);
-        try std.testing.expectEqualStrings("retry", records[index + 1].outcome);
-        try std.testing.expectEqual(null, records[index + 1].service_operation);
-        try std.testing.expectEqualStrings("AWSFailure", records[index + 1].reason.?);
-        try std.testing.expectEqual(null, records[index + 1].transport_error);
+    }
+    for ([_]usize{ 1, 4 }) |index| {
+        try std.testing.expectEqualStrings("retry", records[index].outcome);
+        try std.testing.expectEqual(null, records[index].service_operation);
+        try std.testing.expectEqualStrings("AWSFailure", records[index].reason.?);
+        try std.testing.expectEqual(null, records[index].transport_error);
     }
     try std.testing.expectEqualStrings("InvalidMessageContents", records[0].service_code.?);
     try std.testing.expectEqual(@as(?u16, 400), records[0].service_http_status);
     try std.testing.expectEqual(null, records[0].transport_error);
     const detail = &records[2];
     try std.testing.expectEqualStrings("RequestFailed", detail.transport_error.?);
+    try std.testing.expectEqual(1, detail.transport_effective_max_attempts.?);
+    try std.testing.expect(detail.transport_connection_idle_ms != null);
+    try std.testing.expectEqual(null, records[0].sdk_invocation_id);
+    try expect_transport_outcome(detail, &records[3]);
     switch (fault) {
         .truncated_body => {
+            try std.testing.expectEqual(null, detail.transport_connection_marked_closing);
             try std.testing.expectEqualStrings("receive_body", detail.transport_phase.?);
             try std.testing.expectEqualStrings("HttpChunkTruncated", detail.transport_cause.?);
             try std.testing.expectEqual(@as(?u16, 200), detail.service_http_status);
             try std.testing.expectEqualStrings("sqs-attempt", detail.service_request_id.?);
         },
         .stale_write => {
+            try std.testing.expectEqual(true, detail.transport_connection_marked_closing);
             try std.testing.expectEqualStrings("send", detail.transport_phase.?);
             try std.testing.expectEqualStrings("ConnectionResetByPeer", detail.transport_cause.?);
             try std.testing.expectEqual(null, detail.service_http_status);
@@ -1385,7 +1445,17 @@ fn expect_publish_records(records: []const logging.Record, fault: PublishFault) 
     try std.testing.expectEqual(@as(?u32, 1), detail.transport_attempt);
     try std.testing.expect(detail.transport_elapsed_ms.? >= 0);
     try std.testing.expectEqual(@as(?bool, true), detail.transport_connection_reused);
-    try std.testing.expectEqualStrings("dispatched", records[4].outcome);
+    try std.testing.expectEqualStrings("dispatched", records[5].outcome);
+}
+
+fn expect_transport_outcome(attempt: *const logging.Record, final: *const logging.Record) !void {
+    try std.testing.expectEqualStrings(attempt.sdk_invocation_id.?, final.sdk_invocation_id.?);
+    try std.testing.expectEqualStrings(attempt.service_operation.?, final.service_operation.?);
+    try std.testing.expectEqualStrings("transport_outcome", final.outcome);
+    try std.testing.expectEqualStrings("transport_error", final.transport_result.?);
+    try std.testing.expectEqual(1, final.transport_attempts.?);
+    try std.testing.expectEqual(1, final.transport_failures.?);
+    try std.testing.expectEqual(null, final.transport_phase);
 }
 
 const StaleWrite = struct {
@@ -1464,23 +1534,602 @@ fn receive_sqs_publish(
     return request;
 }
 
-fn read_aws_test_body(
-    request: *std.http.Server.Request,
-    expected_target: []const u8,
-    buffer: *[4096]u8,
-) ![]const u8 {
-    try std.testing.expectEqual(.POST, request.head.method);
-    try std.testing.expectEqualStrings("/", request.head.target);
-    var headers = request.iterateHeaders();
-    var target: ?[]const u8 = null;
-    while (headers.next()) |header| {
-        if (std.ascii.eqlIgnoreCase(header.name, "x-amz-target")) target = header.value;
+const read_aws_test_body = test_support.read_aws_test_body;
+
+const storage_command =
+    \\{"command":"create_event","classes":{"a":10,"b":5},"timeout_seconds":30,
+    \\"description":"Matinée","sale_starts_at":0,"sale_ends_at":4500000000}
+;
+
+const StorageStep = enum {
+    warm,
+    lose_initial_read,
+    absent,
+    counter,
+    allocate,
+    insert,
+    lose_insert,
+    conflict,
+    readback,
+    terminal_readback,
+    lose_readback,
+    publish,
+
+    fn target(step: StorageStep) []const u8 {
+        return switch (step) {
+            .insert, .lose_insert, .conflict => "DynamoDB_20120810.PutItem",
+            .allocate => "DynamoDB_20120810.UpdateItem",
+            .publish => "AmazonSQS.SendMessage",
+            else => "DynamoDB_20120810.GetItem",
+        };
     }
-    try std.testing.expectEqualStrings(expected_target, target orelse return error.MissingTarget);
-    const length = request.head.content_length orelse return error.MissingRequestBody;
-    if (length > buffer.len) return error.OversizedRequestBody;
-    const reader = try request.readerExpectContinue(buffer);
-    return reader.take(@intCast(length));
+
+    fn summary_stage(last: StorageStep) []const u8 {
+        return switch (last) {
+            .lose_initial_read, .lose_readback => "event_read",
+            .terminal_readback => "event_terminal",
+            .publish => "native_publish",
+            else => unreachable,
+        };
+    }
+
+    // Reject unexpected calls before they can block on an exhausted peer.
+    fn before_send(data: ?*anyopaque, request: *const aws.http.Request) void {
+        const script: *StorageScript = @ptrCast(@alignCast(data.?));
+        const pending = script.pending;
+        std.debug.assert(pending.len > 0);
+        const name = request.headers.get("X-Amz-Target") orelse "";
+        std.testing.expectEqualStrings(pending[0].target(), name) catch
+            @panic("Unexpected AWS request during Event creation");
+        script.attempts += 1;
+        if (pending[0] == script.case.gap_before) {
+            if (script.case.close_idle and script.attempts == 2) {
+                script.closed.waitTimeout(std.testing.io, .{
+                    .duration = .{ .clock = .awake, .raw = .fromSeconds(5) },
+                }) catch @panic("Peer did not close during idle");
+            }
+            test_support.IdleClock.advance(script.case.idle_ms);
+        }
+        script.pending = pending[1..];
+    }
+};
+
+test "runtime integration: seat submission retries only the failed warm Event read" {
+    if (comptime !runtime_tests_enabled) return error.SkipZigTest;
+    try expect_event_storage(&.{ .warm, .lose_initial_read }, &.{ .accepts = 1 });
+}
+
+const before_insert = [_]StorageStep{ .warm, .absent, .counter, .allocate };
+
+test "runtime integration: seat submission dispatches saved identities after a lost insert" {
+    if (comptime !runtime_tests_enabled) return error.SkipZigTest;
+    const steps = before_insert ++ .{ .lose_insert, .readback, .publish };
+    try expect_event_storage(&steps, &.{ .accepts = 3 });
+    // A young socket can still lose the response after the peer commits the write.
+    try expect_event_storage(&steps, &.{ .limit_ms = 60_000, .accepts = 3 });
+}
+
+test "runtime integration: seat submission separates a lost insert from a failed readback" {
+    if (comptime !runtime_tests_enabled) return error.SkipZigTest;
+    const steps = before_insert ++ .{ .lose_insert, .lose_readback };
+    try expect_event_storage(&steps, &.{ .accepts = 2 });
+}
+
+test "runtime integration: seat submission dispatches only the conditional insertion winner" {
+    if (comptime !runtime_tests_enabled) return error.SkipZigTest;
+    const winner = before_insert ++ .{ .conflict, .readback, .publish };
+    const terminal = before_insert ++ .{ .conflict, .terminal_readback };
+    try expect_event_storage(&winner, &.{ .accepts = 2 });
+    try expect_event_storage(&terminal, &.{ .accepts = 1 });
+}
+
+test "runtime integration: seat submission omits transport details for a clean insert" {
+    if (comptime !runtime_tests_enabled) return error.SkipZigTest;
+    const steps = before_insert ++ .{ .insert, .publish };
+    try expect_event_storage(&steps, &.{ .accepts = 2 });
+}
+
+test "runtime integration: fresh connections preserve single-attempt Event creation" {
+    if (comptime !runtime_tests_enabled) return error.SkipZigTest;
+    const steps = before_insert ++ .{ .insert, .publish };
+    try expect_event_storage(&steps, &.{ .limit_ms = 0, .accepts = steps.len });
+}
+
+test "runtime integration: seat submission distinguishes stale reuse from idle retirement" {
+    if (comptime !runtime_tests_enabled) return error.SkipZigTest;
+    const reads = [_]StorageStep{ .warm, .terminal_readback };
+    const processor_limit = sqs_queue.processor_aws_options(1).max_connection_idle_ms;
+    for ([_]u64{ 59_999, 60_000, 60_001, 195_797 }) |gap| {
+        for ([_]?u64{ null, 0, processor_limit }) |limit| {
+            const reuse = if (limit) |ms| gap < ms else true;
+            for ([_]bool{ false, true }) |close| {
+                try expect_event_storage(&reads, &.{
+                    .limit_ms = limit,
+                    .idle_ms = gap,
+                    .close_idle = close,
+                    .redeliver = close and reuse,
+                    .accepts = if (close or !reuse) 2 else 1,
+                });
+            }
+        }
+    }
+}
+
+test "runtime integration: seat submission expires a counter release before Event insertion" {
+    if (comptime !runtime_tests_enabled) return error.SkipZigTest;
+    const clean = before_insert ++ .{ .insert, .publish };
+    try expect_event_storage(&clean, &.{
+        .limit_ms = 60_000,
+        .idle_ms = 60_000,
+        .gap_before = .insert,
+        .accepts = 3,
+    });
+    const lost = before_insert ++ .{ .lose_insert, .readback, .publish };
+    for ([_]u64{ 59_999, 60_000 }) |gap| {
+        try expect_event_storage(&lost, &.{
+            .limit_ms = 60_000,
+            .idle_ms = gap,
+            .gap_before = .lose_insert,
+            .accepts = if (gap == 59_999) 3 else 4,
+        });
+    }
+}
+
+test "runtime integration: seat submission redelivers a complete read after missing headers" {
+    if (comptime !runtime_tests_enabled) return error.SkipZigTest;
+    const reads = [_]StorageStep{ .warm, .lose_initial_read, .terminal_readback };
+    for ([_]u64{ 59_999, 60_000 }) |gap| {
+        try expect_event_storage(&reads, &.{
+            .limit_ms = 60_000,
+            .idle_ms = gap,
+            .gap_before = .lose_initial_read,
+            .redeliver = true,
+            .accepts = if (gap == 59_999) 2 else 3,
+        });
+    }
+}
+
+test "runtime integration: seat submission preserves failure order after a slow Event read" {
+    if (comptime !runtime_tests_enabled) return error.SkipZigTest;
+    try expect_event_storage(&.{ .warm, .lose_initial_read }, &.{
+        .gap_before = .lose_initial_read,
+        .idle_ms = 59_999,
+        .limit_ms = 60_000,
+        .accepts = 1,
+        .stall_ms = 1_250,
+    });
+}
+
+const StorageScript = struct {
+    pending: []const StorageStep,
+    case: *const StorageCase,
+    closed: std.Io.Event = .unset,
+    attempts: usize = 0,
+};
+
+const StorageCase = struct {
+    gap_before: StorageStep = .terminal_readback,
+    limit_ms: ?u64 = null,
+    idle_ms: u64 = 0,
+    accepts: usize,
+    close_idle: bool = false,
+    redeliver: bool = false,
+    stall_ms: u32 = 0,
+
+    fn reusable(self: *const StorageCase) bool {
+        return if (self.limit_ms) |ms| self.idle_ms < ms else true;
+    }
+};
+
+// Run both records through the production adapters. The first Event is already terminal,
+// so it warms the pool without allocating a ledger or dispatching any work.
+fn expect_event_storage(steps: []const StorageStep, case: *const StorageCase) !void {
+    const io = std.testing.io;
+    const loopback: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try loopback.listen(io, .{ .mode = .stream });
+    defer listener.deinit(io);
+    var queue = try loopback.listen(io, .{ .mode = .stream });
+    defer queue.deinit(io);
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var environment = std.process.Environ.Map.init(arena);
+    defer environment.deinit();
+    var vtable: std.Io.VTable = undefined;
+    var resources: Runtime = undefined;
+    const endpoint = try std.fmt.allocPrint(arena, "http://{f}", .{queue.socket.address});
+    try environment.put("AWS_ENDPOINT_URL_SQS", endpoint);
+    try init_aws_test_runtime(
+        &resources,
+        arena,
+        &environment,
+        listener.socket.address,
+        case.limit_ms,
+    );
+    defer resources.config.deinit();
+    defer resources.events.deinit();
+    try environment.put("LEDGER_COUNTER_TABLE_NAME", "Counters");
+    try resources.counter.init(arena, &resources.config, &environment);
+    defer resources.counter.deinit();
+    resources.previous_account_id = 0;
+    sqs_queue.Sender.init(&resources.sender, arena, &resources.config);
+    defer resources.sender.deinit();
+
+    resources.config.http_client.io = test_support.IdleClock.install(&vtable);
+    var script = StorageScript{ .pending = steps, .case = case };
+    resources.config.http_client.interceptors = &.{
+        resources.response_id.hooks[0],
+        .{ .user_data = @ptrCast(&script), .pre_send = StorageStep.before_send },
+    };
+    const ids = try arena.alloc([36]u8, steps.len);
+    var accepts: usize = 0;
+    var peer = try io.concurrent(serve_event_storage, .{
+        &listener, &queue, steps, ids, &accepts, &script.closed, case,
+    });
+    defer peer.cancel(io) catch {};
+
+    var observer = logging.TestObserver.init(arena);
+    try run_storage_batch(arena, &resources, &script, &observer);
+    try std.testing.expectEqual(0, script.pending.len);
+    try peer.await(io);
+    const missing = case.redeliver and case.close_idle;
+    const attempts = steps.len + @as(usize, @intFromBool(missing));
+    try std.testing.expectEqual(attempts, script.attempts);
+    try std.testing.expectEqual(case.accepts, accepts);
+    if (case.redeliver) {
+        return expect_failed_delivery(observer.records.items[0..4], ids, case);
+    }
+    if (case.stall_ms > 0) {
+        const logs = observer.records.items;
+        try std.testing.expectEqual(5, logs.len);
+        try expect_failed_delivery(logs[0..4], ids, case);
+        try std.testing.expectEqualStrings("deferred", logs[4].sqs_message_id.?);
+        try std.testing.expectEqualStrings("batch_deadline", logs[4].stage);
+        try std.testing.expectEqualStrings("BatchDeadline", logs[4].reason.?);
+        return;
+    }
+    try std.testing.expectEqual(steps.len == 2, resources.previous_account_id == 0);
+    try std.testing.expectEqual(null, resources.events.client.options.transport_failure_observer);
+    try expect_storage_records(arena, steps, ids, observer.records.items, case);
+}
+
+fn run_storage_batch(
+    arena: Allocator,
+    resources: *Runtime,
+    script: *StorageScript,
+    observer: *logging.TestObserver,
+) !void {
+    const io = std.testing.io;
+    const case = script.case;
+    const steps = script.pending;
+    const records = [_]test_support.SqsRecord{
+        .{
+            .messageId = "warm",
+            .body = try test_support.submission_message(arena, 1, storage_command),
+        },
+        .{
+            .messageId = "create",
+            .body = try test_support.submission_message(arena, 2, storage_command),
+        },
+    };
+    var logger = observer.logger();
+    logger.request_id = "storage-batch";
+    var options: Options = .{
+        .logger = logger,
+        .events_table = resources.events.table_name,
+        .native_queue = "https://sqs.example.invalid/native",
+        .account_lookup_queue = "https://sqs.example.invalid/lookup",
+        .completion_queue = "https://sqs.example.invalid/completions",
+        .batch_size = 10,
+        .scratch_allocator = std.testing.allocator,
+    };
+    const with_tail = records ++ .{test_support.SqsRecord{
+        .messageId = "deferred",
+        .body = records[1].body,
+    }};
+    const batch = if (case.stall_ms > 0) &with_tail else records[0..];
+    const input = try test_support.batch_event(arena, batch);
+    if (case.stall_ms > 0) {
+        const now = std.Io.Clock.real.now(io).toMilliseconds();
+        options.deadline = .{ .io = io, .timestamp_ms = @intCast(now + 2_000) };
+    }
+    const started = std.Io.Clock.awake.now(io);
+    const response = try handle_invocation(arena, input, &options, resources);
+    if (case.stall_ms > 0) {
+        const elapsed = started.durationTo(std.Io.Clock.awake.now(io));
+        try std.testing.expect(elapsed.toMilliseconds() >= case.stall_ms);
+        try test_support.expect_failures(arena, response, batch[1..]);
+    } else if (case.redeliver) {
+        try test_support.expect_failures(arena, response, records[1..]);
+        try std.testing.expectEqual(@as(usize, @intFromBool(!case.close_idle)), script.pending.len);
+        script.pending = steps[steps.len - 1 ..];
+        options.logger.request_id = "storage-redelivery";
+        const replay = try test_support.batch_event(arena, records[1..]);
+        const result = try handle_invocation(arena, replay, &options, resources);
+        try test_support.expect_failures(arena, result, &.{});
+        try std.testing.expectEqual(5, observer.records.items.len);
+        const summary = observer.records.items[4];
+        try std.testing.expectEqualStrings("storage-redelivery", summary.lambda_request_id.?);
+        try std.testing.expectEqualStrings("create", summary.sqs_message_id.?);
+        try std.testing.expectEqualStrings("dispatched", summary.outcome);
+        try std.testing.expectEqual(null, summary.transport_error);
+        try std.testing.expectEqual(null, summary.sdk_invocation_id);
+        try std.testing.expectEqualStrings("event_terminal", summary.stage);
+        const first = observer.records.items[1];
+        try std.testing.expectEqualStrings(first.operation_id.?, summary.operation_id.?);
+    } else {
+        const last = steps[steps.len - 1];
+        const retry = last == .lose_initial_read or last == .lose_readback;
+        try test_support.expect_failures(arena, response, if (retry) records[1..] else &.{});
+    }
+}
+
+fn expect_failed_delivery(
+    records: []const logging.Record,
+    ids: []const [36]u8,
+    case: *const StorageCase,
+) !void {
+    try std.testing.expectEqual(4, records.len);
+    for (records[1..]) |record| {
+        try std.testing.expectEqualStrings("storage-batch", record.lambda_request_id.?);
+        try std.testing.expectEqualStrings("create", record.sqs_message_id.?);
+        try std.testing.expectEqualStrings(records[1].operation_id.?, record.operation_id.?);
+    }
+    const attempt = &records[1];
+    try std.testing.expectEqualStrings("DynamoDB.GetItem", attempt.service_operation.?);
+    try std.testing.expectEqual(case.reusable(), attempt.transport_connection_reused.?);
+    if (case.close_idle) {
+        try std.testing.expectEqual(case.idle_ms, attempt.transport_connection_idle_ms.?);
+    } else {
+        try std.testing.expectEqualStrings(&ids[1], attempt.sdk_invocation_id.?);
+        try std.testing.expectEqualStrings("receive_headers", attempt.transport_phase.?);
+    }
+    try std.testing.expectEqual(1, attempt.transport_effective_max_attempts.?);
+    try std.testing.expectEqual(1, attempt.transport_attempt.?);
+    try expect_transport_outcome(attempt, &records[2]);
+    try std.testing.expectEqualStrings("retry", records[3].outcome);
+    try std.testing.expectEqualStrings("AWSFailure", records[3].reason.?);
+}
+
+fn expect_storage_records(
+    arena: Allocator,
+    steps: []const StorageStep,
+    ids: []const [36]u8,
+    records: []const logging.Record,
+    case: *const StorageCase,
+) !void {
+    const logs = try std.json.Stringify.valueAlloc(arena, records, .{});
+    for ([_][]const u8{
+        "tenant-a",
+        "Matinée",
+        "private message",
+        "private-header",
+        "fixture",
+        "Authorization",
+        "sqs.example.invalid",
+        "capacity_account_id",
+    }) |private| try std.testing.expect(std.mem.indexOf(u8, logs, private) == null);
+
+    try std.testing.expect(records.len >= 2);
+    for (records, 0..) |record, index| {
+        try std.testing.expectEqualStrings(component, record.component);
+        try std.testing.expectEqualStrings("create_event", record.command.?);
+        try std.testing.expectEqualStrings("storage-batch", record.lambda_request_id.?);
+        const message_id = if (index == 0) "warm" else "create";
+        try std.testing.expectEqualStrings(message_id, record.sqs_message_id.?);
+        const uuid = try seat.uuid_text(arena, if (index == 0) 1 else 2);
+        try std.testing.expectEqualStrings(uuid, record.operation_id.?);
+    }
+    try std.testing.expectEqualStrings("event_terminal", records[0].stage);
+    try std.testing.expectEqualStrings("dispatched", records[0].outcome);
+    var details = records[1 .. records.len - 1];
+    for (steps, ids) |step, *id| switch (step) {
+        .lose_initial_read, .lose_insert, .lose_readback => {
+            try std.testing.expect(details.len >= 2);
+            const reused = step != .lose_readback and (step != case.gap_before or case.reusable());
+            try expect_storage_disconnect(step, id, &details[0], &details[1], reused);
+            details = details[2..];
+        },
+        .conflict => {
+            try std.testing.expectEqual(1, details.len);
+            const detail = &details[0];
+            try std.testing.expectEqual(.INFO, detail.level);
+            try std.testing.expectEqualStrings("service_error", detail.outcome);
+            try std.testing.expectEqualStrings("event_insert", detail.stage);
+            const name = detail.service_operation orelse return error.MissingServiceOperation;
+            try std.testing.expectEqualStrings("DynamoDB.PutItem", name);
+            const code = "ConditionalCheckFailedException";
+            try std.testing.expectEqualStrings(code, detail.service_code.?);
+            try std.testing.expectEqual(400, detail.service_http_status.?);
+            try std.testing.expectEqualStrings("conflict-id", detail.service_request_id orelse "");
+            try std.testing.expectEqual(null, detail.transport_error);
+            try std.testing.expectEqual(null, detail.sdk_invocation_id);
+            details = details[1..];
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(0, details.len);
+    const summary = &records[records.len - 1];
+    const last = steps[steps.len - 1];
+    const retry = last == .lose_initial_read or last == .lose_readback;
+    try std.testing.expectEqualStrings(if (retry) "retry" else "dispatched", summary.outcome);
+    try std.testing.expectEqualStrings(last.summary_stage(), summary.stage);
+    if (retry) try std.testing.expectEqualStrings("AWSFailure", summary.reason.?);
+    if (last == .terminal_readback) {
+        try std.testing.expectEqualStrings("EventAlreadyTerminal", summary.reason.?);
+    }
+    try std.testing.expectEqual(null, summary.service_operation);
+    try std.testing.expectEqual(null, summary.sdk_invocation_id);
+    try std.testing.expectEqual(null, summary.transport_error);
+}
+
+fn expect_storage_disconnect(
+    step: StorageStep,
+    id: *const [36]u8,
+    attempt: *const logging.Record,
+    final: *const logging.Record,
+    reused: bool,
+) !void {
+    const insert = step == .lose_insert;
+    for ([_]*const logging.Record{ attempt, final }) |record| {
+        try std.testing.expectEqual(.ERROR, record.level);
+        const stage = if (insert) "event_insert" else "event_read";
+        try std.testing.expectEqualStrings(stage, record.stage);
+        const name = if (insert) "DynamoDB.PutItem" else "DynamoDB.GetItem";
+        try std.testing.expectEqualStrings(name, record.service_operation orelse "");
+        try std.testing.expectEqualStrings(id, record.sdk_invocation_id orelse "");
+        try std.testing.expectEqualStrings("RequestFailed", record.transport_error.?);
+        try std.testing.expectEqual(null, record.service_request_id);
+        try std.testing.expectEqual(null, record.service_http_status);
+    }
+    try std.testing.expectEqualStrings("service_error", attempt.outcome);
+    try std.testing.expectEqualStrings("receive_headers", attempt.transport_phase.?);
+    try std.testing.expectEqualStrings("HttpConnectionClosing", attempt.transport_cause.?);
+    try std.testing.expectEqual(1, attempt.transport_attempt.?);
+    try std.testing.expectEqual(1, attempt.transport_effective_max_attempts.?);
+    try std.testing.expect(attempt.transport_elapsed_ms.? >= 0);
+    try std.testing.expectEqual(reused, attempt.transport_connection_reused.?);
+    // Only the warm read follows an observed release. The counter uses the same pool.
+    const idle_known = attempt.transport_connection_idle_ms != null;
+    try std.testing.expectEqual(step == .lose_initial_read, idle_known);
+    try std.testing.expectEqual(null, attempt.transport_connection_marked_closing);
+    try expect_transport_outcome(attempt, final);
+}
+
+// Consume the full request before disconnecting. A lost PutItem response leaves the
+// accepted item available on the next connection, just as it would be on redelivery.
+fn serve_event_storage(
+    listener: *std.Io.net.Server,
+    queue: *std.Io.net.Server,
+    steps: []const StorageStep,
+    ids: [][36]u8,
+    accepts: *usize,
+    closed: *std.Io.Event,
+    case: *const StorageCase,
+) !void {
+    const io = std.testing.io;
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var saved = try test_support.ready_event(arena);
+    var index: usize = 0;
+    while (index < steps.len) {
+        const origin = if (steps[index] == .publish) queue else listener;
+        const connection = try origin.accept(io);
+        accepts.* += 1;
+        const accepted_at = index;
+        const silent = case.close_idle and index == 0;
+        defer if (silent) closed.set(io);
+        defer connection.close(io);
+        var input: [4096]u8 = undefined;
+        var output: [1024]u8 = undefined;
+        var reader = connection.reader(io, &input);
+        var writer = connection.writer(io, &output);
+        var server: std.http.Server = .init(&reader.interface, &writer.interface);
+        for (steps[index..]) |step| {
+            var request = server.receiveHead() catch |err| switch (err) {
+                error.HttpConnectionClosing => if (index == accepted_at) return err else break,
+                else => return err,
+            };
+            var headers = request.iterateHeaders();
+            const id = while (headers.next()) |header| {
+                if (std.ascii.eqlIgnoreCase(header.name, "amz-sdk-invocation-id")) {
+                    break header.value;
+                }
+            } else return error.MissingInvocationId;
+            try std.testing.expectEqual(36, id.len);
+            for (ids[0..index]) |*prior| try std.testing.expect(!std.mem.eql(u8, prior, id));
+            ids[index] = id[0..36].*;
+            index += 1;
+            var buffer: [4096]u8 = undefined;
+            const body = try read_aws_test_body(&request, step.target(), &buffer);
+            if (step == .lose_initial_read and case.stall_ms > 0) {
+                try io.sleep(.fromMilliseconds(case.stall_ms), .awake);
+            }
+            const reply = try storage_response(arena, step, body, &saved) orelse break;
+            try request.respond(reply, .{
+                .status = if (step == .conflict) .bad_request else .ok,
+                .extra_headers = if (step == .conflict) &.{
+                    .{ .name = "X-Amzn-RequestId", .value = "conflict-id" },
+                    .{ .name = "X-Test", .value = "private-header" },
+                } else &.{},
+                .keep_alive = index < steps.len,
+            });
+            if (silent) break;
+            if (index < steps.len and steps[index] == .publish) break;
+        }
+    }
+}
+
+fn storage_response(
+    arena: Allocator,
+    step: StorageStep,
+    body: []const u8,
+    saved: *seat.Event,
+) !?[]const u8 {
+    switch (step) {
+        .counter => return
+        \\{"Item":{"counter_id":{"S":"global"},"high_water":{"N":"1000"}}}
+        ,
+        .allocate => return
+        \\{"Attributes":{"counter_id":{"S":"global"},"high_water":{"N":"1001"}}}
+        ,
+        .insert, .lose_insert, .conflict => {
+            const put = try aws.json.parseJsonObject(dynamodb.PutItemInput, body, arena);
+            try std.testing.expectEqualStrings("Events", put.table_name);
+            try std.testing.expectEqualStrings(events.create_condition, put.condition_expression.?);
+            const candidate = try events.decode_item(arena, put.item);
+            try std.testing.expectEqual(.creating, candidate.state);
+            try std.testing.expectEqual(2, candidate.event_id);
+            try std.testing.expectEqualStrings("tenant-a", candidate.tenant);
+            if (step == .conflict) {
+                // A competing creator won with different ledger and account identities.
+                saved.event_id = 2;
+                saved.ledger = 1002;
+                saved.state = .creating;
+                try std.testing.expect(saved.capacity_account_id != candidate.capacity_account_id);
+                return
+                \\{"__type":"ConditionalCheckFailedException","message":"private message"}
+                ;
+            }
+            saved.* = candidate;
+            return if (step == .lose_insert) null else "{}";
+        },
+        .publish => {
+            const send = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
+            const queue = send.object.get("QueueUrl").?.string;
+            try std.testing.expectEqualStrings("https://sqs.example.invalid/native", queue);
+            const message = try messages.decode(arena, send.object.get("MessageBody").?.string);
+            try std.testing.expectEqual(saved.event_id, message.operation_id);
+            const expected = try seat.encode_native_body(arena, &.{
+                .event = saved,
+                .command = &try seat.decode_command(arena, storage_command),
+                .attempt_id = 0,
+            });
+            const actual = try std.json.Stringify.valueAlloc(arena, message.body, .{});
+            try std.testing.expectEqualStrings(expected, actual);
+            return "{\"MessageId\":\"published\"}";
+        },
+        .warm, .absent, .lose_initial_read, .readback, .terminal_readback, .lose_readback => {
+            const get = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
+            try std.testing.expectEqualStrings("Events", get.object.get("TableName").?.string);
+            try std.testing.expect(get.object.get("ConsistentRead").?.bool);
+            const key = get.object.get("Key").?.object;
+            const tenant = key.get("tenant").?.object.get("S").?.string;
+            try std.testing.expectEqualStrings("tenant-a", tenant);
+            const id = try seat.canonical_uuid(key.get("event_id").?.object.get("S").?.string);
+            try std.testing.expectEqual(if (step == .warm) @as(u128, 1) else 2, id);
+            if (step == .absent) return "{}";
+            if (step == .lose_initial_read or step == .lose_readback) return null;
+            if (step == .terminal_readback) {
+                saved.event_id = id;
+                saved.state = .ready;
+            }
+            try std.testing.expectEqual(saved.event_id, id);
+            const item = try aws.json.jsonStringify(try events.encode_item(arena, saved), arena);
+            return try std.fmt.allocPrint(arena, "{{\"Item\":{s}}}", .{item});
+        },
+    }
 }
 
 test "runtime integration: seat submission queries DynamoDB with the tenant and cursor" {
@@ -1509,7 +2158,7 @@ test "runtime integration: seat submission queries DynamoDB with the tenant and 
     var environment = std.process.Environ.Map.init(arena);
     defer environment.deinit();
     var resources: Runtime = undefined;
-    try init_aws_test_runtime(&resources, arena, &environment, listener.socket.address);
+    try init_aws_test_runtime(&resources, arena, &environment, listener.socket.address, null);
     defer resources.config.deinit();
     defer resources.events.deinit();
     var trace = logging.Context.init(.{}, component);
@@ -1554,19 +2203,20 @@ test "runtime integration: seat submission logs Query failures and retries the S
     var environment = std.process.Environ.Map.init(arena);
     defer environment.deinit();
     var resources: Runtime = undefined;
-    try init_aws_test_runtime(&resources, arena, &environment, listener.socket.address);
+    try init_aws_test_runtime(&resources, arena, &environment, listener.socket.address, null);
     defer resources.config.deinit();
     defer resources.events.deinit();
     sqs_queue.Sender.init(&resources.sender, arena, &resources.config);
     defer resources.sender.deinit();
     // Fail before sending if a partial result ever reaches the Completion queue.
-    resources.config.http_client.interceptors = &.{.{ .pre_send = struct {
+    const guard: aws.http.Interceptor = .{ .pre_send = struct {
         fn check(_: ?*anyopaque, request: *const aws.http.Request) void {
             const target = request.headers.get("X-Amz-Target") orelse "";
             std.testing.expectEqualStrings("DynamoDB_20120810.Query", target) catch
                 @panic("Unexpected AWS request during failed Event listing");
         }
-    }.check }};
+    }.check };
+    resources.config.http_client.interceptors = &.{ resources.response_id.hooks[0], guard };
 
     var observer = logging.TestObserver.init(arena);
     const detail = try expect_events_query_retry(arena, &resources, &observer, 1, "transport");
@@ -1584,8 +2234,10 @@ test "runtime integration: seat submission logs Query failures and retries the S
     const modeled = try expect_events_query_retry(arena, &resources, &observer, 2, "service");
     try std.testing.expectEqualStrings("ResourceNotFoundException", modeled.service_code.?);
     try std.testing.expectEqual(@as(?u16, 400), modeled.service_http_status);
+    try std.testing.expectEqual(null, modeled.service_request_id);
     try std.testing.expectEqual(null, modeled.transport_error);
     try std.testing.expectEqual(null, modeled.transport_attempt);
+    try std.testing.expectEqual(null, resources.events.client.options.transport_failure_observer);
     try peer.await(io);
 }
 
@@ -1616,7 +2268,11 @@ fn expect_events_query_retry(
     try std.testing.expectEqualStrings(expected, response);
 
     const records = observer.records.items[before..];
-    try std.testing.expectEqual(2, records.len);
+    try std.testing.expect(records.len >= 2);
+    const summary = records[records.len - 1];
+    const transport = records[0].transport_phase != null;
+    try std.testing.expectEqual(if (transport) @as(usize, 3) else 2, records.len);
+    if (transport) try expect_transport_outcome(&records[0], &records[1]);
     var correlation = logging.Context.init(logger, component);
     correlation.identify(operation_id);
     for (records) |record| {
@@ -1629,9 +2285,9 @@ fn expect_events_query_retry(
         try std.testing.expectEqualStrings(correlation.record.operation_id.?, record.operation_id.?);
     }
     try std.testing.expectEqualStrings("service_error", records[0].outcome);
-    try std.testing.expectEqualStrings("retry", records[1].outcome);
-    try std.testing.expectEqualStrings("AWSFailure", records[1].reason.?);
-    try std.testing.expectEqual(null, records[1].transport_phase);
+    try std.testing.expectEqualStrings("retry", summary.outcome);
+    try std.testing.expectEqualStrings("AWSFailure", summary.reason.?);
+    try std.testing.expectEqual(null, summary.transport_phase);
     return records[0];
 }
 
@@ -1640,6 +2296,7 @@ fn init_aws_test_runtime(
     arena: Allocator,
     environment: *std.process.Environ.Map,
     address: std.Io.net.IpAddress,
+    max_connection_idle_ms: ?u64,
 ) !void {
     try environment.put("AWS_ACCESS_KEY_ID", "fixture");
     try environment.put("AWS_SECRET_ACCESS_KEY", "fixture");
@@ -1647,14 +2304,19 @@ fn init_aws_test_runtime(
     try environment.put("AWS_CONFIG_FILE", "/dev/null");
     try environment.put("AWS_SHARED_CREDENTIALS_FILE", "/dev/null");
     try environment.put("EVENTS_TABLE_NAME", "Events");
+    const endpoint = try std.fmt.allocPrint(arena, "http://{f}", .{address});
+    try environment.put("AWS_ENDPOINT_URL_DYNAMODB", endpoint);
+    if (environment.get("AWS_ENDPOINT_URL_SQS") == null) {
+        try environment.put("AWS_ENDPOINT_URL_SQS", endpoint);
+    }
     resources.io = std.testing.io;
     resources.config = try aws.Config.load(arena, resources.io, environment, .{
         .region = "ca-central-1",
-        .endpoint_url = try std.fmt.allocPrint(arena, "http://{f}", .{address}),
+        .max_attempts = 1,
+        .max_connection_idle_ms = max_connection_idle_ms,
     });
     errdefer resources.config.deinit();
-    try resources.events.init(arena, &resources.config, environment);
-    resources.events.client.options.max_attempts = 1;
+    try resources.init_events(arena, environment);
 }
 
 fn events_query_page_with_cursor(arena: Allocator, event: *const seat.Event) ![]const u8 {

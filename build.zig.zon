@@ -34,12 +34,12 @@
     .dependencies = .{
         .tigerbeetle_client = .{
             // TigerBeetle ships these C assets together in its official Rust package.
-            .url = "https://static.crates.io/crates/tigerbeetle/tigerbeetle-0.18.0.crate",
-            .hash = "N-V-__8AABuudQCnFVpGKqss1llm1gJ8Y8PSkxzBI5hEgAsy",
+            .url = "https://static.crates.io/crates/tigerbeetle/tigerbeetle-0.18.2.crate",
+            .hash = "N-V-__8AAFgqdgDRaE6jHbTXV7XnhJb88gdq2ACMPw5YPNXH",
         },
         .aws_sdk = .{
-            .url = "git+https://github.com/ikolomiets/aws-sdk-zig?ref=agent/http-transport-failure-diagnostics#5b61c4a8fdc6d2399383f1d6570a2c6e3ddde742",
-            .hash = "aws_sdk-0.0.1-ApQSL_021gpHQwi3GfVyCihrEPLUd4HwP7VhcrcSIg1j",
+            .url = "git+https://github.com/ikolomiets/aws-sdk-zig?ref=agent/http-transport-failure-diagnostics#83e5cbbb6651c4c11580b9a3a45e03c47dbcd7b1",
+            .hash = "aws_sdk-0.0.1-ApQSL7lK1wo3bCwPEBXz42WOo3KPPY5tqCAWlBoN-fdw",
         },
         .aws_lambda = .{
             .url = "git+https://github.com/by-nir/aws-lambda-zig?ref=0.9.0#1c7183bcf3f0a7c3f366f909840197b53a082869",

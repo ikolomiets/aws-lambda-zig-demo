@@ -30,12 +30,19 @@ pub const Record = struct {
     service_code: ?[]const u8 = null,
     service_http_status: ?u16 = null,
     service_request_id: ?[]const u8 = null,
+    sdk_invocation_id: ?[]const u8 = null,
     transport_error: ?[]const u8 = null,
     transport_phase: ?[]const u8 = null,
     transport_cause: ?[]const u8 = null,
     transport_attempt: ?u32 = null,
     transport_elapsed_ms: ?i64 = null,
     transport_connection_reused: ?bool = null,
+    transport_connection_idle_ms: ?u64 = null,
+    transport_connection_marked_closing: ?bool = null,
+    transport_effective_max_attempts: ?u32 = null,
+    transport_result: ?[]const u8 = null,
+    transport_attempts: ?u32 = null,
+    transport_failures: ?u32 = null,
     diagnostic_code: ?[]const u8 = null,
     native_status_counts: ?[]const NativeCount = null,
 };
@@ -93,16 +100,21 @@ pub const Context = struct {
 
     fn aws_call_error(
         self: *const Context,
-        service_operation: ?[]const u8,
+        call: ?*const AwsCall,
         err: anyerror,
         diagnostic: anytype,
     ) void {
-        var detail = self.aws_detail(service_operation);
+        var detail = self.aws_detail(if (call) |observed| observed.service_operation else null);
+        if (call) |observed| {
+            if (observed.outcome) |*outcome| detail.sdk_invocation_id = &outcome.invocation_id;
+        }
         if (err == error.ServiceError) {
             const code = diagnostic.kind.code();
             detail.service_code = safe_code(code);
             detail.service_http_status = diagnostic.kind.httpStatus();
-            detail.service_request_id = bounded(diagnostic.kind.requestId(), 256);
+            const header = if (call) |observed| observed.response_request_id else null;
+            detail.service_request_id = bounded(diagnostic.kind.requestId(), 256) orelse
+                bounded(header, 256);
             if (std.mem.eql(u8, code, "ConditionalCheckFailedException")) detail.level = .INFO;
         } else {
             detail.transport_error = @errorName(err);
@@ -118,12 +130,16 @@ pub const Context = struct {
     ) void {
         std.debug.assert(failure.attempt > 0);
         var detail = self.aws_detail(service_operation);
+        if (failure.invocation_id) |*id| detail.sdk_invocation_id = id;
         detail.transport_error = @errorName(failure.sdk_error);
         detail.transport_phase = @tagName(failure.phase);
         detail.transport_cause = @errorName(failure.cause);
         detail.transport_attempt = failure.attempt;
         detail.transport_elapsed_ms = failure.elapsed.toMilliseconds();
         detail.transport_connection_reused = failure.connection_reused;
+        detail.transport_connection_idle_ms = failure.connection_idle_ms;
+        detail.transport_connection_marked_closing = failure.connection_marked_closing;
+        detail.transport_effective_max_attempts = failure.effective_max_attempts;
         detail.service_http_status = failure.status;
         detail.service_request_id = bounded(failure.aws_request_id, 256);
         emit_record(&self.logger, &detail);
@@ -144,35 +160,55 @@ pub const Context = struct {
 pub const AwsCall = struct {
     trace: ?*const Context,
     service_operation: []const u8,
-    last_error: ?aws.http.RequestError = null,
-    send_failed: bool = false,
+    /// Synchronous fallback for SDK diagnostics that omit the response header.
+    response_request_id: ?[]const u8 = null,
+    outcome: ?aws.http.TransportOutcome = null,
 
     pub fn options(self: *AwsCall, base: *const aws.http.RequestOptions) aws.http.RequestOptions {
         var result = base.*;
         if (self.trace != null) {
-            result.transport_failure_observer = self.transport_observer();
+            result.transport_failure_observer = .{
+                .on_failure = on_failure,
+                .on_outcome = on_outcome,
+                .user_data = self,
+            };
         }
         return result;
     }
 
-    pub fn transport_observer(self: *AwsCall) aws.http.TransportFailureObserver {
-        return .{ .on_failure = on_failure, .user_data = self };
-    }
-
     fn on_failure(user_data: ?*anyopaque, failure: aws.http.TransportFailure) void {
         const self: *AwsCall = @ptrCast(@alignCast(user_data.?));
-        self.last_error = failure.sdk_error;
-        if (failure.phase == .send) self.send_failed = true;
-        if (self.trace) |trace| trace.aws_transport_failure(self.service_operation, &failure);
+        self.trace.?.aws_transport_failure(self.service_operation, &failure);
+    }
+
+    fn on_outcome(user_data: ?*anyopaque, outcome: aws.http.TransportOutcome) void {
+        const self: *AwsCall = @ptrCast(@alignCast(user_data.?));
+        std.debug.assert(self.outcome == null);
+        std.debug.assert(outcome.transport_failures > 0);
+        std.debug.assert(outcome.transport_failures <= outcome.attempts);
+        self.outcome = outcome;
+        const trace = self.trace.?;
+        var detail = trace.aws_detail(self.service_operation);
+        detail.outcome = "transport_outcome";
+        if (outcome.result == .success) detail.level = .INFO;
+        detail.sdk_invocation_id = &outcome.invocation_id;
+        detail.transport_result = @tagName(outcome.result);
+        detail.transport_attempts = outcome.attempts;
+        detail.transport_failures = outcome.transport_failures;
+        detail.service_http_status = outcome.status;
+        if (outcome.sdk_error) |err| detail.transport_error = @errorName(err);
+        emit_record(&trace.logger, &detail);
     }
 
     pub fn report_error(self: *const AwsCall, err: anyerror, diagnostic: anytype) void {
         const trace = self.trace orelse return;
-        // A parsed service error can follow an earlier failed transport attempt.
-        if (self.last_error) |observed| {
-            if (observed == err) return;
+        // Preserve modeled diagnostics after a retry, but avoid repeating a final SDK error.
+        if (self.outcome) |*outcome| {
+            if (outcome.sdk_error) |observed| {
+                if (observed == err) return;
+            }
         }
-        trace.aws_call_error(self.service_operation, err, diagnostic);
+        trace.aws_call_error(self, err, diagnostic);
     }
 };
 
@@ -287,6 +323,49 @@ test "oversized detail is dropped as a whole and service messages never enter re
     try std.testing.expect(!@hasField(Record, "body"));
     try std.testing.expect(!@hasField(Record, "tenant"));
     try std.testing.expect(!@hasField(Record, "token"));
+}
+
+test "HTTP recovery and service rejection after a transport fault retain call correlation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var observer = TestObserver.init(arena.allocator());
+    const trace = Context.init(observer.logger(), "seat_completion");
+    const id = "baadbaad-0000-4000-8000-000000000001".*;
+    for ([_]aws.http.TransportOutcome.Result{ .success, .service_error }) |result| {
+        observer.records.clearRetainingCapacity();
+        var call: AwsCall = .{ .trace = &trace, .service_operation = "DynamoDB.UpdateItem" };
+        const hook = call.options(&.{}).transport_failure_observer.?;
+        hook.on_failure(hook.user_data, .{
+            .invocation_id = id,
+            .phase = .send,
+            .sdk_error = error.RequestFailed,
+            .cause = error.ConnectionResetByPeer,
+            .connection_reused = true,
+            .connection_idle_ms = 92000,
+            .connection_marked_closing = true,
+            .effective_max_attempts = 3,
+        });
+        const status: u16 = if (result == .success) 200 else 400;
+        hook.on_outcome.?(hook.user_data, .{
+            .invocation_id = id,
+            .result = result,
+            .attempts = 3,
+            .transport_failures = 1,
+            .status = status,
+        });
+        const records = observer.records.items;
+        try std.testing.expectEqual(2, records.len);
+        try std.testing.expectEqualStrings(&id, records[0].sdk_invocation_id.?);
+        try std.testing.expectEqual(92000, records[0].transport_connection_idle_ms.?);
+        try std.testing.expectEqualStrings(&id, records[1].sdk_invocation_id.?);
+        try std.testing.expectEqualStrings(@tagName(result), records[1].transport_result.?);
+        try std.testing.expectEqual(status, records[1].service_http_status.?);
+        try std.testing.expectEqual(3, records[1].transport_attempts.?);
+        try std.testing.expectEqual(1, records[1].transport_failures.?);
+        try std.testing.expectEqual(null, records[1].transport_error);
+        try std.testing.expectEqual(if (result == .success) Level.INFO else Level.ERROR, records[1].level);
+        try std.testing.expectEqual(null, trace.record.sdk_invocation_id);
+    }
 }
 
 test "maximum native status detail fits the fixed buffer with correlation metadata" {

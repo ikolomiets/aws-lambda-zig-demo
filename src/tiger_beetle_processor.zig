@@ -96,7 +96,7 @@ const RuntimeResources = struct {
             process_init.gpa,
             process_init.io,
             process_init.environ_map,
-            .{},
+            sqs_queue.processor_aws_options(null),
         ) catch return error.AWSConfigurationFailure;
         errdefer resources.config.deinit();
 

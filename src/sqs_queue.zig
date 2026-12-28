@@ -113,16 +113,12 @@ pub const Sender = struct {
         var storage: [1]aws.map.MapEntry(sqs.types.MessageAttributeValue) = undefined;
         request.message_attributes = message_attributes(body.len, attribute, &storage);
         var call: logging.AwsCall = .{ .trace = trace, .service_operation = "SQS.SendMessage" };
-        var options = self.client.options;
-        options.transport_failure_observer = call.transport_observer();
         var client = sqs.Client.initWithOptions(
             self.client.allocator,
             self.client.config,
-            options,
+            call.options(&self.client.options),
         );
         defer client.deinit();
-        // SDK cleanup can return a failed write's connection to the idle pool.
-        defer if (call.send_failed) discard_idle_connections(&client.config.http_client.inner);
 
         var diagnostic: sqs.ServiceError = undefined;
         _ = client.sendMessage(arena, request, .{ .diagnostic = &diagnostic }) catch |err| {
@@ -132,22 +128,6 @@ pub const Sender = struct {
         };
     }
 };
-
-fn discard_idle_connections(client: *std.http.Client) void {
-    const pool = &client.connection_pool;
-    pool.mutex.lockUncancelable(client.io);
-    defer pool.mutex.unlock(client.io);
-
-    // The SDK does not expose the failed connection. Active requests keep their sockets.
-    for (0..pool.free_len) |_| {
-        const node = pool.free.popFirst().?;
-        const connection: *std.http.Client.Connection = @alignCast(@fieldParentPtr("pool_node", node));
-        connection.destroy(client.io);
-        pool.free_len -= 1;
-    }
-    std.debug.assert(pool.free_len == 0);
-    std.debug.assert(pool.free.first == null);
-}
 
 fn message_attributes(
     body_size: usize,
@@ -326,6 +306,22 @@ fn validate_attributes(attributes: []const aws.map.StringMapEntry) !void {
     std.debug.assert(attributes.len <= attribute_count_max);
 }
 
+/// Reuse direct AWS connections across warm invocations until a minute of inactivity.
+pub fn processor_aws_options(max_attempts: ?u32) aws.config.LoadOptions {
+    return .{
+        .max_connection_idle_ms = 60_000,
+        .max_attempts = max_attempts,
+    };
+}
+
+test "both processor retry policies retire direct connections after one idle minute" {
+    for ([_]?u32{ 1, null }) |attempts| {
+        const options = processor_aws_options(attempts);
+        try std.testing.expectEqual(@as(?u64, 60_000), options.max_connection_idle_ms);
+        try std.testing.expectEqual(attempts, options.max_attempts);
+    }
+}
+
 pub fn configured_batch_size(
     environment: *const std.process.Environ.Map,
 ) error{ MissingSQSBatchSize, InvalidSQSBatchSize }!u8 {
@@ -432,29 +428,44 @@ test "traced sends report every failed attempt once and preserve warm request op
     try std.testing.expectEqual(base.max_attempts, options.max_attempts);
     try std.testing.expectEqual(base.keep_alive, options.keep_alive);
     const hook = options.transport_failure_observer.?;
+    const id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".*;
     hook.on_failure(hook.user_data, .{
+        .invocation_id = id,
         .phase = .connect,
         .sdk_error = error.ConnectionFailed,
         .cause = error.ConnectionRefused,
     });
     hook.on_failure(hook.user_data, .{
+        .invocation_id = id,
         .phase = .receive_headers,
         .sdk_error = error.RequestFailed,
         .cause = error.ConnectionResetByPeer,
         .attempt = 2,
     });
+    hook.on_outcome.?(hook.user_data, .{
+        .invocation_id = id,
+        .attempts = 2,
+        .transport_failures = 2,
+        .sdk_error = error.RequestFailed,
+    });
     var diagnostic: sqs.ServiceError = undefined;
     call.report_error(error.RequestFailed, &diagnostic);
     const records = observer.records.items;
-    try std.testing.expectEqual(2, records.len);
+    try std.testing.expectEqual(3, records.len);
     try std.testing.expectEqualStrings("connect", records[0].transport_phase.?);
     try std.testing.expectEqualStrings("receive_headers", records[1].transport_phase.?);
-    for (records, 1..) |record, attempt| {
+    for (records[0..2], 1..) |record, attempt| {
+        try std.testing.expectEqualStrings(&id, record.sdk_invocation_id.?);
         try std.testing.expectEqual(attempt, record.transport_attempt.?);
         try std.testing.expectEqual(null, record.transport_connection_reused);
         try std.testing.expectEqual(null, record.service_http_status);
         try std.testing.expectEqual(null, record.service_request_id);
     }
+
+    try std.testing.expectEqualStrings(&id, records[2].sdk_invocation_id.?);
+    try std.testing.expectEqualStrings("transport_error", records[2].transport_result.?);
+    try std.testing.expectEqual(2, records[2].transport_attempts.?);
+    try std.testing.expectEqual(2, records[2].transport_failures.?);
 
     var untraced: logging.AwsCall = .{ .trace = null, .service_operation = "SQS.SendMessage" };
     try std.testing.expectEqual(null, untraced.options(&base).transport_failure_observer);
