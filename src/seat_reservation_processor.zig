@@ -1726,10 +1726,11 @@ const StorageCase = struct {
 fn expect_event_storage(steps: []const StorageStep, case: *const StorageCase) !void {
     const io = std.testing.io;
     const loopback: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var peer_started = false;
     var listener = try loopback.listen(io, .{ .mode = .stream });
-    defer listener.deinit(io);
+    defer if (!peer_started) listener.deinit(io);
     var queue = try loopback.listen(io, .{ .mode = .stream });
-    defer queue.deinit(io);
+    defer if (!peer_started) queue.deinit(io);
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
     const arena = storage.allocator();
@@ -1766,12 +1767,20 @@ fn expect_event_storage(steps: []const StorageStep, case: *const StorageCase) !v
     var peer = try io.concurrent(serve_event_storage, .{
         &listener, &queue, steps, ids, &accepts, &script.closed, case,
     });
-    defer peer.cancel(io) catch {};
+    peer_started = true;
 
     var observer = logging.TestObserver.init(arena);
-    try run_storage_batch(arena, &resources, &script, &observer);
+    const batch_result = run_storage_batch(arena, &resources, &script, &observer);
+    // Prefer the peer's original error over a resulting batch or script mismatch.
+    if (std.meta.isError(batch_result) or script.pending.len != 0) {
+        peer.cancel(io) catch |err| {
+            if (err != error.Canceled) return err;
+        };
+    } else {
+        try peer.await(io);
+    }
+    try batch_result;
     try std.testing.expectEqual(0, script.pending.len);
-    try peer.await(io);
     const missing = case.redeliver and case.close_idle;
     const attempts = steps.len + @as(usize, @intFromBool(missing));
     try std.testing.expectEqual(attempts, script.attempts);
@@ -2008,6 +2017,10 @@ fn serve_event_storage(
     case: *const StorageCase,
 ) !void {
     const io = std.testing.io;
+    // A failed PutItem check can trigger a readback. Stop accepting connections
+    // when the peer exits so the client cannot wait on an unattended listener.
+    defer listener.deinit(io);
+    defer queue.deinit(io);
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
     const arena = storage.allocator();
