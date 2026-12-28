@@ -484,9 +484,10 @@ only `dynamodb:UpdateItem` on `OperationsTable`. It reads
 Both seat processors use `provided.al2023`, ARM64, 128 MiB and a 15-second
 timeout, with basic CloudWatch logging, no Function URL and no VPC attachment.
 Their mappings default to a batch size of 10, with zero batching delay and
-`ReportBatchItemFailures`. Each mapping sets `ScalingConfig.MaximumConcurrency`
-to 4. Additional messages wait in the mapping's queue when four invocations are
-in flight. Both functions draw from the Region's unreserved Lambda concurrency.
+`ReportBatchItemFailures`. `ScalingConfig.MaximumConcurrency` allows up to eight
+concurrent Seat Submission invocations and four concurrent Seat Completion
+invocations. When a mapping reaches its limit, additional messages wait in its
+queue. Both functions draw from the Region's unreserved Lambda concurrency.
 See [SQS queue settings and retention](#sqs-queue-settings-and-retention) for
 source retention and retry exhaustion.
 

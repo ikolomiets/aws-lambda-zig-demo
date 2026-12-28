@@ -1092,7 +1092,7 @@ Resources:
       BatchSize: !Ref SeatReservationProcessorBatchSize
       MaximumBatchingWindowInSeconds: !FindInMap [SqsBatchingWindowBySize, !Ref SeatReservationProcessorBatchSize, Seconds]
       ScalingConfig:
-        MaximumConcurrency: 4
+        MaximumConcurrency: 8
       MetricsConfig:
         Metrics: [EventCount]
       FunctionResponseTypes: [ReportBatchItemFailures]
