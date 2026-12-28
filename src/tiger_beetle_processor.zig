@@ -410,7 +410,7 @@ fn handle_invocation_observed(
     defer allocator.free(observations);
     for (records, observations) |*record, *observation| {
         observation.* = .{ .trace = logging.Context.init(logger, component) };
-        observation.trace.record.sqs_message_id = record.id;
+        sqs_queue.set_log_metadata(&observation.trace, record);
         if (publisher.origin_timestamp_attribute) |key| {
             if (logging.metrics.timestamp_text(sqs_queue.string_attribute(record, key))) |value| {
                 observation.attribute = .{ .key = key, .value = value };

@@ -3173,10 +3173,18 @@ Inspect one Operation across all attempts:
 
 ```text
 fields @timestamp, component, stage, outcome, level, lambda_request_id,
-       sqs_message_id, command, reason, failure_code, result_type, http_status
+       sqs_message_id, sqs_sent_ms, sqs_first_received_ms,
+       command, reason, failure_code, result_type, http_status
 | filter schema_version = 1 and operation_id = "<operation-uuid>"
 | sort @timestamp asc
 ```
+
+For each SQS message, subtract `sqs_sent_ms` from `sqs_first_received_ms` to
+estimate queue time before the first receive. Match `lambda_request_id` to the
+Lambda `START` line in the same log group and subtract `sqs_first_received_ms`
+from its timestamp in Unix milliseconds to estimate the delay before execution.
+On redelivery the first receive timestamp still refers to the original receive,
+so the second interval includes earlier attempts and time between deliveries.
 
 Inspect failures and uncertain delivery separately from expected conditional
 conflicts:

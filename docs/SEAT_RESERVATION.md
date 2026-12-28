@@ -115,6 +115,12 @@ context. New records contain metadata only: no Body, Context, tenant, tokens,
 queue URLs or account projections. Seat ERROR records can include a raw preview for
 decoded messages with null Processor Grants.
 
+Each SQS processor logs `SentTimestamp` as `sqs_sent_ms` and
+`ApproximateFirstReceiveTimestamp` as `sqs_first_received_ms` alongside
+`sqs_message_id` and `lambda_request_id`. Both timestamps are Unix milliseconds
+for the current queue. Missing or nonpositive values appear as null. Messages in
+one batch share a Lambda request ID and carry their own queue timestamps.
+
 There is one final summary per request or SQS message. Submission emits
 `dispatched` after native publication or successful Event details publication and
 `rejected` after local-failure publication. Event details publication uses stage

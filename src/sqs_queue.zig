@@ -51,6 +51,16 @@ pub fn parse_event(arena: Allocator, input: []const u8) ![]const lambda.sqs.Mess
     return event.records;
 }
 
+/// The runtime uses zero for absent SQS timestamps.
+pub fn set_log_metadata(trace: *logging.Context, record: *const lambda.sqs.Message) void {
+    trace.record.sqs_message_id = record.id;
+    trace.record.sqs_sent_ms = if (record.sent_ms > 0) record.sent_ms else null;
+    trace.record.sqs_first_received_ms = if (record.first_received_ms > 0)
+        record.first_received_ms
+    else
+        null;
+}
+
 /// Number attributes also use the string union variant. Only String carries timing.
 pub fn string_attribute(record: *const lambda.sqs.Message, key: []const u8) ?[]const u8 {
     for (record.attributes) |*attribute| {

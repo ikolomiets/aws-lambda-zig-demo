@@ -46,7 +46,10 @@ pub const SqsRecord = struct {
     eventSource: []const u8 = "aws:sqs",
     eventSourceARN: []const u8 = "arn",
     awsRegion: []const u8 = "ca-central-1",
-    attributes: struct { SentTimestamp: ?[]const u8 = null } = .{},
+    attributes: struct {
+        SentTimestamp: ?[]const u8 = null,
+        ApproximateFirstReceiveTimestamp: ?[]const u8 = null,
+    } = .{},
     messageAttributes: struct {
         seat_origin_sent_ms: ?struct {
             dataType: []const u8 = "String",

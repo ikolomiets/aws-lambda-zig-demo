@@ -259,7 +259,7 @@ fn handle_invocation_observed(
     var failure_count: usize = 0;
     for (records[0..record_count]) |*record| {
         var record_trace = logging.Context.init(logger, component);
-        record_trace.record.sqs_message_id = record.id;
+        sqs_queue.set_log_metadata(&record_trace, record);
         const outcome = process_record_observed(
             allocator,
             record.body,

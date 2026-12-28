@@ -356,7 +356,7 @@ pub fn handle_batch(
         var scratch = std.heap.ArenaAllocator.init(options.scratch_allocator orelse arena);
         defer scratch.deinit();
         var trace = logging.Context.init(options.logger, batch_component);
-        trace.record.sqs_message_id = record.id;
+        sqs_queue.set_log_metadata(&trace, record);
         const result: anyerror!void = if (deadline_reached) retry: {
             trace.record.stage = "batch_deadline";
             break :retry error.BatchDeadline;
@@ -1118,6 +1118,12 @@ test "seat batch retries deadline-stopped and deferred records in delivery order
     };
     var records: [4]test_support.SqsRecord = undefined;
     try test_support.batch_records(arena, .submission, &records);
+    records[0].attributes = .{
+        .SentTimestamp = "1700000000000",
+        .ApproximateFirstReceiveTimestamp = "1700000000037",
+    };
+    records[1].attributes.SentTimestamp = "1700000000010";
+    var observer = logging.TestObserver.init(arena);
     var clock_calls: u32 = 0;
     var vtable = std.testing.io.vtable.*;
     vtable.now = Clock.now;
@@ -1127,6 +1133,7 @@ test "seat batch retries deadline-stopped and deferred records in delivery order
         .completion_queue = "completion",
         .account_lookup_queue = "lookup",
         .native_queue = "native",
+        .logger = observer.logger(),
         .deadline = .{
             .io = .{ .vtable = &vtable, .userdata = &clock_calls },
             .timestamp_ms = 10_000,
@@ -1135,6 +1142,19 @@ test "seat batch retries deadline-stopped and deferred records in delivery order
     try test_support.expect_failures(arena, response, records[1..]);
     try backend.expect_effects(.{ .event_reads = 2, .send_attempts = 2, .published = 1 });
     try std.testing.expectEqual(3, clock_calls);
+
+    const logs = observer.records.items;
+    try std.testing.expectEqual(3, logs.len);
+    for (logs, records[0..3]) |log, record| {
+        try std.testing.expectEqualStrings("lambda-test", log.lambda_request_id.?);
+        try std.testing.expectEqualStrings(record.messageId, log.sqs_message_id.?);
+    }
+    try std.testing.expectEqual(1700000000000, logs[0].sqs_sent_ms.?);
+    try std.testing.expectEqual(1700000000037, logs[0].sqs_first_received_ms.?);
+    try std.testing.expectEqual(1700000000010, logs[1].sqs_sent_ms.?);
+    try std.testing.expectEqual(null, logs[1].sqs_first_received_ms);
+    try std.testing.expectEqual(null, logs[2].sqs_sent_ms);
+    try std.testing.expectEqual(null, logs[2].sqs_first_received_ms);
 }
 
 test "seat submission defers a delivery beyond the compiled batch limit" {
