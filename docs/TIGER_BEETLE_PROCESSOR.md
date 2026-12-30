@@ -207,6 +207,86 @@ and populate original positions in separate passes. Preserve input/native submis
 alias; compare fields rather than padding. Use bounded nonrecursive O(n log n) sorting, no hash table
 or extra request. A request error never establishes account absence.
 
+## Shared SQS batch transport
+
+The [SQS sender](../src/sqs_queue.zig) accepts staged Processor Messages. Each
+entry carries one complete escaped envelope. The producer supplies its delivery
+position, resolved queue URL, destination message limit and optional original
+send time. The producer owns eligibility, deadlines and the decision to continue.
+
+`Batch.reserve` checks the URL, count, destination and timing cost before
+offering a writable slice of the unused body buffer. The batch owns the exact
+URL bytes and formats a positive timestamp in its own slot.
+A missing or nonpositive timestamp contributes zero bytes. A positive one adds
+19 bytes for `seat_origin_sent_ms`, six for `String` and the decimal digit count.
+The entire UTF-8 envelope counts, including JSON escapes. Both the entry and
+the request allow exactly 1,048,576 bytes. A lower destination limit applies
+to each entry. Each reservation also respects the 115,328-byte envelope bound.
+
+Keep the batch at a stable address. Finish its one outstanding reservation
+before reserving again, sending, resetting or releasing the batch. Write compact
+JSON through `processor_message.frame` or structured values through
+`processor_message.encode_into` directly into `reservation.buffer`.
+
+- On success, `reservation.commit(written_len)` counts the actual bytes.
+  `added` allows another entry. `full` calls for a flush at ten entries or 1 MiB.
+- On `WriteFailed`, `reservation.overflow()` discards the partial write.
+  It returns `flush_first` when earlier entries restrict space and
+  `MessageTooLarge` when the candidate exhausts its standalone allowance.
+  Call `reservation.cancel()` for other encoding failures. Both paths preserve
+  the committed prefix.
+- A URL change, entry ceiling or insufficient room can also yield `flush_first`
+  at reservation time. The producer checks its deadline and continuation policy,
+  flushes the prefix if permitted and frames the same source again only if it
+  can continue. A candidate that exceeds its standalone allowance fails once.
+
+Each finishing operation ends writable access, including on error. The SDK
+borrows the committed bytes at the producer's original address through the
+synchronous call. Producer scratch can be reused after commit. Keep the source
+inputs available until the producer resolves any flush and retry.
+
+At end of input, flush any pending prefix. `Sender.send_batch` skips empty
+input and issues one synchronous `AmazonSQS.SendMessageBatch` POST for one to ten
+entries, using the warm SDK HTTP pool and configured retry options. SDK retries
+can duplicate delivery after a lost reply. The sender consumes the prefix and
+returns the source positions in submission order. An uncertain call accepts
+zero entries for acknowledgement purposes. The sender performs no replay.
+
+The pinned SDK defaults an absent `SenderFault` to false. The sender uses
+the SDK batch input, JSON encoder, signing and HTTP transport and validates the
+raw success response before releasing it. Omitted arrays are empty. Each ID
+must occur exactly once across both arrays, in any order. Success requires a
+nonempty message ID and a 32-digit hexadecimal `MD5OfMessageBody`. The sender
+checks the digest format. A malformed digest invalidates the whole reply,
+including any other successes. Failure requires a code and a boolean sender fault.
+A valid HTTP 200 can thus acknowledge any subset, including zero. Service,
+transport, allocation and protocol errors leave every submitted source uncertain.
+
+### Storage and diagnostics
+
+Before effects the producer reserves the smaller of 1 MiB and 115,328 bytes
+times the processed record count capped at ten. The staging buffer lives off
+the stack and is reused across synchronous calls. Ten fixed slots and one
+2,048-byte URL buffer own the remaining entry data. The SDK JSON wrapper
+has a separate reservation of twice the body bytes plus six times the URL
+bytes, 256 bytes per entry and 32 fixed bytes. This allows 2,112,032 bytes
+at the maximum sizes. Signing, HTTP and response decoding use additional
+storage. For batch calls the sender limits the response body to 64 KiB or the
+client's configured limit, whichever is smaller. An oversized reply produces
+a protocol error before JSON decoding. The sender copies source positions,
+fault flags and bounded codes before releasing call storage.
+
+Each nonempty call emits one `SQS.SendMessageBatch` record at the publication
+stage. Its `sqs_batch` fields report elapsed milliseconds, payload bytes, request
+count, submitted and accepted entries, and up to ten failures by request index.
+`requests` counts one logical call when the sender enters HTTP transport,
+including a call that times out. Serialization, endpoint, credential or signing
+failures emit a diagnostic with zero requests. SDK retries share one count.
+Failures carry the sender fault flag and a code of up to 128 ASCII letters,
+digits or underscores when safe. The outcome distinguishes acceptance, entry
+failure and uncertainty. The reason identifies protocol, service, transport or
+allocation errors. Logs omit envelopes, grants, queue URLs and service text.
+
 ## Result and Completion publication
 
 The execution processor emits native result details directly as the outgoing `body`, without

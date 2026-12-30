@@ -149,7 +149,8 @@ Seat Submission identifies the SDK call in `service_operation` and its purpose i
 | `events_query` | `DynamoDB.Query` | Each page of a `get_events` listing |
 | `native_publish` | `SQS.SendMessage` | Dispatch of admitted native work |
 
-The shared SQS sender labels all traced publishes with `SQS.SendMessage`.
+The shared SQS sender labels individual publishes with `SQS.SendMessage` and reports
+`SQS.SendMessageBatch` once per [batch call](TIGER_BEETLE_PROCESSOR.md#shared-sqs-batch-transport).
 Seat Completion labels its Event and winner reads with `DynamoDB.GetItem`, conditional writes with
 `DynamoDB.UpdateItem`, and creation writes and readbacks with
 `DynamoDB.TransactWriteItems` and `DynamoDB.TransactGetItems`.
