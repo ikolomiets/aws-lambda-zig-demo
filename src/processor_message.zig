@@ -112,24 +112,35 @@ fn validate_route(route: []const u8) !void {
 }
 
 pub fn encode(arena: Allocator, message: *const Message) ![]const u8 {
+    var output = std.Io.Writer.Allocating.init(arena);
+    errdefer output.deinit();
+    try write_message(&output.writer, message);
+    return output.toOwnedSlice();
+}
+
+/// A short buffer returns WriteFailed and may contain a partial envelope.
+pub fn encode_into(buffer: []u8, message: *const Message) ![]const u8 {
+    var writer = std.Io.Writer.fixed(buffer[0..@min(buffer.len, encoded_size_max)]);
+    try write_message(&writer, message);
+    return writer.buffered();
+}
+
+fn write_message(writer: *std.Io.Writer, message: *const Message) !void {
     try validate_compact_size(&message.body, body_size_max, error.BodyTooLarge);
     try operation.validateTenant(message.tenant);
     try validate_compact_size(&message.context, context_size_max, error.ContextTooLarge);
     try validate_compact_size(&message.processor_grants, processor_grants_size_max, error.ProcessorGrantsTooLarge);
-    var output = std.Io.Writer.Allocating.init(arena);
-    errdefer output.deinit();
-    try write_header(&output.writer, &.{
+    try write_header(writer, &.{
         .operation_id = message.operation_id,
         .internal_ulid = message.internal_ulid,
         .tenant = message.tenant,
         .context = message.context,
         .processor_grants = message.processor_grants,
     });
-    try std.json.Stringify.value(message.body, .{}, &output.writer);
-    try write_route(&output.writer, message.result_queue);
-    try output.writer.writeByte('}');
-    std.debug.assert(output.written().len <= encoded_size_max);
-    return output.toOwnedSlice();
+    try std.json.Stringify.value(message.body, .{}, writer);
+    try write_route(writer, message.result_queue);
+    try writer.writeByte('}');
+    std.debug.assert(writer.buffered().len <= encoded_size_max);
 }
 
 /// Frames trusted compact JSON from a processor without allocating another Value tree.
@@ -337,6 +348,7 @@ test "opaque Context values round trip through encoding and allocation-free fram
             .result_queue = "https://sqs.example.invalid/\"\\é",
         };
         const encoded = try encode(allocator, &message);
+        try std.testing.expectEqualStrings(encoded, try encode_into(buffer, &message));
         const framed = try frame(buffer, "true", &.{
             .operation_id = message.operation_id,
             .tenant = message.tenant,
@@ -401,6 +413,7 @@ test "Context admission counts compact escaped JSON at exactly 4096 bytes" {
         } else {
             try std.testing.expectError(error.ContextTooLarge, decode(allocator, raw));
             try std.testing.expectError(error.ContextTooLarge, encode(allocator, &message));
+            try std.testing.expectError(error.ContextTooLarge, encode_into(buffer, &message));
             try std.testing.expectError(error.ContextTooLarge, frame(buffer, "true", &options));
         }
     }
@@ -439,6 +452,7 @@ test "trusted tenant and route enforce decoded UTF-8 byte bounds on every codec 
         };
         if (case.failure) |failure| {
             try std.testing.expectError(failure, encode(allocator, &message));
+            try std.testing.expectError(failure, encode_into(buffer, &message));
             try std.testing.expectError(failure, frame(buffer, "null", &options));
         } else {
             const encoded = try encode(allocator, &message);
@@ -494,6 +508,9 @@ test "maximum escaped components fit the envelope and raw input has an independe
     const encoded = try encode(allocator, &message);
     try std.testing.expect(encoded.len < 115328);
     const buffer = try allocator.alloc(u8, 115329);
+    try std.testing.expectEqualStrings(encoded, try encode_into(buffer[0..encoded.len], &message));
+    const short = buffer[0 .. encoded.len - 1];
+    try std.testing.expectError(error.WriteFailed, encode_into(short, &message));
     const body_json = try std.json.Stringify.valueAlloc(allocator, body, .{});
     try std.testing.expectEqual(@as(usize, 98304), body_json.len);
     const framed = try frame(buffer, body_json, &.{
