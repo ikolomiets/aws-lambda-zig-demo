@@ -2460,3 +2460,238 @@ fn serve_events_query(
         }
     }
 }
+
+const batch_queue = "https://sqs.example.invalid/lookup";
+const batch_bodies = [_][]const u8{ "{\"message\":\"café\\\"\"}", "{\"i\":2}" };
+const BatchReply = enum {
+    singleton,
+    shuffled,
+    mixed,
+    failed,
+    malformed_digest,
+    oversized,
+    malformed,
+    invalid_optional,
+    contradictory,
+    missing,
+    unknown,
+    undecodable,
+    service,
+    timeout,
+    lost,
+};
+
+test "runtime integration: SQS batch publication validates the wire and reports one outcome" {
+    if (comptime !runtime_tests_enabled) return error.SkipZigTest;
+    const io = std.testing.io;
+    const loopback: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try loopback.listen(io, .{ .mode = .stream });
+    defer listener.deinit(io);
+    var peer = try io.concurrent(serve_batch, .{ &listener, io });
+    defer peer.cancel(io) catch {};
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var environment = std.process.Environ.Map.init(arena);
+    defer environment.deinit();
+    var resources: Runtime = undefined;
+    try init_aws_test_runtime(&resources, arena, &environment, listener.socket.address, null);
+    defer resources.config.deinit();
+    defer resources.events.deinit();
+    resources.sender.init(std.testing.allocator, &resources.config);
+    defer resources.sender.deinit();
+    var batch: sqs_queue.Batch = undefined;
+    try batch.init(std.testing.allocator, 2);
+    defer batch.deinit();
+    var observer = logging.TestObserver.init(arena);
+    var vtable = io.vtable.*;
+    vtable.operate = BatchTimeout.operate;
+    resources.config.http_client.inner.io = .{ .vtable = &vtable, .userdata = io.userdata };
+    for (std.enums.values(BatchReply), 0..) |reply, index| {
+        const count: usize = if (reply == .singleton) 1 else 2;
+        for (batch_bodies[0..count], 0..) |body, position| {
+            const entry = (try batch.reserve(&.{
+                .queue_url = batch_queue,
+                .source = 12 + position,
+                .sent_ms = @intCast(1700000000000 + position),
+            })).reserved;
+            const framed = try messages.frame(entry.buffer, body, &.{
+                .operation_id = 1,
+                .tenant = "a",
+                .context = .null,
+            });
+            try std.testing.expectEqual(.added, try entry.commit(framed.len));
+        }
+        const bytes = batch.payload_bytes;
+        BatchTimeout.inject = reply == .timeout;
+        var result: sqs_queue.Batch.Result = undefined;
+        resources.sender.send_batch(&batch, observer.logger(), &result);
+        try std.testing.expectEqual(0, batch.count);
+        try std.testing.expectEqual(index + 1, observer.records.items.len);
+        try expect_batch_reply(reply, &result, &observer.records.items[index], bytes);
+    }
+    try peer.await(io);
+}
+
+fn expect_batch_reply(
+    reply: BatchReply,
+    result: *const sqs_queue.Batch.Result,
+    record: *const logging.Record,
+    bytes: usize,
+) !void {
+    const count: usize = if (reply == .singleton) 1 else 2;
+    try std.testing.expectEqualStrings("SQS.SendMessageBatch", record.service_operation.?);
+    const summary = record.sqs_batch.?;
+    try std.testing.expectEqual(count, result.count);
+    try std.testing.expectEqual(count, summary.submitted);
+    try std.testing.expectEqual(1, summary.requests);
+    try std.testing.expectEqual(bytes, summary.payload_bytes);
+    try std.testing.expectEqual(result.accepted, summary.accepted);
+    try std.testing.expect(summary.elapsed_ms >= 0);
+    for (result.entries[0..count], 12..) |entry, source| {
+        try std.testing.expectEqual(source, entry.source);
+    }
+    switch (reply) {
+        .singleton, .shuffled => try std.testing.expectEqual(count, result.accepted),
+        .mixed => {
+            try std.testing.expectEqual(1, result.accepted);
+            try std.testing.expect(result.entries[1].accepted);
+            try std.testing.expect(result.entries[0].sender_fault.?);
+            const code = result.entries[0].code().?;
+            try std.testing.expectEqualStrings("InvalidMessageContents", code);
+            try std.testing.expectEqualStrings(code, summary.failures[0].code.?);
+            try std.testing.expectEqual(1, summary.failures.len);
+            try std.testing.expect(summary.failures[0].sender_fault);
+        },
+        .failed => {
+            try std.testing.expectEqual(null, result.uncertainty);
+            try std.testing.expectEqual(0, result.accepted);
+            try std.testing.expectEqual(2, summary.failures.len);
+            try std.testing.expectEqual(null, summary.failures[1].code);
+            try std.testing.expect(!result.entries[1].sender_fault.?);
+        },
+        .service => {
+            try std.testing.expectEqual(.service, result.uncertainty.?);
+            try std.testing.expectEqual(400, record.service_http_status.?);
+        },
+        .malformed,
+        .malformed_digest,
+        .oversized,
+        .invalid_optional,
+        .contradictory,
+        .missing,
+        .unknown,
+        .undecodable,
+        => {
+            try std.testing.expectEqual(.protocol, result.uncertainty.?);
+        },
+        .timeout, .lost => try std.testing.expectEqual(.transport, result.uncertainty.?),
+    }
+    if (result.uncertainty != null) {
+        try std.testing.expectEqual(0, result.accepted);
+        for (result.entries[0..count]) |entry| try std.testing.expect(!entry.accepted);
+    }
+    const json = try std.json.Stringify.valueAlloc(std.testing.allocator, record.*, .{});
+    defer std.testing.allocator.free(json);
+    for ([_][]const u8{ "private", "café", batch_queue }) |sensitive| {
+        try std.testing.expect(std.mem.indexOf(u8, json, sensitive) == null);
+    }
+}
+
+// Deliver the POST to the peer and fail the response read deterministically.
+const BatchTimeout = struct {
+    threadlocal var inject: bool = false;
+
+    fn operate(
+        userdata: ?*anyopaque,
+        op: std.Io.Operation,
+    ) std.Io.Cancelable!std.Io.Operation.Result {
+        if (inject and op == .net_read) {
+            inject = false;
+            return .{ .net_read = error.ConnectionTimedOut };
+        }
+        return std.testing.io.vtable.operate(userdata, op);
+    }
+};
+
+fn serve_batch(listener: *std.Io.net.Server, io: std.Io) !void {
+    const first =
+        \\{"Id":"0","MessageId":"one","MD5OfMessageBody":"0123456789abcdef0123456789abcdef"}
+    ;
+    const second =
+        \\{"Id":"1","MessageId":"two","MD5OfMessageBody":"0123456789ABCDEF0123456789ABCDEF"}
+    ;
+    const failed =
+        \\{"Id":"0","Code":"InvalidMessageContents","SenderFault":true,"Message":"private"}
+    ;
+    for (std.enums.values(BatchReply)) |reply| {
+        const connection = try listener.accept(io);
+        defer connection.close(io);
+        var input: [4096]u8 = undefined;
+        var output: [1024]u8 = undefined;
+        var reader = connection.reader(io, &input);
+        var writer = connection.writer(io, &output);
+        var server: std.http.Server = .init(&reader.interface, &writer.interface);
+        var request = try server.receiveHead();
+        try expect_batch_request(&request, if (reply == .singleton) 1 else 2);
+        const response = switch (reply) {
+            .singleton => "{\"Successful\":[" ++ first ++ "]}",
+            .malformed_digest =>
+            \\{"Successful":[{"Id":"1","MessageId":"two","MD5OfMessageBody":"digest"}],
+            \\"Failed":[{"Id":"0","Code":"Failure","SenderFault":false}]}
+            ,
+            .oversized => "{\"Successful\":[" ++ first ++ "," ++ second ++ "]}" ++
+                @as([64 * 1024]u8, @splat(' ')),
+            .shuffled => "{\"Successful\":[" ++ second ++ "," ++ first ++ "]}",
+            .mixed => "{\"Failed\":[" ++ failed ++ "],\"Successful\":[" ++ second ++ "]}",
+            .failed => "{\"Failed\":[" ++ failed ++
+                ",{\"Id\":\"1\",\"Code\":\"private message\",\"SenderFault\":false}]}",
+            .malformed => "{\"Successful\":[" ++ first ++
+                "],\"Failed\":[{\"Id\":\"1\",\"Code\":\"MissingFault\"}]}",
+            .invalid_optional => "{\"Successful\":[" ++ first ++
+                "],\"Failed\":[{\"Id\":\"1\",\"Code\":\"Bad\",\"SenderFault\":true," ++
+                "\"Message\":123}]}",
+            .contradictory => "{\"Successful\":[" ++ first ++ "],\"Failed\":[" ++ failed ++ "]}",
+            .missing => "{\"Successful\":[" ++ first ++ "]}",
+            .unknown => "{\"Successful\":[" ++ first ++
+                "],\"Failed\":[{\"Id\":\"2\",\"Code\":\"Bad\",\"SenderFault\":true}]}",
+            .undecodable => "private text",
+            .service =>
+            \\{"__type":"InvalidMessageContents","message":"private text"}
+            ,
+            .lost, .timeout => continue,
+        };
+        try request.respond(response, .{
+            .status = if (reply == .service) .bad_request else .ok,
+            .keep_alive = false,
+        });
+    }
+}
+
+fn expect_batch_request(request: *std.http.Server.Request, count: usize) !void {
+    var buffer: [4096]u8 = undefined;
+    const body = try read_aws_test_body(request, "AmazonSQS.SendMessageBatch", &buffer);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
+    defer parsed.deinit();
+    const queue = parsed.value.object.get("QueueUrl").?.string;
+    try std.testing.expectEqualStrings(batch_queue, queue);
+    const entries = parsed.value.object.get("Entries").?.array.items;
+    try std.testing.expectEqual(count, entries.len);
+    for (entries, 0..) |entry, i| {
+        try std.testing.expectEqualStrings("01"[i..][0..1], entry.object.get("Id").?.string);
+        const message = entry.object.get("MessageBody").?.string;
+        const header =
+            \\{"operation_id":"00000000-0000-0000-0000-000000000001","tenant":"a",
+        ++
+            \\"context":null,"processor_grants":null,"body":
+        ;
+        try std.testing.expectStringStartsWith(message, header);
+        try std.testing.expectEqualStrings(batch_bodies[i], message[header.len .. message.len - 1]);
+        try std.testing.expectEqual('}', message[message.len - 1]);
+        const attributes = entry.object.get("MessageAttributes").?;
+        const attribute = attributes.object.get(seat_metrics.origin_attribute).?;
+        const expected = if (i == 0) "1700000000000" else "1700000000001";
+        try std.testing.expectEqualStrings(expected, attribute.object.get("StringValue").?.string);
+        try std.testing.expectEqualStrings("String", attribute.object.get("DataType").?.string);
+    }
+}
