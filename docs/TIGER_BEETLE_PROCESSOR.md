@@ -41,8 +41,9 @@ shared [`processor_message.zig`](../src/processor_message.zig) codec. See
   admitted `check_seats` requests to `TigerBeetleAccountLookupQueue` and native work for
   `create_event`, `reserve_seats`, and `confirm_seats` to `TigerBeetleQueue`.
   [ADR 0011](adr/0011-dedicated-seat-availability-queue.md) records the routing decision.
-- Both queues invoke the same processor with a shared `SQS_BATCH_SIZE` of 10–20 records. The
-  processor executes up to that limit in delivery order. The lookup mapping delivers at most
+- Both queues invoke the same processor with a shared `SQS_BATCH_SIZE` of 50 records.
+  The execution mapping delivers up to 50 records with a one-second window.
+  The processor executes up to that limit in delivery order. The lookup mapping delivers at most
   ten records with a zero-second batching window. Each execution mapping allows two concurrent
   invocations. See [SQS queue settings and retention](DEPLOY_AWS_LAMBDA_WITH_SAM.md#sqs-queue-settings-and-retention).
 - Every internal SQS
@@ -259,10 +260,9 @@ Publish fully determined bodies in received order, skipping unfinished work. Fra
 Operation UUID and send serially to that input's override or the default queue. A successful send
 makes exactly that source eligible for acknowledgement. Stop at the first failed or uncertain send;
 retry its source and every later unpublished source, together with unfinished work. Earlier successful
-sends stay acknowledged. The final consumer processes records in delivery order up to its
-[configured batch size](DEPLOY_AWS_LAMBDA_WITH_SAM.md#sqs-queue-settings-and-retention),
-which defaults to one. Each record is finalized independently with a conditional completion
-write. A transient failure retries that message and processing continues with later records.
+sends stay acknowledged. The [completion mapping](DEPLOY_AWS_LAMBDA_WITH_SAM.md#sqs-queue-settings-and-retention)
+delivers one record per invocation. The processor finalizes it with a conditional completion
+write. A transient failure retries that message.
 
 The Lambda runtime parses the entire SQS delivery before native work, publication or
 persistence. A parse error, including a malformed or overflowing system timestamp,
@@ -381,7 +381,7 @@ completion and never allocates or accesses Operation state. A method returns onl
 memory is no longer native-owned, including immediate-submit-error paths. No overlapping call/deinit,
 finite client wait timeout or cancellation mechanism is introduced.
 
-Invocation-owned parsed input/aliases, typed commands/outcomes and source dispositions remain alive
+Invocation-owned Completion fields, aliases, commands, outcomes and source dispositions remain alive
 through Result publication and handler response construction. Allocate native input/output and
 correlation storage before effects, bounded by admitted commands and packet capability. Reuse off-stack
 storage, including one 96 KiB Result scratch buffer and one bounded Completion buffer; do not accumulate
@@ -396,13 +396,33 @@ the Body bytes directly into the envelope with a bounded writer. Consumers parse
 and accommodate the full bound, JSON escaping, and outer framing. Review buffer sizes and stack
 placement whenever the bound changes.
 
-The executor sizes record observations and decoded input storage for the configured prefix,
-and retry flags and failure response storage for the full delivery. The 20-record ceiling
-bounds processing work and its scratch space and permits at most 1,280 commands. Native packet and
-message framing remain independently testable at larger synthetic boundaries. Application storage
-stays within a few MiB before parser, SDK and client overhead. A full invocation needs at most
-three Native Requests and 20 individual result sends. An outstanding write can outlive Lambda
-termination.
+The executor sizes record observations and plan storage for the configured prefix,
+and retry flags and failure response storage for the full delivery. At 50 records, 64 commands
+per Operation permit 3,200 commands. Each family fits in one 8,189-event Native Request.
+The mixed maximum makes three requests for 50 accounts, 50 transfers and 3,100 lookups.
+Publication takes up to 50 serial sends. With a Lambda deadline, the executor stops starting
+sends in the last second and reports the unpublished suffix for retry. A send already in
+flight can outlive Lambda termination.
+
+The executor decodes and validates one Processor Message at a time. A reusable arena
+backed by the runtime allocator holds each JSON tree through admission. The invocation
+arena retains typed plans, command or diagnostic aliases, tenant, result route and Context
+through serial publication. Even a rejected Body can contain thousands of objects.
+The decoder releases its storage before native execution starts.
+
+The invocation arena holds plans, outcomes and native buffers. At 3,200 commands the three
+arrays of 128-byte accounts, transfers and returned accounts occupy 1,228,800 bytes in total.
+IDs add 51,200 bytes, plus statuses, positions, lookup targets and up to 50 chain ranges.
+The executor reuses 98,304 Result bytes and 115,328 Completion bytes across all records.
+Duplicate validation reuses stack space for 9,830 ID and index pairs across records.
+
+Local handler tests count backing allocations for both arenas, including unused capacity.
+The mixed fixture checks 16 MiB and the full-width lookup fixture checks 24 MiB, including
+50 replies retained by the fake publisher. Each requires fewer than 128 backing allocations.
+A separate 32 MiB budget covers 50 envelopes with 6,800 distinct lookup commands apiece.
+Each produces a command-limit diagnostic after validation. These budgets exclude fixture
+construction, the live SDK, native client and Lambda runtime. See the
+[Execution rollout](DEPLOY_AWS_LAMBDA_WITH_SAM.md#execution-batch-rollout) for load checks.
 
 Use assertions for programmer invariants, capacities, chain/range coverage, phase/callback lifetime and
 serializer proofs. Handle malformed external replies, allocation/native/publication failures as errors.

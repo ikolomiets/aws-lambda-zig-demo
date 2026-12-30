@@ -296,9 +296,8 @@ remain retryable. Identity or stored-state inconsistencies are diagnosed.
 
 ### SQS delivery and retry
 
-Each seat processor takes at most its
-[configured batch size](DEPLOY_AWS_LAMBDA_WITH_SAM.md#sqs-queue-settings-and-retention)
-in SQS records from the start of each delivery. Both batch sizes default to ten.
+Each seat processor handles up to [ten SQS records](DEPLOY_AWS_LAMBDA_WITH_SAM.md#sqs-queue-settings-and-retention)
+per delivery in the order received.
 The Lambda runtime parses the entire delivery before effects. Invalid JSON,
 a wrong event source or a malformed or overflowing system `SentTimestamp` fails
 the invocation, even for a deferred record. The shared adapter asserts a nonempty

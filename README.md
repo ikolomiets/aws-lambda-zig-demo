@@ -520,10 +520,10 @@ The TigerBeetle processor has no authentication configuration or Function URL. I
 receives `COMPLETION_QUEUE_URL`, `TIGERBEETLE_CLUSTER_ID`,
 `TIGERBEETLE_ADDRESSES`, and `SQS_BATCH_SIZE` and reuses its SQS resources and one
 TigerBeetle client across warm invocations. Lambda polls `TigerBeetleQueue` with a
-default batch size of 20 and a one-second batching window. Seat Submission sends
+batch size of 50 and a one-second window. Seat Submission sends
 admitted `check_seats` requests to `TigerBeetleAccountLookupQueue`, which delivers up
 to 10 records with a zero-second batching window. Both mappings share one
-execution limit of 10–20 records per invocation and each allows two concurrent
+execution limit of 50 records per invocation and each allows two concurrent
 invocations. See [SQS queue settings and retention](docs/DEPLOY_AWS_LAMBDA_WITH_SAM.md#sqs-queue-settings-and-retention).
 
 For every record, the handler decodes
@@ -563,10 +563,13 @@ across all writers, with every actual native code retained. Lookups run after kn
 A native error or malformed reply stops subsequent native calls. Earlier trustworthy facts survive;
 fully determined Operations publish while unfinished Operations retry without a synthetic FAILURE.
 Invalid envelopes acknowledge without Completion. Publication collects terminal Results in received
-order, skips unfinished records, and sends individual messages serially. A failed or ambiguous send
-retries its source and every unpublished
-suffix record. Earlier successful sends remain acknowledgement-eligible. A full batch
-needs at most three native calls and 20 sends.
+order, skips unfinished records and sends individual messages serially. A failed or ambiguous
+send retries its source and the unpublished suffix. Earlier successful sends remain eligible
+for acknowledgement. A full batch admits up to 3,200 commands and needs at most three native
+calls and 50 sends. The processor reuses one 96 KiB Result buffer and one 115,328-byte
+Completion buffer. It stops starting sends when one second remains to report retries.
+Use 20 for the baseline and rollback. See the
+[Execution rollout](docs/DEPLOY_AWS_LAMBDA_WITH_SAM.md#execution-batch-rollout).
 
 Redelivery revalidates the original Body and repeats its complete immutable chains, including IDs,
 order, pending timeout intervals and post inheritance sentinels. There is no recovery journal or

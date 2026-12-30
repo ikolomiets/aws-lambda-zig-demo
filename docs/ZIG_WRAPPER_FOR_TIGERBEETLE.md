@@ -254,7 +254,8 @@ The TigerBeetle processor owns one process-lived, pointer-stable client and reta
 `.single_threaded = false` for native callbacks. The other Lambda threading settings are unchanged.
 The execution adapter and its fake expose the same three borrowed batch methods. The processor
 validates the complete Body and original Operation hash before admission. Typed plans reserve
-commands/outcomes and borrow aliases from the parsed Body.
+commands and outcomes. The executor copies aliases into the invocation arena before
+reusing the decoder for the next record.
 
 Execution finishes the invocation's account phase before eligible transfers, then runs requested
 lookups. Each nonempty creation list is an intact independent chain. The executor packs whole lists
@@ -271,7 +272,11 @@ prelookup, deduplication, extra native request or bytewise padding comparison is
 All typed workspace allocations finish before native effects, and batches reuse the same borrowed
 buffers after results are copied. A request error or malformed reply stops subsequent native calls;
 earlier facts survive and fully determined Operations remain publishable. An invocation
-of up to 20 records needs at most three native calls and 20 individual Completion sends.
+of up to 50 records admits at most 3,200 commands. Even if one family occupies all
+50 × 64 slots, it fits in a single 8,189-event request. The executor needs at most
+three native calls and 50 serial Completion sends. The account, transfer and lookup
+reply buffers scale with admitted commands. The 96 KiB Result buffer and 115,328-byte
+Completion buffer are reused across sends.
 
 After execution finishes or stops, publication skips unfinished Operations and sends terminal
 Results in received order. Each successful serial send clears the retry for its source

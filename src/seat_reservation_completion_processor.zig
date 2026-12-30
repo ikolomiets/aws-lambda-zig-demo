@@ -20,7 +20,7 @@ else
     false;
 
 pub const Options = struct {
-    batch_size: u8,
+    batch_size: usize,
     logger: logging.Logger = .{},
     operations_table: []const u8,
     events_table: []const u8 = "Events",
@@ -103,7 +103,7 @@ fn uninstall_runtime_adapter() void {
 }
 
 const Runtime = struct {
-    batch_size: u8,
+    batch_size: usize,
     config: aws.Config,
     persistence: operations.Persistence,
     events_table: []const u8,
@@ -118,7 +118,7 @@ const Runtime = struct {
             process_init.gpa,
             process_init.io,
             process_init.environ_map,
-            sqs_queue.processor_aws_options(1),
+            sqs_queue.aws_options(1),
         );
         errdefer self.config.deinit();
         try self.persistence.init(process_init.gpa, &self.config, process_init.environ_map);
@@ -1848,16 +1848,16 @@ fn run_runtime_test(
     try fixture.run(script, handler);
 }
 
-test "seat completion acknowledges a batch at the configured maximum" {
+test "seat completion acknowledges a batch with 21 records" {
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
     const arena = storage.allocator();
     var backend: test_support.Backend = .{ .allocator = arena, .event = try test_support.ready_event(arena) };
-    var records: [sqs_queue.batch_size_max]test_support.SqsRecord = undefined;
+    var records: [21]test_support.SqsRecord = undefined;
     try test_support.batch_records(arena, .completion, &records);
     const input = try test_support.batch_event(arena, &records);
     const response = try handle_invocation(arena, input, &.{
-        .batch_size = sqs_queue.batch_size_max,
+        .batch_size = records.len,
         .operations_table = "Operations",
         .now = 2,
     }, &backend);
@@ -1957,7 +1957,7 @@ test "runtime integration: seat completion retires shared sockets between author
     if (comptime !runtime_tests_enabled) return error.SkipZigTest;
     try expect_completion_pool(null, .{ 1, 1, 1 });
     try expect_completion_pool(0, .{ 1, 2, 3 });
-    const processor_limit = sqs_queue.processor_aws_options(1).max_connection_idle_ms;
+    const processor_limit = sqs_queue.aws_options(1).max_connection_idle_ms;
     try expect_completion_pool(processor_limit, .{ 1, 1, 2 });
 }
 

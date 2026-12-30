@@ -48,8 +48,8 @@ delivered records in order before body decoding. Records beyond the limit are de
 The partial response combines ordinary retries and deferred records by original SQS
 message ID in delivery order.
 
-Each Operation output occupies one SQS message. TigerBeetle Execution makes at most 20
-serial sends per invocation. It publishes in source order, skips unfinished work, and stops
+Each Operation output occupies one SQS message. TigerBeetle Execution makes at most one
+serial send per processed record. It publishes in source order, skips unfinished work, and stops
 at the first failed or uncertain send. Only successfully published sources acknowledge,
 including when destinations differ. TigerBeetle Completion handles up to its configured
 batch size and retries transient write failures by SQS message ID.

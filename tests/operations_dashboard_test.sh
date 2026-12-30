@@ -96,28 +96,14 @@ if grep -Eq 'FifoQueue:|RedrivePolicy:' <<<"$dlq" ||
     exit 1
 fi
 
-batching_windows="$(resource SqsBatchingWindowBySize)"
-for configured_size in {1..20}; do
-    batching_window=0
-    if (( configured_size > 10 )); then
-        batching_window=1
-    fi
-    grep -Fxq "    \"$configured_size\": { Seconds: \"$batching_window\" }" <<<"$batching_windows"
-done
-
 for processor in TigerBeetleProcessor TigerBeetleCompletionProcessor \
     SeatReservationProcessor SeatReservationCompletionProcessor; do
-    batch_size=10
-    batch_size_min=1
     case "$processor" in
-        TigerBeetleProcessor)
-            batch_size=20
-            batch_size_min=10
-            ;;
-        TigerBeetleCompletionProcessor)
-            batch_size=1
-            ;;
+        TigerBeetleProcessor) batch_size=50 ;;
+        TigerBeetleCompletionProcessor) batch_size=1 ;;
+        SeatReservationProcessor | SeatReservationCompletionProcessor) batch_size=10 ;;
     esac
+    batching_window=$((batch_size > 10))
 
     queue="${processor%Processor}Queue"
     source="$(resource "$queue")"
@@ -129,18 +115,17 @@ for processor in TigerBeetleProcessor TigerBeetleCompletionProcessor \
     grep -Fxq '        maxReceiveCount: 3' <<<"$redrive"
 
     mapping="$(resource "${processor}QueueMapping")"
-    parameter="${processor}BatchSize"
-    batch_config="$(resource "$parameter")"
-    grep -Fxq '    Type: Number' <<<"$batch_config"
-    grep -Fxq "    Default: $batch_size" <<<"$batch_config"
-    grep -Fxq "    MinValue: $batch_size_min" <<<"$batch_config"
-    grep -Fxq '    MaxValue: 20' <<<"$batch_config"
     grep -Fxq "      FunctionName: !Ref $processor" <<<"$mapping"
     grep -Fxq "      EventSourceArn: !GetAtt $queue.Arn" <<<"$mapping"
     grep -Fxq '        Metrics: [EventCount]' <<<"$mapping"
-    grep -Fxq "      BatchSize: !Ref $parameter" <<<"$mapping"
-    grep -Fxq "          SQS_BATCH_SIZE: !Ref $parameter" <<<"$(resource "$processor")"
-    grep -Fxq "      MaximumBatchingWindowInSeconds: !FindInMap [SqsBatchingWindowBySize, !Ref $parameter, Seconds]" <<<"$mapping"
+    grep -Fxq "      BatchSize: $batch_size" <<<"$mapping"
+    grep -Fxq "      MaximumBatchingWindowInSeconds: $batching_window" <<<"$mapping"
+    function_config="$(resource "$processor")"
+    grep -Fxq "          SQS_BATCH_SIZE: \"$batch_size\"" <<<"$function_config"
+    if [[ "$processor" == TigerBeetleProcessor ]]; then
+        grep -Fxq '      MemorySize: 128' <<<"$function_config"
+        grep -Fxq '      Timeout: 15' <<<"$function_config"
+    fi
     grep -Exq '      FunctionResponseTypes: \[ReportBatchItemFailures\]|        - ReportBatchItemFailures' <<<"$mapping"
 done
 

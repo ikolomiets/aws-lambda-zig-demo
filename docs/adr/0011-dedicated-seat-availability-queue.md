@@ -15,8 +15,8 @@ Context and specify `SeatReservationCompletionQueue` as the Result Queue under t
 sends local Event reads and rejections directly to Seat Completion.
 
 Both mappings invoke one TigerBeetle processor to share native execution and retry
-behavior. The lookup mapping can deliver ten records, which sets the minimum for
-the processor's shared invocation limit. The extra queue and mapping add resources
+behavior. The SAM template sets the shared processing limit high enough to cover
+both mappings. The extra queue and mapping add resources
 to monitor, and both mappings can invoke the processor concurrently against the
 same cluster. Seat Availability describes balances when they are read. The native
 reservation transfer determines whether seats can be held when the Eventgoer reserves.

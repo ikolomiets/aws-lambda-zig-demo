@@ -75,30 +75,6 @@ Parameters:
     MaxLength: 64
     AllowedPattern: '^[A-Za-z0-9_-]+$'
     Description: Name of the seat completion Lambda.
-  TigerBeetleProcessorBatchSize:
-    Type: Number
-    Default: 20
-    MinValue: 10
-    MaxValue: 20
-    Description: Maximum SQS records per TigerBeetle execution invocation (integer).
-  TigerBeetleCompletionProcessorBatchSize:
-    Type: Number
-    Default: 1
-    MinValue: 1
-    MaxValue: 20
-    Description: Maximum SQS records per TigerBeetle completion invocation (integer).
-  SeatReservationProcessorBatchSize:
-    Type: Number
-    Default: 10
-    MinValue: 1
-    MaxValue: 20
-    Description: Maximum SQS records per seat submission invocation (integer).
-  SeatReservationCompletionProcessorBatchSize:
-    Type: Number
-    Default: 10
-    MinValue: 1
-    MaxValue: 20
-    Description: Maximum SQS records per seat completion invocation (integer).
   ExistingLedgerCounterTableName:
     Type: String
     Default: ""
@@ -272,29 +248,6 @@ Rules:
         AssertDescription: VpcId is required while TigerBeetle processor VPC cleanup resources are retained.
       - Assert: !Not [!Equals [!Ref LambdaRouteTableId, ""]]
         AssertDescription: LambdaRouteTableId is required while TigerBeetle processor VPC cleanup resources are retained.
-
-Mappings:
-  SqsBatchingWindowBySize:
-    "1": { Seconds: "0" }
-    "2": { Seconds: "0" }
-    "3": { Seconds: "0" }
-    "4": { Seconds: "0" }
-    "5": { Seconds: "0" }
-    "6": { Seconds: "0" }
-    "7": { Seconds: "0" }
-    "8": { Seconds: "0" }
-    "9": { Seconds: "0" }
-    "10": { Seconds: "0" }
-    "11": { Seconds: "1" }
-    "12": { Seconds: "1" }
-    "13": { Seconds: "1" }
-    "14": { Seconds: "1" }
-    "15": { Seconds: "1" }
-    "16": { Seconds: "1" }
-    "17": { Seconds: "1" }
-    "18": { Seconds: "1" }
-    "19": { Seconds: "1" }
-    "20": { Seconds: "1" }
 
 Conditions:
   OperationsBrowserCorsEnabled: !Not [!Equals [!Ref OperationsBrowserOrigins, ""]]
@@ -923,7 +876,7 @@ Resources:
             - "false"
           COMPLETION_QUEUE_URL: !Ref TigerBeetleCompletionQueue
           ORIGIN_TIMESTAMP_ATTRIBUTE: seat_origin_sent_ms
-          SQS_BATCH_SIZE: !Ref TigerBeetleProcessorBatchSize
+          SQS_BATCH_SIZE: "50"
           METRICS_STACK_NAME: !Ref AWS::StackName
           TIGERBEETLE_ADDRESSES: !Ref TigerBeetleAddresses
           TIGERBEETLE_CLUSTER_ID: !Ref TigerBeetleClusterId
@@ -942,8 +895,8 @@ Resources:
       FunctionName: !Ref TigerBeetleProcessor
       EventSourceArn: !GetAtt TigerBeetleQueue.Arn
       Enabled: true
-      BatchSize: !Ref TigerBeetleProcessorBatchSize
-      MaximumBatchingWindowInSeconds: !FindInMap [SqsBatchingWindowBySize, !Ref TigerBeetleProcessorBatchSize, Seconds]
+      BatchSize: 50
+      MaximumBatchingWindowInSeconds: 1
       ScalingConfig:
         MaximumConcurrency: 2
       MetricsConfig:
@@ -1017,7 +970,7 @@ Resources:
       Role: !GetAtt TigerBeetleCompletionProcessorRole.Arn
       Environment:
         Variables:
-          SQS_BATCH_SIZE: !Ref TigerBeetleCompletionProcessorBatchSize
+          SQS_BATCH_SIZE: "1"
           METRICS_STACK_NAME: !Ref AWS::StackName
           OPERATIONS_TABLE_NAME: !Ref OperationsTable
 
@@ -1027,8 +980,8 @@ Resources:
       FunctionName: !Ref TigerBeetleCompletionProcessor
       EventSourceArn: !GetAtt TigerBeetleCompletionQueue.Arn
       Enabled: true
-      BatchSize: !Ref TigerBeetleCompletionProcessorBatchSize
-      MaximumBatchingWindowInSeconds: !FindInMap [SqsBatchingWindowBySize, !Ref TigerBeetleCompletionProcessorBatchSize, Seconds]
+      BatchSize: 1
+      MaximumBatchingWindowInSeconds: 0
       ScalingConfig:
         MaximumConcurrency: 4
       MetricsConfig:
@@ -1080,7 +1033,7 @@ Resources:
           TigerBeetleQueue: !Ref TigerBeetleQueue
           TigerBeetleAccountLookupQueue: !Ref TigerBeetleAccountLookupQueue
           SeatReservationCompletionQueue: !Ref SeatReservationCompletionQueue
-          SQS_BATCH_SIZE: !Ref SeatReservationProcessorBatchSize
+          SQS_BATCH_SIZE: "10"
           METRICS_STACK_NAME: !Ref AWS::StackName
 
   SeatReservationProcessorQueueMapping:
@@ -1089,8 +1042,8 @@ Resources:
       FunctionName: !Ref SeatReservationProcessor
       EventSourceArn: !GetAtt SeatReservationQueue.Arn
       Enabled: true
-      BatchSize: !Ref SeatReservationProcessorBatchSize
-      MaximumBatchingWindowInSeconds: !FindInMap [SqsBatchingWindowBySize, !Ref SeatReservationProcessorBatchSize, Seconds]
+      BatchSize: 10
+      MaximumBatchingWindowInSeconds: 0
       ScalingConfig:
         MaximumConcurrency: 8
       MetricsConfig:
@@ -1124,7 +1077,7 @@ Resources:
         Variables:
           EVENTS_TABLE_NAME: !Ref SeatEventsTable
           OPERATIONS_TABLE_NAME: !Ref OperationsTable
-          SQS_BATCH_SIZE: !Ref SeatReservationCompletionProcessorBatchSize
+          SQS_BATCH_SIZE: "10"
           METRICS_STACK_NAME: !Ref AWS::StackName
 
   SeatReservationCompletionProcessorQueueMapping:
@@ -1133,8 +1086,8 @@ Resources:
       FunctionName: !Ref SeatReservationCompletionProcessor
       EventSourceArn: !GetAtt SeatReservationCompletionQueue.Arn
       Enabled: true
-      BatchSize: !Ref SeatReservationCompletionProcessorBatchSize
-      MaximumBatchingWindowInSeconds: !FindInMap [SqsBatchingWindowBySize, !Ref SeatReservationCompletionProcessorBatchSize, Seconds]
+      BatchSize: 10
+      MaximumBatchingWindowInSeconds: 0
       ScalingConfig:
         MaximumConcurrency: 4
       MetricsConfig:

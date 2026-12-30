@@ -27,9 +27,6 @@ const runtime_tests_enabled = if (@import("builtin").is_test)
     @import("runtime_test_options").enabled
 else
     false;
-// Bound serial result sends and per-invocation memory.
-const batch_size_max = sqs_queue.batch_size_max;
-const batch_size_min = 10; // The account lookup mapping delivers up to ten records.
 const tigerbeetle_addresses_default = "10.200.0.2:3000";
 const tigerbeetle_addresses_size_max = 4096;
 const tigerbeetle_cluster_id_default = "0";
@@ -47,7 +44,7 @@ var runtime_invocation: ?RuntimeInvocation = null;
 const RuntimeInvocation = struct {
     execution: ExecutionAdapter,
     publisher: CompletionPublisher,
-    batch_size: u8,
+    batch_size: usize,
 };
 
 pub fn main(init: std.process.Init) void {
@@ -72,22 +69,25 @@ pub fn main(init: std.process.Init) void {
 fn handler(ctx: lambda.Context, event: []const u8) ![]const u8 {
     const invocation = runtime_invocation orelse return error.ExecutionNotInitialized;
     var publisher = invocation.publisher;
+    if (ctx.request.deadline_ms != 0) {
+        publisher.deadline = .{ .io = ctx.io, .timestamp_ms = ctx.request.deadline_ms };
+    }
     const env = @field(ctx, "_").kv;
     publisher.origin_timestamp_attribute = env.get("ORIGIN_TIMESTAMP_ATTRIBUTE");
-    return handle_invocation_observed(ctx.arena, event, invocation.execution, publisher, invocation.batch_size, .{
+    return handle_invocation_observed(ctx.arena, ctx.gpa, event, invocation.execution, publisher, invocation.batch_size, .{
         .request_id = ctx.request.id,
         .metrics = logging.metrics.Sink.runtime(ctx.io, env),
     });
 }
 
 const RuntimeResources = struct {
-    batch_size: u8,
+    batch_size: usize,
     config: aws.Config,
     completion_queue: sqs_queue.Queue,
     tigerbeetle_client: *tigerbeetle.Client,
 
     fn init(resources: *RuntimeResources, process_init: std.process.Init) !void {
-        resources.batch_size = try configured_batch_size(process_init.environ_map);
+        resources.batch_size = try sqs_queue.configured_batch_size(process_init.environ_map);
         const tigerbeetle_config = tigerbeetleConfiguration(process_init.environ_map) catch {
             return error.TigerBeetleConfigurationFailure;
         };
@@ -96,7 +96,7 @@ const RuntimeResources = struct {
             process_init.gpa,
             process_init.io,
             process_init.environ_map,
-            sqs_queue.processor_aws_options(null),
+            sqs_queue.aws_options(null),
         ) catch return error.AWSConfigurationFailure;
         errdefer resources.config.deinit();
 
@@ -171,12 +171,6 @@ const TigerBeetleConfiguration = struct {
     cluster_id: u128,
     addresses: []const u8,
 };
-
-fn configured_batch_size(environment: *const std.process.Environ.Map) !u8 {
-    const batch_size = try sqs_queue.configured_batch_size(environment);
-    if (batch_size < batch_size_min) return error.InvalidSQSBatchSize;
-    return batch_size;
-}
 
 fn tigerbeetleConfiguration(
     environment: *const std.process.Environ.Map,
@@ -290,6 +284,7 @@ const ExecutionAdapter = struct {
 
 const CompletionPublisher = struct {
     context: *anyopaque,
+    deadline: ?struct { io: std.Io, timestamp_ms: u64 } = null,
     origin_timestamp_attribute: ?[]const u8 = null,
     send_fn: *const fn (
         *anyopaque,
@@ -335,6 +330,14 @@ const CompletionPublisher = struct {
         body: []const u8,
         observation: ?*const RecordObservation,
     ) !void {
+        // Leave a second for ordered failure reporting and the Runtime API response.
+        if (publisher.deadline) |deadline| {
+            const now_ms = std.Io.Clock.real.now(deadline.io).toMilliseconds();
+            const response_margin_ms = 1000;
+            if (now_ms + response_margin_ms >= deadline.timestamp_ms) {
+                return error.PublicationDeadline;
+            }
+        }
         return publisher.send_fn(
             publisher.context,
             arena,
@@ -384,19 +387,19 @@ fn handleInvocation(
     execution: ExecutionAdapter,
     publisher: CompletionPublisher,
 ) ![]const u8 {
-    return handle_invocation_observed(allocator, event, execution, publisher, batch_size_max, .{});
+    return handle_invocation_observed(allocator, std.testing.allocator, event, execution, publisher, test_batch_size, .{});
 }
 
 fn handle_invocation_observed(
     allocator: Allocator,
+    scratch_allocator: Allocator,
     event: []const u8,
     execution: ExecutionAdapter,
     publisher: CompletionPublisher,
-    batch_size: u8,
+    batch_size: usize,
     logger: logging.Logger,
 ) ![]const u8 {
-    std.debug.assert(batch_size >= batch_size_min);
-    std.debug.assert(batch_size <= batch_size_max);
+    std.debug.assert(batch_size > 0);
     var invocation = logging.Context.init(logger, component);
     const delivery = sqs_queue.parse_event(allocator, event) catch |err| {
         invocation.finish(.ERROR, "event_parse", "retry", @errorName(err));
@@ -422,10 +425,6 @@ fn handle_invocation_observed(
         observation.trace.emit();
         observation.trace.emit_record_outcome();
     };
-    const queued_operations = try allocator.alloc(processor_message.Message, record_count);
-    defer allocator.free(queued_operations);
-    const queued_record_indexes = try allocator.alloc(usize, record_count);
-    defer allocator.free(queued_record_indexes);
     const retry_records = try allocator.alloc(bool, delivery.len);
     defer allocator.free(retry_records);
     @memset(retry_records[0..record_count], false);
@@ -436,21 +435,7 @@ fn handle_invocation_observed(
     defer allocator.destroy(result_buffer);
     const completion_buffer = try allocator.alloc(u8, completion_buffer_size);
     defer allocator.free(completion_buffer);
-    var queued_count: usize = 0;
-    for (records, 0..) |*record, record_index| {
-        const trace = &observations[record_index].trace;
-        switch (parse_record_observed(allocator, record.body, trace)) {
-            .acknowledged => {},
-            .retry => retry_records[record_index] = true,
-            .valid => |queued| {
-                std.debug.assert(queued_count < record_count);
-                queued_operations[queued_count] = queued;
-                queued_record_indexes[queued_count] = record_index;
-                queued_count += 1;
-            },
-        }
-    }
-    try execute_and_publish(allocator, queued_operations[0..queued_count], queued_record_indexes[0..queued_count], retry_records, result_buffer, completion_buffer, execution, publisher, observations, &logger.metrics);
+    try execute_and_publish(allocator, scratch_allocator, records, retry_records, result_buffer, completion_buffer, execution, publisher, observations, &logger.metrics);
     return encodeFailureResponse(allocator, delivery, retry_records, failures) catch |err| {
         for (observations) |*observation| observation.trace.finish(.ERROR, "response_encode", "retry", @errorName(err));
         return err;
@@ -459,8 +444,8 @@ fn handle_invocation_observed(
 
 fn execute_and_publish(
     allocator: Allocator,
-    queued: []const processor_message.Message,
-    record_indexes: []const usize,
+    scratch_allocator: Allocator,
+    records: []const lambda.sqs.Message,
     retry_records: []bool,
     result_buffer: *[operation.result_size_max]u8,
     completion_buffer: []u8,
@@ -469,8 +454,11 @@ fn execute_and_publish(
     observations: []RecordObservation,
     metrics: *const logging.metrics.Sink,
 ) !void {
-    std.debug.assert(queued.len == record_indexes.len);
-    const plans = try allocator.alloc(?Planning, queued.len);
+    const messages = try allocator.alloc(processor_message.Message, records.len);
+    defer allocator.free(messages);
+    const indexes = try allocator.alloc(usize, records.len);
+    defer allocator.free(indexes);
+    const plans = try allocator.alloc(?Planning, records.len);
     defer allocator.free(plans);
     @memset(plans, null);
     defer for (plans) |planning| {
@@ -479,39 +467,119 @@ fn execute_and_publish(
             allocator.free(value.admitted.outcomes);
         };
     };
+    const count = prepare_records(
+        allocator,
+        scratch_allocator,
+        records,
+        messages,
+        indexes,
+        plans,
+        retry_records,
+        observations,
+    );
+    const queued = messages[0..count];
+    const record_indexes = indexes[0..count];
     var has_native_work = false;
-    for (queued, 0..) |*entry, index| {
-        const trace = &observations[record_indexes[index]].trace;
-        trace.finish(.ERROR, "admission", "retry", "OutOfMemory");
-        plans[index] = plan_body(allocator, &entry.body) catch null;
-        if (plans[index]) |*plan| {
-            if (plan.* == .admitted) {
-                has_native_work = true;
-                trace.finish(.INFO, "native", "started", null);
-                trace.emit();
-                trace.finish(.ERROR, "native", "retry", "UnfinishedWork");
-            } else {
-                trace.record.diagnostic_code = @tagName(plan.rejected.log_code);
-            }
+    for (plans[0..count], record_indexes) |planning, index| {
+        const plan = planning orelse continue;
+        const trace = &observations[index].trace;
+        if (plan == .admitted) {
+            has_native_work = true;
+            trace.finish(.INFO, "native", "started", null);
+            trace.emit();
+            trace.finish(.ERROR, "native", "retry", "UnfinishedWork");
+        } else {
+            trace.record.diagnostic_code = @tagName(plan.rejected.log_code);
         }
     }
     const started = if (has_native_work and metrics.clock != null)
         std.Io.Clock.awake.now(metrics.clock.?)
     else
         null;
-    execute_phases(allocator, plans, execution, metrics) catch |err| {
+    execute_phases(allocator, plans[0..count], execution, metrics) catch |err| {
         for (record_indexes) |record_index| {
             const trace = &observations[record_index].trace;
             if (std.mem.eql(u8, trace.record.stage, "native")) trace.record.reason = @errorName(err);
         }
     };
     if (started) |timestamp| metrics.native_execution(component, timestamp);
-    for (plans, record_indexes) |planning, index| {
+    for (plans[0..count], record_indexes) |planning, index| {
         if (planning) |*plan| {
             if (plan.* == .admitted) emit_native_counts(&observations[index].trace, &plan.admitted);
         }
     }
-    publish_results_observed(allocator, queued, plans, record_indexes, retry_records, result_buffer, completion_buffer, publisher, observations);
+    publish_results_observed(allocator, queued, plans[0..count], record_indexes, retry_records, result_buffer, completion_buffer, publisher, observations);
+}
+
+fn prepare_records(
+    allocator: Allocator,
+    scratch_allocator: Allocator,
+    records: []const lambda.sqs.Message,
+    messages: []processor_message.Message,
+    indexes: []usize,
+    plans: []?Planning,
+    retries: []bool,
+    observations: []RecordObservation,
+) usize {
+    std.debug.assert(records.len == messages.len);
+    std.debug.assert(records.len == indexes.len);
+    std.debug.assert(records.len == plans.len);
+    // Even rejected Bodies can contain thousands of objects. Reuse one tree's
+    // storage across the delivery, including partial trees from malformed envelopes.
+    var scratch = std.heap.ArenaAllocator.init(scratch_allocator);
+    defer scratch.deinit();
+    var count: usize = 0;
+    for (records, 0..) |*record, index| {
+        // A failed preallocation still releases the previous tree.
+        _ = scratch.reset(.retain_capacity);
+        const trace = &observations[index].trace;
+        const message = switch (parse_record_observed(scratch.allocator(), record.body, trace)) {
+            .acknowledged => continue,
+            .retry => {
+                retries[index] = true;
+                continue;
+            },
+            .valid => |message| message,
+        };
+        trace.finish(.ERROR, "admission", "retry", "OutOfMemory");
+        const plan = plan_body(allocator, &message.body) catch {
+            retries[index] = true;
+            continue;
+        };
+        const fields = retain_completion_fields(allocator, scratch.allocator(), &message) catch |err| {
+            trace.finish(.ERROR, "admission", "retry", @errorName(err));
+            retries[index] = true;
+            continue;
+        };
+        plans[count] = plan;
+        messages[count] = fields;
+        indexes[count] = index;
+        count += 1;
+    }
+    return count;
+}
+
+fn retain_completion_fields(
+    allocator: Allocator,
+    scratch: Allocator,
+    message: *const processor_message.Message,
+) !processor_message.Message {
+    // Context is opaque and limited to 4 KiB. Copy its compact representation
+    // into an independently owned tree, preserving the original number text.
+    const context: std.json.Value = if (message.context == .null) .null else try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        allocator,
+        try std.json.Stringify.valueAlloc(scratch, message.context, .{}),
+        .{ .allocate = .alloc_always, .parse_numbers = false },
+    );
+    return .{
+        .operation_id = message.operation_id,
+        .internal_ulid = message.internal_ulid,
+        .tenant = try allocator.dupe(u8, message.tenant),
+        .result_queue = if (message.result_queue) |route| try allocator.dupe(u8, route) else null,
+        .context = context,
+        .body = .null,
+    };
 }
 
 fn emit_native_counts(trace: *const logging.Context, plan: *const Plan) void {
@@ -906,18 +974,20 @@ fn execute_phases(
 
 const success_outcome: CreateOutcome = .accepted;
 
+const test_batch_size = 50;
+
 const FakeExecution = struct {
-    accounts: [batch_size_max * command_count_max]tigerbeetle.Account = undefined,
-    transfers: [batch_size_max * command_count_max]tigerbeetle.Transfer = undefined,
-    account_outcomes: [batch_size_max * command_count_max]CreateOutcome = @splat(success_outcome),
-    transfer_outcomes: [batch_size_max * command_count_max]CreateOutcome = @splat(success_outcome),
-    account_errors: [batch_size_max * command_count_max]?anyerror = @splat(null),
-    transfer_errors: [batch_size_max * command_count_max]?anyerror = @splat(null),
+    accounts: [test_batch_size * command_count_max]tigerbeetle.Account = undefined,
+    transfers: [test_batch_size * command_count_max]tigerbeetle.Transfer = undefined,
+    account_outcomes: [test_batch_size * command_count_max]CreateOutcome = @splat(success_outcome),
+    transfer_outcomes: [test_batch_size * command_count_max]CreateOutcome = @splat(success_outcome),
+    account_errors: [test_batch_size * command_count_max]?anyerror = @splat(null),
+    transfer_errors: [test_batch_size * command_count_max]?anyerror = @splat(null),
     account_count: usize = 0,
     transfer_count: usize = 0,
-    lookup_results: [batch_size_max * command_count_max]tigerbeetle.Account = undefined,
+    lookup_results: [test_batch_size * command_count_max]tigerbeetle.Account = undefined,
     lookup_count: usize = 0,
-    lookup_ids: [batch_size_max * command_count_max]u128 = undefined,
+    lookup_ids: [test_batch_size * command_count_max]u128 = undefined,
     lookup_error: ?anyerror = null,
     account_reply_count: ?usize = null,
     transfer_reply_count: ?usize = null,
@@ -936,7 +1006,7 @@ const FakeExecution = struct {
     ) !usize {
         std.debug.assert(output.len >= input.len);
         fake.record_call(.create_accounts);
-        std.debug.assert(fake.account_count + input.len <= batch_size_max * command_count_max);
+        std.debug.assert(fake.account_count + input.len <= test_batch_size * command_count_max);
         for (input, 0..) |value, position| {
             const index = fake.account_count;
             fake.accounts[index] = value;
@@ -957,7 +1027,7 @@ const FakeExecution = struct {
     ) !usize {
         std.debug.assert(output.len >= input.len);
         fake.record_call(.create_transfers);
-        std.debug.assert(fake.transfer_count + input.len <= batch_size_max * command_count_max);
+        std.debug.assert(fake.transfer_count + input.len <= test_batch_size * command_count_max);
         for (input, 0..) |value, position| {
             const index = fake.transfer_count;
             fake.transfers[index] = value;
@@ -988,8 +1058,8 @@ const FakeExecution = struct {
 
 const FakePublisher = struct {
     message: []const u8 = undefined,
-    messages: [batch_size_max][]const u8 = undefined,
-    routes: [batch_size_max]?[]const u8 = undefined,
+    messages: [test_batch_size][]const u8 = undefined,
+    routes: [test_batch_size]?[]const u8 = undefined,
     execution: ?*const FakeExecution = null,
     send_error: ?anyerror = null,
     account_count_at_send: usize = 0,
@@ -1003,7 +1073,7 @@ const FakePublisher = struct {
         body: []const u8,
     ) !void {
         fake.routes[fake.send_count] = result_queue;
-        std.debug.assert(fake.send_count < batch_size_max);
+        std.debug.assert(fake.send_count < test_batch_size);
         std.debug.assert(body.len > 0);
         fake.message = try arena.dupe(u8, body);
         fake.messages[fake.send_count] = fake.message;
@@ -1034,23 +1104,6 @@ fn test_legacy_message(allocator: Allocator, id: u128) ![]u8 {
 }
 
 const testEvent = @import("runtime_test_support").sqs_batch_event;
-
-test "TigerBeetle execution requires a batch size from ten through twenty" {
-    var environment = std.process.Environ.Map.init(std.testing.allocator);
-    defer environment.deinit();
-    try std.testing.expectError(error.MissingSQSBatchSize, configured_batch_size(&environment));
-    for (1..21) |size| {
-        var buffer: [2]u8 = undefined;
-        try environment.put("SQS_BATCH_SIZE", try std.fmt.bufPrint(&buffer, "{d}", .{size}));
-        if (size < 10) {
-            try std.testing.expectError(error.InvalidSQSBatchSize, configured_batch_size(&environment));
-        } else {
-            try std.testing.expectEqual(size, try configured_batch_size(&environment));
-        }
-    }
-    try environment.put("SQS_BATCH_SIZE", "21");
-    try std.testing.expectError(error.InvalidSQSBatchSize, configured_batch_size(&environment));
-}
 
 test "TigerBeetle configuration defaults and validates overrides" {
     var environment = std.process.Environ.Map.init(std.testing.allocator);
@@ -1177,10 +1230,11 @@ test "malformed SQS events are rejected before native work or publication" {
         error.UnexpectedEndOfInput,
         handle_invocation_observed(
             arena.allocator(),
+            std.testing.allocator,
             "{",
             ExecutionAdapter.init(&fake),
             CompletionPublisher.init(&publisher),
-            batch_size_max,
+            test_batch_size,
             logger,
         ),
     );
@@ -1194,17 +1248,18 @@ test "malformed SQS events are rejected before native work or publication" {
         error.UnexpectedEventSource,
         handle_invocation_observed(
             arena.allocator(),
+            std.testing.allocator,
             event,
             ExecutionAdapter.init(&fake),
             CompletionPublisher.init(&publisher),
-            batch_size_max,
+            test_batch_size,
             logger,
         ),
     );
 
     const storage = arena.allocator();
     const message = try test_body_message(storage, 1, execution_body);
-    const delivery = try testEvent(storage, &@as([batch_size_min + 1][]const u8, @splat(message)));
+    const delivery = try testEvent(storage, &@as([11][]const u8, @splat(message)));
     const attributes = "\"attributes\":{}";
     const last = std.mem.findLast(u8, delivery, attributes).?;
     const malformed = try std.mem.concat(storage, u8, &.{
@@ -1214,10 +1269,11 @@ test "malformed SQS events are rejected before native work or publication" {
     });
     try std.testing.expectError(error.Overflow, handle_invocation_observed(
         storage,
+        std.testing.allocator,
         malformed,
         ExecutionAdapter.init(&fake),
         CompletionPublisher.init(&publisher),
-        batch_size_min,
+        10,
         logger,
     ));
     try std.testing.expectEqual(0, metrics.records.items.len);
@@ -1225,7 +1281,7 @@ test "malformed SQS events are rejected before native work or publication" {
     try std.testing.expectEqual(0, publisher.send_count);
 }
 
-test "executor processes ten lookup messages at the minimum batch size" {
+test "executor processes ten lookup messages in one invocation" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -1242,10 +1298,11 @@ test "executor processes ten lookup messages at the minimum batch size" {
     var publisher: FakePublisher = .{};
     const response = try handle_invocation_observed(
         allocator,
+        std.testing.allocator,
         try testEvent(allocator, &bodies),
         ExecutionAdapter.init(&execution),
         CompletionPublisher.init(&publisher),
-        batch_size_min,
+        10,
         .{},
     );
     try std.testing.expectEqualStrings("{\"batchItemFailures\":[]}", response);
@@ -1268,8 +1325,8 @@ test "executor defers every record above its limit and measures a 256-record del
     const storage = arena.allocator();
     const message = try test_body_message(storage, 1, execution_body);
     var messages: [256][]const u8 = @splat(message);
-    @memset(messages[1..batch_size_min], "invalid processed envelope");
-    messages[batch_size_min] = "invalid deferred envelope";
+    @memset(messages[1..10], "invalid processed envelope");
+    messages[10] = "invalid deferred envelope";
     var execution: FakeExecution = .{};
     var publisher: FakePublisher = .{};
     var observer = logging.TestObserver.init(storage);
@@ -1278,17 +1335,18 @@ test "executor defers every record above its limit and measures a 256-record del
     logger.metrics = metrics.sink();
     const response = try handle_invocation_observed(
         storage,
+        std.testing.allocator,
         try testEvent(storage, &messages),
         ExecutionAdapter.init(&execution),
         CompletionPublisher.init(&publisher),
-        batch_size_min,
+        10,
         logger,
     );
     const parsed = try std.json.parseFromSliceLeaky(struct {
         batchItemFailures: []const struct { itemIdentifier: []const u8 },
     }, storage, response, .{});
-    try std.testing.expectEqual(messages.len - batch_size_min, parsed.batchItemFailures.len);
-    for (parsed.batchItemFailures, batch_size_min..) |failure, index| {
+    try std.testing.expectEqual(messages.len - 10, parsed.batchItemFailures.len);
+    for (parsed.batchItemFailures, 10..) |failure, index| {
         const id = try std.fmt.allocPrint(storage, "message-{d}", .{index});
         try std.testing.expectEqualStrings(id, failure.itemIdentifier);
     }
@@ -1297,15 +1355,15 @@ test "executor defers every record above its limit and measures a 256-record del
     try std.testing.expectEqual(1, publisher.send_count);
     try expect_batch_metric(metrics.records.items[0], "SqsBatchMessages", messages.len, null);
     try expect_batch_metric(metrics.records.items[1], "NativeBatchEvents", 2, .create_accounts);
-    var observed: [batch_size_min]bool = @splat(false);
+    var observed: [10]bool = @splat(false);
     for (observer.records.items) |record| {
         const id = record.sqs_message_id orelse continue;
         try std.testing.expect(std.mem.startsWith(u8, id, "message-"));
         const index = try std.fmt.parseInt(usize, id["message-".len..], 10);
-        try std.testing.expect(index < batch_size_min);
+        try std.testing.expect(index < 10);
         observed[index] = true;
     }
-    try std.testing.expectEqual(@as([batch_size_min]bool, @splat(true)), observed);
+    try std.testing.expectEqual(@as([10]bool, @splat(true)), observed);
 }
 
 test "tiger_beetle_processor and AWS SDK debug logging are enabled in ReleaseSafe" {
@@ -1384,7 +1442,6 @@ const command_capacity_raw = (planned_result_size_max - 93) / 1435;
 const command_count_max = std.math.floorPowerOfTwo(usize, command_capacity_raw);
 comptime {
     std.debug.assert(planned_result_size_max == operation.result_size_max);
-    std.debug.assert(batch_size_max * command_count_max == 1280);
     std.debug.assert(completion_buffer_size > processor_message.body_size_max);
     std.debug.assert(completion_buffer_size <= (1024 * 1024));
     std.debug.assert(command_capacity_raw == 68);
@@ -1412,7 +1469,7 @@ const CommandOutcome = union(enum) {
     skipped: []const u8,
 };
 const Plan = struct {
-    // Invocation-owned storage; alias slices borrow the unchanged parsed Body.
+    // Commands and aliases survive reuse of the record decoding arena.
     commands: []Command,
     outcomes: []CommandOutcome,
     counts: [3]usize,
@@ -1760,7 +1817,11 @@ fn validate_body(body: *const std.json.Value, counts: *[3]usize) ?Diagnostic {
 
 fn plan_body(allocator: Allocator, body: *const std.json.Value) !Planning {
     var counts: [3]usize = undefined;
-    if (validate_body(body, &counts)) |diagnostic| return .{ .rejected = diagnostic };
+    if (validate_body(body, &counts)) |diagnostic| {
+        var rejected = diagnostic;
+        if (diagnostic.alias) |alias| rejected.alias = try allocator.dupe(u8, alias);
+        return .{ .rejected = rejected };
+    }
     const total = counts[0] + counts[1] + counts[2];
     std.debug.assert(total > 0);
     std.debug.assert(total <= command_count_max);
@@ -1776,6 +1837,7 @@ fn plan_body(allocator: Allocator, body: *const std.json.Value) !Planning {
         for (list, 0..) |*value, index| {
             const diagnostic = validate_command(family, value, &commands[offset]);
             std.debug.assert(diagnostic == null);
+            if (commands[offset].alias) |alias| commands[offset].alias = try allocator.dupe(u8, alias);
             const linked = index + 1 < list.len;
             switch (commands[offset].native) {
                 .account => |*account| if (linked) {
@@ -2243,7 +2305,7 @@ test "stack duplicate validation covers near-limit Bodies beyond admission" {
         try std.testing.expect(body.written().len > 3800);
         try std.testing.expect(body.written().len <= operation.body_size_max);
         const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), body.written(), .{});
-        // Invalid Bodies need no allocator, including duplicate checks beyond command 64.
+        // These diagnostics have no alias, so validation needs no allocation.
         const result = try plan_body(std.testing.failing_allocator, &parsed);
         try std.testing.expect(result == .rejected);
         if (scenario == 0) {
@@ -2797,12 +2859,17 @@ test "lookup results omit outer IDs with and without aliases" {
     }
 }
 
-test "found Account projection preserves every native width and zero field" {
+fn maximum_test_account() tigerbeetle.Account {
     var account = std.mem.zeroes(tigerbeetle.Account);
     inline for (.{ "id", "debits_pending", "debits_posted", "credits_pending", "credits_posted", "user_data_128", "user_data_64", "user_data_32", "reserved", "ledger", "code", "flags", "timestamp" }) |field| {
         @field(account, field) = std.math.maxInt(@TypeOf(@field(account, field)));
     }
     account.flags = account_output_flags_mask;
+    return account;
+}
+
+test "found Account projection preserves every native width and zero field" {
+    var account = maximum_test_account();
     var bytes: [2048]u8 = undefined;
     var writer = std.Io.Writer.fixed(&bytes);
     try write_account(&writer, &account);
@@ -2972,10 +3039,11 @@ test "native execution relays configured timing and counts final record outcomes
         publisher.origin_timestamp_attribute = "origin_ms";
         const response = try handle_invocation_observed(
             arena,
+            std.testing.allocator,
             event,
             ExecutionAdapter.init(&execution),
             publisher,
-            batch_size_max,
+            test_batch_size,
             .{ .metrics = metrics.sink() },
         );
         try std.testing.expectEqual(scenario != .native_retry, output.sent);
@@ -3000,10 +3068,11 @@ test "native execution relays configured timing and counts final record outcomes
             var redelivery_execution: FakeExecution = .{};
             const redelivery_response = try handle_invocation_observed(
                 arena,
+                std.testing.allocator,
                 event,
                 ExecutionAdapter.init(&redelivery_execution),
                 publisher,
-                batch_size_max,
+                test_batch_size,
                 .{ .metrics = metrics.sink() },
             );
             try std.testing.expectEqualStrings("{\"batchItemFailures\":[]}", redelivery_response);
@@ -3121,10 +3190,11 @@ fn test_invoke_observed(
     for (bodies, 0..) |body, index| messages[index] = try test_body_message(allocator, index + 1, body);
     return handle_invocation_observed(
         allocator,
+        std.testing.allocator,
         try testEvent(allocator, messages),
         ExecutionAdapter.init(fake),
         CompletionPublisher.init(publisher),
-        batch_size_max,
+        test_batch_size,
         logger,
     );
 }
@@ -3505,7 +3575,7 @@ test "every native workspace allocation failure precedes effects and releases sc
     try std.testing.checkAllAllocationFailures(std.testing.allocator, workspace_allocation_case, .{});
 }
 
-test "maximum admitted invocation uses three native calls and twenty individual result sends" {
+test "fifty admitted Operations use three native calls and fifty individual result sends" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -3517,37 +3587,167 @@ test "maximum admitted invocation uses three native calls and twenty individual 
     }
     try body.writer.writeAll("]}");
     try std.testing.expect(body.written().len <= operation.body_size_max);
-    const bodies = @as([batch_size_max][]const u8, @splat(body.written()));
     var fake: FakeExecution = .{};
     var publisher: FakePublisher = .{};
-    var measured: std.testing.FailingAllocator = .init(allocator, .{});
+    var messages: [test_batch_size][]const u8 = undefined;
+    for (&messages, 1..) |*message, id| {
+        message.* = try test_body_message(allocator, id, body.written());
+    }
+    const event = try testEvent(allocator, &messages);
+    var measured: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+    var invocation = std.heap.ArenaAllocator.init(measured.allocator());
+    defer invocation.deinit();
     var metrics: logging.metrics.TestObserver = .{ .arena = allocator };
-    const response = try test_invoke_observed(
+    const response = try handle_invocation_observed(
+        invocation.allocator(),
         measured.allocator(),
-        &bodies,
-        &fake,
-        &publisher,
+        event,
+        ExecutionAdapter.init(&fake),
+        CompletionPublisher.init(&publisher),
+        test_batch_size,
         .{ .metrics = metrics.sink() },
     );
     errdefer std.debug.print("maximum invocation: allocated_bytes={d} allocations={d} native_calls={d} sends={d}\n", .{
         measured.allocated_bytes, measured.allocations, fake.trace_count, publisher.send_count,
     });
-    try std.testing.expect(measured.allocated_bytes < 8 * 1024 * 1024);
-    try std.testing.expect(measured.allocations < 10000);
+    // Count backing pages for both arenas, including unused capacity in each page.
+    try std.testing.expect(measured.allocated_bytes < 16 * 1024 * 1024);
+    try std.testing.expect(measured.allocations < 128);
     try std.testing.expectEqualStrings("{\"batchItemFailures\":[]}", response);
-    try std.testing.expectEqual(@as(usize, 20), fake.account_count);
-    try std.testing.expectEqual(@as(usize, 20), fake.transfer_count);
+    try std.testing.expectEqual(@as(usize, 50), fake.account_count);
+    try std.testing.expectEqual(@as(usize, 50), fake.transfer_count);
     try std.testing.expectEqualSlices(Family, &families, fake.trace[0..fake.trace_count]);
-    try std.testing.expectEqual(25, metrics.records.items.len);
-    try expect_batch_metric(metrics.records.items[0], "SqsBatchMessages", 20, null);
-    try expect_batch_metric(metrics.records.items[1], "NativeBatchEvents", 20, .create_accounts);
-    try expect_batch_metric(metrics.records.items[2], "NativeBatchEvents", 20, .create_transfers);
-    try expect_batch_metric(metrics.records.items[3], "NativeBatchEvents", 1240, .lookup_accounts);
+    try std.testing.expectEqual(55, metrics.records.items.len);
+    try expect_batch_metric(metrics.records.items[0], "SqsBatchMessages", 50, null);
+    try expect_batch_metric(metrics.records.items[1], "NativeBatchEvents", 50, .create_accounts);
+    try expect_batch_metric(metrics.records.items[2], "NativeBatchEvents", 50, .create_transfers);
+    try expect_batch_metric(metrics.records.items[3], "NativeBatchEvents", 3100, .lookup_accounts);
     try std.testing.expect(metrics.records.items[4].contains("NativeExecutionMs"));
-    try std.testing.expectEqual(@as(u8, 20), publisher.send_count);
+    try std.testing.expectEqual(@as(u8, 50), publisher.send_count);
     const decoded = try test_results(allocator, publisher.messages[0..publisher.send_count]);
-    try std.testing.expectEqual(@as(usize, 20), decoded.results.len);
+    try std.testing.expectEqual(@as(usize, 50), decoded.results.len);
     for (decoded.results) |entry| try std.testing.expectEqual(@as(usize, 62), entry.valid.result.failure.object.get("lookup_accounts").?.array.items.len);
+}
+
+test "fifty dense over-limit Bodies reuse decoding storage and publish every diagnostic" {
+    var fixtures = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer fixtures.deinit();
+    const allocator = fixtures.allocator();
+    var body: std.Io.Writer.Allocating = .init(allocator);
+    try body.writer.writeAll("{\"lookup_accounts\":[");
+    const lookup_count = 6800;
+    for (1..lookup_count + 1) |id| {
+        if (id > 1) try body.writer.writeByte(',');
+        try body.writer.print("{{\"id\":\"{d}\"}}", .{id});
+    }
+    try body.writer.writeAll("]}");
+    const message = try processor_message.frame(
+        try allocator.alloc(u8, processor_message.encoded_size_max),
+        body.written(),
+        &.{ .operation_id = 1, .tenant = "tenant-a", .context = .null },
+    );
+    const framed = @import("runtime_test_support").framed_batch_event;
+    const event = try framed(allocator, &@as([test_batch_size][]const u8, @splat(message)));
+    try std.testing.expect(event.len <= 6 * 1024 * 1024);
+    try std.testing.expect(event.len > 6_000_000);
+
+    var measured: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+    var invocation = std.heap.ArenaAllocator.init(measured.allocator());
+    defer invocation.deinit();
+    var fake: FakeExecution = .{};
+    var publisher: FakePublisher = .{};
+    const response = try handle_invocation_observed(
+        invocation.allocator(),
+        measured.allocator(),
+        event,
+        ExecutionAdapter.init(&fake),
+        CompletionPublisher.init(&publisher),
+        test_batch_size,
+        .{},
+    );
+    try std.testing.expectEqualStrings("{\"batchItemFailures\":[]}", response);
+    try std.testing.expectEqual(0, fake.trace_count);
+    try std.testing.expectEqual(test_batch_size, publisher.send_count);
+    for (publisher.messages) |encoded| {
+        const completion = try processor_message.decode(allocator, encoded);
+        const diagnostic = completion.body.object.get("error").?.object;
+        try std.testing.expectEqualStrings(
+            "The Body exceeds the 64-command complete Result capacity.",
+            diagnostic.get("message").?.string,
+        );
+        try std.testing.expectEqualStrings("tenant-a", completion.tenant);
+    }
+    errdefer std.debug.print("dense delivery arena={d} bytes={d}\n", .{
+        invocation.queryCapacity(), measured.allocated_bytes,
+    });
+    try std.testing.expect(measured.allocated_bytes < 32 * 1024 * 1024);
+}
+
+test "fifty maximum lookup bodies fit one native request and publish complete accounts" {
+    var fixtures = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer fixtures.deinit();
+    const allocator = fixtures.allocator();
+    const fake = try allocator.create(FakeExecution);
+    fake.* = .{ .lookup_count = test_batch_size * command_count_max };
+    var body: std.Io.Writer.Allocating = .init(allocator);
+    try body.writer.writeAll("{\"lookup_accounts\":[");
+    for (0..command_count_max) |index| {
+        if (index > 0) try body.writer.writeByte(',');
+        const id = @as(u128, std.math.maxInt(u128)) - command_count_max + index;
+        try body.writer.print("{{\"id\":\"{d}\",\"alias\":", .{id});
+        try std.json.Stringify.value(&@as([64]u8, @splat('\x00')), .{}, &body.writer);
+        try body.writer.writeByte('}');
+        for (0..test_batch_size) |copy| {
+            const account = &fake.lookup_results[index * test_batch_size + copy];
+            account.* = maximum_test_account();
+            account.id = id;
+        }
+    }
+    try body.writer.writeAll("]}");
+    const message = try test_body_message(allocator, 1, body.written());
+    // Valid JSON whitespace consumes the entire raw envelope allowance.
+    const padded = try allocator.alloc(u8, processor_message.encoded_size_max);
+    @memcpy(padded[0..message.len], message);
+    @memset(padded[message.len..], ' ');
+    const framed = @import("runtime_test_support").framed_batch_event;
+    const event = try framed(allocator, &@as([test_batch_size][]const u8, @splat(padded)));
+    try std.testing.expect(event.len <= 6 * 1024 * 1024);
+    var measured: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+    var invocation = std.heap.ArenaAllocator.init(measured.allocator());
+    defer invocation.deinit();
+    var publisher: FakePublisher = .{};
+    const response = try handle_invocation_observed(
+        invocation.allocator(),
+        measured.allocator(),
+        event,
+        ExecutionAdapter.init(fake),
+        CompletionPublisher.init(&publisher),
+        test_batch_size,
+        .{},
+    );
+    errdefer std.debug.print("payload={d} arena={d} bytes={d} allocations={d} send={d}\n", .{
+        event.len,            invocation.queryCapacity(), measured.allocated_bytes,
+        measured.allocations, publisher.message.len,
+    });
+    try std.testing.expectEqualStrings("{\"batchItemFailures\":[]}", response);
+    try std.testing.expectEqualSlices(Family, &.{.lookup_accounts}, fake.trace[0..fake.trace_count]);
+    for (fake.lookup_ids, 0..) |id, index| {
+        const first = @as(u128, std.math.maxInt(u128)) - command_count_max;
+        try std.testing.expectEqual(first + index % command_count_max, id);
+    }
+    try std.testing.expectEqual(50, publisher.send_count);
+    // The fake publisher retains all 50 full-width replies through the end of the test.
+    try std.testing.expect(invocation.queryCapacity() < 24 * 1024 * 1024);
+    try std.testing.expect(measured.allocated_bytes < 24 * 1024 * 1024);
+    try std.testing.expect(measured.allocations < 128);
+    for (publisher.messages[0..publisher.send_count]) |message_body| {
+        try std.testing.expect(message_body.len > 64 * 1024);
+        try std.testing.expect(message_body.len <= completion_buffer_size);
+    }
+    const completion = try processor_message.decode(allocator, publisher.message);
+    const accounts = completion.body.object.get("lookup_accounts").?.array.items;
+    try std.testing.expectEqual(64, accounts.len);
+    for (accounts) |lookup| try std.testing.expect(lookup.object.contains("account"));
 }
 
 test "malformed final creation range cannot publish a valid looking prefix in either family" {
@@ -4148,6 +4348,54 @@ test "large internal command diagnostic preserves its prefix within the output b
     try std.testing.expect((try operation.completionEncodedSize(&result)) <= operation.result_size_max);
 }
 
+test "decoder reuse preserves aliases and completion metadata across records" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const inputs = [_][]const u8{
+        \\{"lookup_accounts":[{"id":"1","alias":"first"}]}
+        ,
+        \\{"lookup_accounts":[{"id":"0","alias":"second"}]}
+        ,
+        \\{"lookup_accounts":[{"id":"2","alias":"third"}]}
+    };
+    var messages: [inputs.len][]const u8 = undefined;
+    for (inputs, &messages, 1..) |body, *encoded, id| {
+        const tenant = try std.fmt.allocPrint(allocator, "tenant-{d}", .{id});
+        const route = try std.fmt.allocPrint(allocator, "https://sqs.example.invalid/{d}", .{id});
+        encoded.* = try processor_message.frame(
+            try allocator.alloc(u8, completion_buffer_size),
+            body,
+            &.{
+                .operation_id = id,
+                .tenant = tenant,
+                .context = .{ .string = tenant },
+                .result_queue = route,
+            },
+        );
+    }
+    var execution: FakeExecution = .{};
+    var publisher: FakePublisher = .{};
+    const response = try handleInvocation(
+        allocator,
+        try testEvent(allocator, &messages),
+        ExecutionAdapter.init(&execution),
+        CompletionPublisher.init(&publisher),
+    );
+    try std.testing.expectEqualStrings("{\"batchItemFailures\":[]}", response);
+    try std.testing.expectEqual(messages.len, publisher.send_count);
+    for (messages, [_][]const u8{ "first", "second", "third" }, 0..) |input, alias, index| {
+        const source = try processor_message.decode(allocator, input);
+        const completion = try processor_message.decode(allocator, publisher.messages[index]);
+        try std.testing.expectEqual(source.operation_id, completion.operation_id);
+        try std.testing.expectEqualStrings(source.tenant, completion.tenant);
+        try std.testing.expectEqualStrings(source.context.string, completion.context.string);
+        try std.testing.expectEqualStrings(source.result_queue.?, publisher.routes[index].?);
+        const result = completion.body.object.get("lookup_accounts").?.array.items[0];
+        try std.testing.expectEqualStrings(alias, result.object.get("alias").?.string);
+    }
+}
+
 test "normal native outputs and diagnostics preserve opaque trusted metadata" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -4348,16 +4596,22 @@ test "escaped maximum Processor Message survives SQS request and maximum Lambda 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    const text = try allocator.alloc(u8, (98304 - 2) / 6 + (98304 - 2) % 6);
-    @memset(text[0 .. (98304 - 2) / 6], 0);
-    @memset(text[(98304 - 2) / 6 ..], 'x');
-    const message = try processor_message.encode(allocator, &.{
+    const content_bytes = processor_message.body_size_max - 2;
+    const text = try allocator.alloc(u8, content_bytes / 6 + content_bytes % 6);
+    @memset(text[0 .. content_bytes / 6], 0);
+    @memset(text[content_bytes / 6 ..], 'x');
+    const compact = try processor_message.encode(allocator, &.{
         .operation_id = std.math.maxInt(u128),
+        .internal_ulid = std.math.maxInt(u128),
         .tenant = &@as([64]u8, @splat('\x00')),
         .body = .{ .string = text },
         .context = .{ .string = &@as([2047]u8, @splat('\"')) },
+        .processor_grants = .{ .string = &@as([255]u8, @splat('\"')) },
         .result_queue = &@as([2048]u8, @splat('\\')),
     });
+    const message = try allocator.alloc(u8, processor_message.encoded_size_max);
+    @memcpy(message[0..compact.len], compact);
+    @memset(message[compact.len..], ' ');
     const request: sqs.SendMessageInput = .{
         .queue_url = "https://sqs.example.invalid/next",
         .message_body = message,
@@ -4372,11 +4626,24 @@ test "escaped maximum Processor Message survives SQS request and maximum Lambda 
     try std.testing.expectEqualStrings(message, request_value.object.get("MessageBody").?.string);
     try std.testing.expect(request_json.len > message.len);
     try std.testing.expect(request_json.len < 1024 * 1024);
-    const event = try testEvent(allocator, &(@as([batch_size_max][]const u8, @splat(message))));
-    try std.testing.expect(event.len > batch_size_max * message.len);
-    try std.testing.expect(event.len < 6 * 1024 * 1024);
+    const framed = @import("runtime_test_support").framed_batch_event;
+    const messages = @as([test_batch_size][]const u8, @splat(message));
+    const limit = 6 * 1024 * 1024;
+    const single = try framed(allocator, messages[0..1]);
+    try std.testing.expect(single.len < limit);
+    const full = try framed(allocator, &messages);
+    try std.testing.expect(full.len > limit);
+    // Estimate from the average framed record, then prove both sides by serialization.
+    const count = limit * messages.len / full.len;
+    try std.testing.expect(count >= 10 and count < messages.len);
+    const event = try framed(allocator, messages[0..count]);
+    try std.testing.expect(event.len <= limit);
+    try std.testing.expect((try framed(allocator, messages[0 .. count + 1])).len > limit);
+    errdefer std.debug.print("single={d} full={d} count={d} event={d}\n", .{
+        single.len, full.len, count, event.len,
+    });
     const records = try sqs_queue.parse_event(allocator, event);
-    try std.testing.expectEqual(batch_size_max, records.len);
+    try std.testing.expectEqual(count, records.len);
     for (records, 0..) |*record, index| {
         const expected_id = try std.fmt.allocPrint(allocator, "message-{d}", .{index});
         try std.testing.expectEqualStrings(expected_id, record.id);
@@ -4385,6 +4652,29 @@ test "escaped maximum Processor Message survives SQS request and maximum Lambda 
         try std.testing.expectEqualStrings(&@as([64]u8, @splat('\x00')), decoded.tenant);
         try std.testing.expectEqualStrings(&@as([2047]u8, @splat('\"')), decoded.context.string);
     }
+    var execution: FakeExecution = .{};
+    var publisher: RuntimeTestPublisher = .{
+        .allocator = allocator,
+        .fail_at = count - 2,
+        .expected_route = &@as([2048]u8, @splat('\\')),
+    };
+    var invocation = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer invocation.deinit();
+    var measured: std.testing.FailingAllocator = .init(invocation.allocator(), .{});
+    const response = try handleInvocation(
+        measured.allocator(),
+        event,
+        ExecutionAdapter.init(&execution),
+        CompletionPublisher.init(&publisher),
+    );
+    errdefer std.debug.print("escaped arena={d} requested={d} allocations={d}\n", .{
+        invocation.queryCapacity(), measured.allocated_bytes, measured.allocations,
+    });
+    try std.testing.expect(invocation.queryCapacity() < 16 * 1024 * 1024);
+    try std.testing.expectEqual(0, execution.trace_count);
+    try std.testing.expectEqual(count - 2, publisher.published);
+    try std.testing.expectEqual(count - 1, publisher.calls);
+    try expect_retry_suffix(allocator, response, count - 2, count);
 }
 
 test "executor summaries distinguish publication, native rejection, admission and blocked retries" {
@@ -4415,7 +4705,7 @@ test "executor summaries distinguish publication, native rejection, admission an
         var logger = observer.logger();
         logger.metrics = metrics_observer.sink();
         var publisher: SerialPublisher = .{ .fail_at = if (fail_send) 1 else null };
-        const response = try handle_invocation_observed(arena, try testEvent(arena, &messages), ExecutionAdapter.init(&execution), CompletionPublisher.init(&publisher), batch_size_max, logger);
+        const response = try handle_invocation_observed(arena, std.testing.allocator, try testEvent(arena, &messages), ExecutionAdapter.init(&execution), CompletionPublisher.init(&publisher), test_batch_size, logger);
         const parsed = try std.json.parseFromSlice(std.json.Value, arena, response, .{});
         try std.testing.expectEqual(@as(usize, if (fail_send) 2 else 0), parsed.value.object.get("batchItemFailures").?.array.items.len);
         try std.testing.expectEqual(8, metrics_observer.records.items.len);
@@ -4472,7 +4762,7 @@ test "executor unfinished native work logs a correlated retry while diagnostics 
     const diagnostic = try test_body_message(arena, 2, "true");
     var execution: FakeExecution = .{ .lookup_error = error.NativeDisconnected };
     var publisher: FakePublisher = .{};
-    const response = try handle_invocation_observed(arena, try testEvent(arena, &.{ native, diagnostic }), ExecutionAdapter.init(&execution), CompletionPublisher.init(&publisher), batch_size_max, observer.logger());
+    const response = try handle_invocation_observed(arena, std.testing.allocator, try testEvent(arena, &.{ native, diagnostic }), ExecutionAdapter.init(&execution), CompletionPublisher.init(&publisher), test_batch_size, observer.logger());
     try std.testing.expect(std.mem.indexOf(u8, response, "message-0") != null);
     try std.testing.expect(std.mem.indexOf(u8, response, "message-1") == null);
     try std.testing.expectEqual(@as(usize, 3), observer.records.items.len);
@@ -4486,10 +4776,12 @@ test "executor unfinished native work logs a correlated retry while diagnostics 
 // Publication observations belong to the test, independently of invocation arenas.
 const RuntimeTestPublisher = struct {
     allocator: Allocator,
-    messages: [batch_size_max][]const u8 = undefined,
+    expected_route: ?[]const u8 = null,
+    messages: [test_batch_size][]const u8 = undefined,
     calls: usize = 0,
     published: usize = 0,
     fail_at: ?usize = null,
+    ambiguous: bool = false,
 
     fn sendCompletion(
         self: *RuntimeTestPublisher,
@@ -4498,12 +4790,13 @@ const RuntimeTestPublisher = struct {
         body: []const u8,
     ) !void {
         std.debug.assert(self.calls < self.messages.len);
-        try std.testing.expectEqual(null, result_queue);
+        try std.testing.expectEqualStrings(self.expected_route orelse "", result_queue orelse "");
         const index = self.calls;
         self.calls += 1;
-        if (self.fail_at == index) return error.SendFailed;
+        if (self.fail_at == index and !self.ambiguous) return error.SendFailed;
         self.messages[self.published] = try self.allocator.dupe(u8, body);
         self.published += 1;
+        if (self.fail_at == index) return error.SendTimeout;
     }
 };
 
@@ -4536,7 +4829,7 @@ test "runtime integration: malformed SQS invocation reports error and recovers" 
     installRuntimeAdapters(.{
         .execution = ExecutionAdapter.init(&execution),
         .publisher = CompletionPublisher.init(&publisher),
-        .batch_size = batch_size_min,
+        .batch_size = 10,
     });
     defer uninstallRuntimeAdapters();
 
@@ -4563,51 +4856,186 @@ test "runtime integration: malformed SQS invocation reports error and recovers" 
     try std.testing.expectEqualStrings("created", accounts[0].object.get("error_code").?.string);
 }
 
+fn expect_retry_suffix(
+    allocator: Allocator,
+    response: []const u8,
+    first: usize,
+    count: usize,
+) !void {
+    const parsed = try std.json.parseFromSliceLeaky(struct {
+        batchItemFailures: []const struct { itemIdentifier: []const u8 },
+    }, allocator, response, .{});
+    try std.testing.expectEqual(count - first, parsed.batchItemFailures.len);
+    for (parsed.batchItemFailures, first..) |failure, index| {
+        const id = try std.fmt.allocPrint(allocator, "message-{d}", .{index});
+        try std.testing.expectEqualStrings(id, failure.itemIdentifier);
+    }
+}
+
+fn creation_test_body(allocator: Allocator, id: usize) ![]const u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "{{\"create_accounts\":[{{\"id\":\"{d}\"," ++
+            "\"flags\":[],\"ledger\":1,\"code\":1}}]}}",
+        .{id},
+    );
+}
+
+test "uncertain send 48 retries the suffix with the same operation and native IDs" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var messages: [test_batch_size][]const u8 = undefined;
+    for (&messages, 1..) |*message, id| {
+        message.* = try test_body_message(arena, id, try creation_test_body(arena, id));
+    }
+    const execution = try arena.create(FakeExecution);
+    execution.* = .{};
+    var publisher: RuntimeTestPublisher = .{
+        .allocator = arena,
+        .fail_at = 47,
+        .ambiguous = true,
+    };
+    const initial = try testEvent(arena, &messages);
+    const response = try handleInvocation(
+        arena,
+        initial,
+        ExecutionAdapter.init(execution),
+        CompletionPublisher.init(&publisher),
+    );
+    try std.testing.expectEqual(48, publisher.calls);
+    try std.testing.expectEqual(48, publisher.published);
+    try expect_retry_suffix(arena, response, 47, 50);
+    // Re-deliver the actual SQS records, preserving their original identifiers.
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, initial, .{});
+    const records = parsed.object.get("Records").?.array.items;
+    const suffix = try std.json.Stringify.valueAlloc(arena, .{ .Records = records[47..] }, .{});
+    var replay: FakeExecution = .{};
+    @memset(replay.account_outcomes[0..3], .{ .rejected = tigerbeetle.account_exists });
+    var retry: FakePublisher = .{};
+    var limited = CompletionPublisher.init(&retry);
+    limited.deadline = .{
+        .io = std.testing.io,
+        .timestamp_ms = @intCast(std.Io.Clock.real.now(std.testing.io).toMilliseconds() + 500),
+    };
+    const incomplete = try handleInvocation(arena, suffix, ExecutionAdapter.init(&replay), limited);
+    try expect_retry_suffix(arena, incomplete, 47, 50);
+    try std.testing.expectEqual(0, retry.send_count);
+    try std.testing.expectEqual(3, replay.account_count);
+    for (replay.accounts[0..3], execution.accounts[47..50]) |actual, original| {
+        try std.testing.expectEqual(original.id, actual.id);
+    }
+    replay.account_count = 0;
+    const complete = try handleInvocation(
+        arena,
+        suffix,
+        ExecutionAdapter.init(&replay),
+        CompletionPublisher.init(&retry),
+    );
+    try std.testing.expectEqualStrings("{\"batchItemFailures\":[]}", complete);
+    try std.testing.expectEqual(3, retry.send_count);
+    const ambiguous = try processor_message.decode(arena, publisher.messages[47]);
+    try std.testing.expectEqual(48, ambiguous.operation_id);
+    for (retry.messages[0..3], 48..) |completion, id| {
+        const decoded = try processor_message.decode(arena, completion);
+        try std.testing.expectEqual(id, decoded.operation_id);
+        const account = decoded.body.object.get("create_accounts").?.array.items[0];
+        try std.testing.expectEqualStrings("exists", account.object.get("error_code").?.string);
+    }
+}
+
+fn runtime_test_batch_size(fixture: *@import("runtime_test_support").Fixture, value: []const u8) !usize {
+    const environment = &fixture.tester.env_map;
+    try environment.put("TIGERBEETLE_CLUSTER_ID", "invalid");
+    var resources: RuntimeResources = undefined;
+    for ([_][]const u8{ "0", "bad" }) |invalid| {
+        try environment.put("SQS_BATCH_SIZE", invalid);
+        try std.testing.expectError(
+            error.InvalidSQSBatchSize,
+            resources.init(fixture.tester.processInit()),
+        );
+    }
+    try environment.put("SQS_BATCH_SIZE", value);
+    // Stop immediately after batch validation, before initializing external clients.
+    try std.testing.expectError(
+        error.TigerBeetleConfigurationFailure,
+        resources.init(fixture.tester.processInit()),
+    );
+    return resources.batch_size;
+}
+
 test "runtime integration: executor returns unpublished and deferred SQS records for retry" {
     if (comptime !runtime_tests_enabled) return error.SkipZigTest;
     const runtime = @import("runtime_test_support");
-    for ([_]usize{ batch_size_min, batch_size_min + 1 }) |delivery_count| {
+    const Case = struct {
+        size: []const u8,
+        delivery: usize,
+        fail_at: ?usize = null,
+        lookup: bool = false,
+        short_retry: bool = false,
+    };
+    for ([_]Case{
+        .{ .size = "1", .delivery = 2 },
+        .{ .size = "256", .delivery = 3 },
+        .{ .size = "10", .delivery = 10, .lookup = true },
+        .{ .size = "10", .delivery = 10, .fail_at = 1 },
+        .{ .size = "10", .delivery = 11, .fail_at = 1 },
+        .{ .size = "20", .delivery = 50 },
+        .{ .size = "50", .delivery = 51 },
+        .{ .size = "50", .delivery = 50, .fail_at = 47 },
+        .{ .size = "50", .delivery = 51, .fail_at = 48 },
+        .{ .size = "50", .delivery = 3, .short_retry = true },
+    }) |case| {
         var fixture: runtime.Fixture = .{};
         defer fixture.deinit();
         const allocator = fixture.allocator();
-        var messages: [batch_size_min + 1][]const u8 = undefined;
+        const delivery_count = case.delivery;
+        var messages: [test_batch_size + 1][]const u8 = undefined;
         for (messages[0..delivery_count], 0..) |*message, index| {
-            const body = try std.fmt.allocPrint(
-                allocator,
-                "{{\"create_accounts\":[{{\"id\":\"{d}\"," ++
-                    "\"flags\":[],\"ledger\":1,\"code\":1}}]}}",
-                .{index + 1},
-            );
-            message.* = try test_body_message(allocator, index + 1, body);
+            const id = index + 1;
+            const body = if (case.lookup)
+                try std.fmt.allocPrint(allocator, "{{\"lookup_accounts\":[{{\"id\":\"{d}\"}}]}}", .{id})
+            else
+                try creation_test_body(allocator, id);
+            message.* = try test_body_message(allocator, id, body);
         }
         try fixture.init(&.{.{
             .request_id = "mixed-batch",
             .payload = try testEvent(allocator, messages[0..delivery_count]),
+            .deadline_ms = if (case.short_retry) 1 else 0,
         }});
         var execution: FakeExecution = .{};
-        var publisher: RuntimeTestPublisher = .{ .allocator = allocator, .fail_at = 1 };
+        const size = try runtime_test_batch_size(&fixture, case.size);
+        var publisher: RuntimeTestPublisher = .{ .allocator = allocator, .fail_at = case.fail_at };
         installRuntimeAdapters(.{
             .execution = ExecutionAdapter.init(&execution),
             .publisher = CompletionPublisher.init(&publisher),
-            .batch_size = batch_size_min,
+            .batch_size = size,
         });
         defer uninstallRuntimeAdapters();
 
         try fixture.run_handler(.{}, handler);
         try fixture.tester.expectPath(0, "/2018-06-01/runtime/invocation/mixed-batch/response");
         const response = try fixture.tester.post(0);
-        const parsed = try std.json.parseFromSliceLeaky(struct {
-            batchItemFailures: []const struct { itemIdentifier: []const u8 },
-        }, allocator, response.body, .{});
-        try std.testing.expectEqual(delivery_count - 1, parsed.batchItemFailures.len);
-        for (parsed.batchItemFailures, 1..) |failure, index| {
-            const id = try std.fmt.allocPrint(allocator, "message-{d}", .{index});
-            try std.testing.expectEqualStrings(id, failure.itemIdentifier);
+        const processed = @min(size, delivery_count);
+        const published = if (case.short_retry) 0 else case.fail_at orelse processed;
+        try expect_retry_suffix(allocator, response.body, published, delivery_count);
+        if (case.lookup) {
+            try std.testing.expectEqual(0, execution.account_count);
+            for (execution.lookup_ids[0..processed], 1..) |actual, id| {
+                try std.testing.expectEqual(id, actual);
+            }
+        } else {
+            try std.testing.expectEqual(processed, execution.account_count);
+            for (execution.accounts[0..processed], 1..) |account, id| {
+                try std.testing.expectEqual(id, account.id);
+            }
         }
-        try std.testing.expectEqual(batch_size_min, execution.account_count);
-        try std.testing.expectEqual(@as(usize, 2), publisher.calls);
-        try std.testing.expectEqual(@as(usize, 1), publisher.published);
-        const completion = try processor_message.decode(allocator, publisher.messages[0]);
-        try std.testing.expectEqual(@as(u128, 1), completion.operation_id);
+        try std.testing.expectEqual(if (case.fail_at) |n| n + 1 else published, publisher.calls);
+        try std.testing.expectEqual(published, publisher.published);
+        for (publisher.messages[0..published], 1..) |encoded, id| {
+            const completion = try processor_message.decode(allocator, encoded);
+            try std.testing.expectEqual(id, completion.operation_id);
+        }
     }
 }

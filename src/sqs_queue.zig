@@ -8,8 +8,6 @@ const Allocator = std.mem.Allocator;
 
 pub const environment_variable_name_size_max = 256;
 pub const queue_url_size_max = 2048;
-// Bound per-invocation processing and match the supported sizes in template.yaml.
-pub const batch_size_max = 20;
 const message_size_max = 1024 * 1024;
 const receipt_handle_size_max = 64 * 1024;
 const attribute_count_max = 64;
@@ -61,7 +59,7 @@ pub fn set_log_metadata(trace: *logging.Context, record: *const lambda.sqs.Messa
         null;
 }
 
-/// Number attributes also use the string union variant. Only String carries timing.
+/// Number attributes also use the string union variant. Only accept String values.
 pub fn string_attribute(record: *const lambda.sqs.Message, key: []const u8) ?[]const u8 {
     for (record.attributes) |*attribute| {
         if (!std.mem.eql(u8, attribute.name, key)) continue;
@@ -317,16 +315,16 @@ fn validate_attributes(attributes: []const aws.map.StringMapEntry) !void {
 }
 
 /// Reuse direct AWS connections across warm invocations until a minute of inactivity.
-pub fn processor_aws_options(max_attempts: ?u32) aws.config.LoadOptions {
+pub fn aws_options(max_attempts: ?u32) aws.config.LoadOptions {
     return .{
         .max_connection_idle_ms = 60_000,
         .max_attempts = max_attempts,
     };
 }
 
-test "both processor retry policies retire direct connections after one idle minute" {
+test "AWS options preserve the retry limit and retire idle connections after one minute" {
     for ([_]?u32{ 1, null }) |attempts| {
-        const options = processor_aws_options(attempts);
+        const options = aws_options(attempts);
         try std.testing.expectEqual(@as(?u64, 60_000), options.max_connection_idle_ms);
         try std.testing.expectEqual(attempts, options.max_attempts);
     }
@@ -334,15 +332,14 @@ test "both processor retry policies retire direct connections after one idle min
 
 pub fn configured_batch_size(
     environment: *const std.process.Environ.Map,
-) error{ MissingSQSBatchSize, InvalidSQSBatchSize }!u8 {
+) error{ MissingSQSBatchSize, InvalidSQSBatchSize }!usize {
     const value = environment.get("SQS_BATCH_SIZE") orelse return error.MissingSQSBatchSize;
-    if (value.len == 0 or value.len > 3) return error.InvalidSQSBatchSize;
     for (value) |byte| {
         if (!std.ascii.isDigit(byte)) return error.InvalidSQSBatchSize;
     }
-    const batch_size = std.fmt.parseInt(u8, value, 10) catch return error.InvalidSQSBatchSize;
-    if (batch_size == 0 or batch_size > batch_size_max) return error.InvalidSQSBatchSize;
-    return batch_size;
+    const size = std.fmt.parseInt(usize, value, 10) catch return error.InvalidSQSBatchSize;
+    if (size == 0) return error.InvalidSQSBatchSize;
+    return size;
 }
 
 pub fn configured_queue_url(
@@ -380,10 +377,10 @@ fn map_aws_error(err: anyerror) error{ OutOfMemory, AWSFailure } {
     return error.AWSFailure;
 }
 
-const test_queue_url = "https://sqs.example.invalid/tigerbeetle";
-const test_completion_queue_url = "https://sqs.example.invalid/completions";
-const tigerbeetle_queue_url_environment_variable = "TigerBeetleQueue";
-const completion_queue_url_environment_variable = "COMPLETION_QUEUE_URL";
+const test_queue_url = "https://sqs.example.invalid/primary";
+const test_other_queue_url = "https://sqs.example.invalid/secondary";
+const test_queue_setting = "QueueUrl";
+const test_other_queue_setting = "OTHER_QUEUE_URL";
 
 test "SQS delivery accepts missing transport metadata and defaults a missing body" {
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -481,16 +478,16 @@ test "traced sends report every failed attempt once and preserve warm request op
     try std.testing.expectEqual(null, untraced.options(&base).transport_failure_observer);
 }
 
-test "batch size is a required bounded decimal environment setting" {
+test "SQS batch size accepts positive decimal counts from the environment" {
     var environment = std.process.Environ.Map.init(std.testing.allocator);
     defer environment.deinit();
     try std.testing.expectError(error.MissingSQSBatchSize, configured_batch_size(&environment));
-    for ([_][]const u8{ "", "0", " 2", "+2", "1_0", "1.5", "256", "21" }) |invalid| {
+    for ([_][]const u8{ "", "0", "00", " 3", "+3", "-3", "1_0", "1.5", "18446744073709551616" }) |invalid| {
         try environment.put("SQS_BATCH_SIZE", invalid);
         try std.testing.expectError(error.InvalidSQSBatchSize, configured_batch_size(&environment));
     }
-    for ([_]u8{ 1, 10, 11, 20 }) |size| {
-        var buffer: [3]u8 = undefined;
+    for ([_]usize{ 1, 9, 21, 51, 256, 10_000 }) |size| {
+        var buffer: [20]u8 = undefined;
         try environment.put("SQS_BATCH_SIZE", try std.fmt.bufPrint(&buffer, "{d}", .{size}));
         try std.testing.expectEqual(size, try configured_batch_size(&environment));
     }
@@ -502,10 +499,7 @@ test "initialization requires a nonempty bounded URL for either requested settin
     var config: aws.Config = undefined;
     var queue: Queue = undefined;
 
-    const settings = [_][]const u8{
-        tigerbeetle_queue_url_environment_variable,
-        completion_queue_url_environment_variable,
-    };
+    const settings = [_][]const u8{ test_queue_setting, test_other_queue_setting };
     for (settings) |setting| {
         try std.testing.expectError(
             error.InvalidConfiguration,
@@ -526,18 +520,15 @@ test "initialization requires a nonempty bounded URL for either requested settin
     }
 }
 
-test "initialization supports TigerBeetle and completion queue URL settings" {
+test "initialization uses the caller's queue URL setting" {
     var environment = std.process.Environ.Map.init(std.testing.allocator);
     defer environment.deinit();
-    try environment.put(tigerbeetle_queue_url_environment_variable, test_queue_url);
-    try environment.put(completion_queue_url_environment_variable, test_completion_queue_url);
+    try environment.put(test_queue_setting, test_queue_url);
+    try environment.put(test_other_queue_setting, test_other_queue_url);
     var config: aws.Config = undefined;
     const settings = [_]struct { name: []const u8, queue_url: []const u8 }{
-        .{ .name = tigerbeetle_queue_url_environment_variable, .queue_url = test_queue_url },
-        .{
-            .name = completion_queue_url_environment_variable,
-            .queue_url = test_completion_queue_url,
-        },
+        .{ .name = test_queue_setting, .queue_url = test_queue_url },
+        .{ .name = test_other_queue_setting, .queue_url = test_other_queue_url },
     };
     for (settings) |setting| {
         var queue: Queue = undefined;
@@ -575,13 +566,13 @@ test "initialization rejects invalid environment variable names" {
 }
 
 test "requests use the configured URL and fixed queue contracts" {
-    const send = try send_request(test_queue_url, "queued-operation");
+    const send = try send_request(test_queue_url, "test-message");
     const receive = receive_request(test_queue_url);
     const delete = try delete_request(test_queue_url, "receipt");
     const attributes = get_attributes_request(test_queue_url);
 
     try std.testing.expectEqualStrings(test_queue_url, send.queue_url);
-    try std.testing.expectEqualStrings("queued-operation", send.message_body);
+    try std.testing.expectEqualStrings("test-message", send.message_body);
     try std.testing.expectEqualStrings(test_queue_url, receive.queue_url);
     try std.testing.expectEqual(receive_message_count_max, receive.max_number_of_messages.?);
     try std.testing.expectEqual(receive_wait_time_seconds, receive.wait_time_seconds.?);
@@ -607,11 +598,11 @@ test "optional string metadata is included only when it fits the SQS request" {
 test "send and delete requests reject empty and oversized values" {
     try std.testing.expectError(
         error.InvalidQueueURL,
-        send_request("", "queued-operation"),
+        send_request("", "test-message"),
     );
     try std.testing.expectError(
         error.InvalidQueueURL,
-        send_request(&@as([queue_url_size_max + 1]u8, @splat('a')), "queued-operation"),
+        send_request(&@as([queue_url_size_max + 1]u8, @splat('a')), "test-message"),
     );
     try std.testing.expectError(
         error.InvalidMessage,

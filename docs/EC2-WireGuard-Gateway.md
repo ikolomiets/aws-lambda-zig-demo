@@ -191,7 +191,7 @@ unchanged IPv4 `10.200.0.0/24` route to the gateway instance.
 Lambda's five managed SQS event source mappings poll the five source queues outside
 the customer VPC. Two mappings invoke TigerBeetle processor, one for
 `TigerBeetleQueue` and one for `TigerBeetleAccountLookupQueue`. They share the
-processor's `SQS_BATCH_SIZE` limit of 10–20 records, and each allows two concurrent
+processor's `SQS_BATCH_SIZE` limit of 50 records, and each allows two concurrent
 invocations. The processor uses its SDK to send results to
 `TigerBeetleCompletionQueue` and `SeatReservationCompletionQueue`. The seat
 processors, TigerBeetle Completion, Intake, and Query run outside the customer VPC.

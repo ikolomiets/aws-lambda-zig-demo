@@ -483,7 +483,7 @@ only `dynamodb:UpdateItem` on `OperationsTable`. It reads
 
 Both seat processors use `provided.al2023`, ARM64, 128 MiB and a 15-second
 timeout, with basic CloudWatch logging, no Function URL and no VPC attachment.
-Their mappings default to a batch size of 10, with zero batching delay and
+Their mappings use a batch size of 10, with zero batching delay and
 `ReportBatchItemFailures`. `ScalingConfig.MaximumConcurrency` allows up to eight
 concurrent Seat Submission invocations and four concurrent Seat Completion
 invocations. When a mapping reaches its limit, additional messages wait in its
@@ -556,7 +556,7 @@ address-syntax validation during cold start. `deploy.sh` exposes matching
 `--tigerbeetle-cluster-id` and `--tigerbeetle-addresses` options plus matching
 environment overrides.
 
-The `TigerBeetleQueue` mapping defaults to 20 records and a one-second batching
+The `TigerBeetleQueue` mapping delivers up to 50 records with a one-second batching
 window. The `TigerBeetleAccountLookupQueue` mapping delivers up to ten records
 with a zero-second batching window. The processor uses the same configured
 execution limit for both queues. Each mapping allows two concurrent invocations,
@@ -586,9 +586,11 @@ its outgoing `body`, without a `type`/`payload` wrapper. See the maintained
 Each fully determined output is one SQS message. The input route overrides `COMPLETION_QUEUE_URL`;
 TigerBeetle chooses no outgoing route. Sends are serial; the first failed or ambiguous send stops
 publication and retries its source and every unpublished source. Successful earlier sends stay
-acknowledged. A full invocation can send up to 20 individual results.
+acknowledged. A full invocation can send up to 50 individual results. The executor
+reserves the final second of the Lambda deadline for reporting retries. A send
+already in flight can still consume that margin.
 
-TigerBeetleCompletionProcessor defaults to a batch size of one, with zero batching delay and
+TigerBeetleCompletionProcessor uses a batch size of one, with zero batching delay and
 `ReportBatchItemFailures`. Its mapping sets `ScalingConfig.MaximumConcurrency`
 to 4. Additional results wait in the completion queue when four invocations are
 in flight. The processor interprets each native result body and computes the
@@ -675,30 +677,41 @@ replaces it and deletes any messages left in the old queue under its delete poli
 All five source queues are standard SQS queues with four-day retention. Each
 event source mapping uses `ReportBatchItemFailures` and enables `EventCount`.
 
-| Source queue | SAM batch size parameter | Default | Supported range |
-| --- | --- | ---: | ---: |
-| `TigerBeetleQueue` | `TigerBeetleProcessorBatchSize` | 20 | 10–20 |
-| `TigerBeetleAccountLookupQueue` | Fixed mapping batch size | 10 | 10 |
-| `TigerBeetleCompletionQueue` | `TigerBeetleCompletionProcessorBatchSize` | 1 | 1–20 |
-| `SeatReservationQueue` | `SeatReservationProcessorBatchSize` | 10 | 1–20 |
-| `SeatReservationCompletionQueue` | `SeatReservationCompletionProcessorBatchSize` | 10 | 1–20 |
+| Source queue | `BatchSize` | Window (seconds) | Lambda `SQS_BATCH_SIZE` |
+| --- | ---: | ---: | ---: |
+| `TigerBeetleQueue` | 50 | 1 | 50 |
+| `TigerBeetleAccountLookupQueue` | 10 | 0 | 50 |
+| `TigerBeetleCompletionQueue` | 1 | 0 | 1 |
+| `SeatReservationQueue` | 10 | 0 | 10 |
+| `SeatReservationCompletionQueue` | 10 | 0 | 10 |
 
-Each parameter sets its configurable mapping's `BatchSize` and its Lambda's
-`SQS_BATCH_SIZE`. Both execution mappings use the same Lambda, whose
-`SQS_BATCH_SIZE` comes from `TigerBeetleProcessorBatchSize`. Supply a whole decimal
-number in the supported range. For configurable mappings the stack selects a batching
-window of zero seconds for sizes 1–10 and one second for sizes 11–20. The lookup
-mapping always uses zero seconds. With a nonzero
-window and very low queue traffic, Lambda can wait up to 20 seconds before invoking
+`template.yaml` sets these values directly. Both execution mappings invoke the
+same Lambda, so the lookup mapping delivers at most 10 records even though the
+processor accepts 50. Only `TigerBeetleQueue` has a nonzero batching window.
+With very low queue traffic, Lambda can wait up to 20 seconds before invoking
 the processor. [AWS SQS batching behavior](https://docs.aws.amazon.com/lambda/latest/dg/with-sqs.html)
 
-The Lambda reads `SQS_BATCH_SIZE` at cold start and rejects missing or invalid
-configuration. Invocations can contain fewer records than the configured maximum.
+Each processor reads `SQS_BATCH_SIZE` at cold start as a positive decimal record
+count. Missing, malformed, zero or overflowing values fail initialization.
+The processor handles up to the smaller of the delivered count and this setting.
 All six queues have a 20-second visibility timeout. The visibility timer starts
 when SQS delivers a message to the poller. The SQS processors have 15-second
 Lambda timeouts, leaving five seconds for batching, dispatch, and acknowledgment
 when an invocation uses its full time budget. A message can become eligible for
 redelivery if it is still in flight when its visibility timeout expires.
+
+At either 20 or 50, the one-second Execution window and 15-second timeout leave
+four seconds for dispatch and acknowledgement under nominal timing. A slow poll,
+throttle or delayed acknowledgement can exhaust that margin. Monitor repeated
+message IDs even on low-traffic runs. AWS recommends six function timeouts plus
+the batching window for retry headroom, or 91 seconds here. The comparison uses
+the existing 20-second setting. [AWS SQS visibility and batch configuration](https://docs.aws.amazon.com/lambda/latest/dg/services-sqs-configure.html)
+
+Lambda's 6 MiB synchronous input quota includes escaped SQS bodies, receipt
+handles, system attributes and message attributes. Fifty seat reservations fit
+in the local fixture. A delivery of maximum escaped envelopes can reach the
+quota sooner. Use the delivered count when calculating batch fill.
+[Lambda quotas](https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html)
 
 Each source queue allows three receives, including the initial receive, before
 SQS moves an exhausted message to the shared standard `DeadLetterQueue`. The DLQ
@@ -1960,22 +1973,73 @@ their environment variables take precedence over template defaults for those set
 Add `--dry-run` to create and check the change set for manual inspection. The same
 SSO and template staging permissions apply to the dry run.
 
-Before deploying the account lookup queue update, raise any existing
-`TigerBeetleProcessorBatchSize` below 10 to at least 10. `--sam` retains the
-deployed value for this parameter when its template default is unchanged. Apply
-the new queue, mapping, permissions, and Seat Submission environment binding
-before syncing the updated code, or use a full SAM deployment with the current
-Lambda packages and a supported parameter value.
+Remove any batch size overrides from saved SAM configurations. A stack update
+applies the [fixed batch settings](#sqs-queue-settings-and-retention) even if
+the stack previously used custom sizes. For an existing executor capped at 20,
+stage the [Execution batch rollout](#execution-batch-rollout) before applying
+the 50-record template. When introducing the account lookup queue, deploy the
+queue, mapping, permissions and Seat Submission environment binding before
+syncing the updated Seat Submission code.
+
+### Execution batch rollout
+
+CloudFormation updates Lambda configuration and code separately. Both mappings
+can invoke the executor between updates. An older binary rejects
+`SQS_BATCH_SIZE=50` at cold start, so either queue can incur whole-batch retries.
+Use two deployments for an existing stack serving traffic.
+[CloudFormation Lambda updates](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-lambda-function.html)
+
+1. **Install and verify the executor at 20.** In `template.yaml`, set
+   `TigerBeetleProcessorQueueMapping.BatchSize` to 20 and
+   `TigerBeetleProcessor`'s `SQS_BATCH_SIZE` to `"20"`. Keep the one-second
+   Execution window and Lookup at 10 with a zero-second window. Run a full
+   `./deploy.sh` deployment with this edited template. Wait for stack completion,
+   verify the deployed code matches the compatible build and confirm both values
+   are 20. Check successful cold starts and processing from both queues before
+   proceeding. Save this template for the baseline and rollback.
+2. **Raise Execution to 50.** Restore both literals to 50 and run
+   [`./deploy.sh --sam`](#sam-template-updates) to reuse the verified packages.
+   Verify `SQS_BATCH_SIZE=50`, Execution at 50/1 s, Lookup at 10/0 s, both
+   concurrency caps at two and partial failure reporting enabled. Check serial
+   publication of up to 50 results and
+   [processor scratch usage](TIGER_BEETLE_PROCESSOR.md#interfaces-and-memory-ownership).
+
+Use a test stack and a fresh Event with 5,000 seats for each authorized load run.
+Keep the same build, 128 MiB memory, 15-second timeout and downstream mappings
+throughout the comparison. Switch sizes by applying the corresponding template
+with `./deploy.sh --sam` and verifying both values after each update.
+
+1. Alternate at least three runs per size with 5,000 closed participants, a 90 s ramp,
+   120 s plateau and 30 s drain. Use 200 POST/s and 600 GET/s with bursts of 40 and
+   120, one-second polling, 35–45 s before Reserve, 10–20 s before Confirm and a
+   200,000-attempt ceiling. Compare low traffic, seconds 60–135 under load and
+   whole-run outcomes separately. Group records by request ID and command because
+   `SqsBatchMessages` includes Lookup. Count a message once per request and flag IDs
+   seen in multiple requests. Match Completion sends by Operation UUID. Measure queue wait
+   from SQS send to first receive and dispatch delay from send to Lambda `START`.
+   Compare actual batch fill, queue delay,
+   serial send time, Lambda duration and maximum memory, duplicate IDs, partial retries,
+   dead letters and downstream queue growth.
+2. At comparable arrival rates, require a median of at least 98 publications/s over
+   seconds 60–135, a median peak visible backlog under 300 and a median whole-run
+   p95 queue wait under five seconds. Each candidate run must finish with 5,000
+   confirmations and zero unresolved Operations, timeouts or dead-letter deliveries.
+   Keep lookup p95 send-to-START latency within 10% of the matched baseline.
+3. **Roll back** on rising retries or a failed gate. With the compatible executor
+   installed, apply the saved 20-record template using `./deploy.sh --sam`.
+   Wait for stack completion, verify the mapping and environment both read 20,
+   and monitor partial retries until the backlog drains. If a binary downgrade
+   is necessary, deploy the older package in a separate update at 20. Deferred
+   IDs remain subject to the three-receive redrive policy.
 
 ### Development code updates
 
-When the deployed processors support the requested `SQS_BATCH_SIZE`, use
-`./deploy.sh --sam` to apply edited batch size defaults. Each parameter updates
-the event source mapping, its batching window, and the Lambda environment in the
-same stack update. For an existing stack with older Completion or Seat processor
-code that accepts up to ten, update the code before using `--sam` to set a larger
-size. To supply an explicit batch size, use a
-[full SAM deployment's parameter overrides](#6-deploy-with-sam-guided-mode).
+To change a batch size, edit the mapping's `BatchSize` and the processor's
+`SQS_BATCH_SIZE` together in `template.yaml`. Set `MaximumBatchingWindowInSeconds`
+to 1 for sizes above 10 and 0 otherwise. Keep the shared execution limit at
+least as large as the lookup batch. Use `./deploy.sh --sam` only when the
+deployed processors support the new settings.
+
 During a CloudFormation update, an event source mapping can temporarily deliver
 more records than the function's current `SQS_BATCH_SIZE`. The runtime parses
 the full delivery and the function processes up to its current limit in delivery
@@ -3317,8 +3381,9 @@ For acceptance in an authorized test stack, exercise the
 and representative Query, Authentication, and TigerBeetle workloads. Verify
 that the dashboard shows activity in the correct component and that the
 business section distinguishes stalled processing from capacity rejection.
-Verify that the SQS chart reports delivery sizes from 1 to 20 and the native
-chart shows samples for each command family exercised.
+Verify that SQS delivery sizes match the active mappings in
+[`template.yaml`](../template.yaml) and the native chart shows samples for each
+command family exercised.
 Use observed reserve and confirm latency, the configured hold duration, and
 the sale deadline to establish separate latency targets.
 

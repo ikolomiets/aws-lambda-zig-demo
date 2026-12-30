@@ -117,6 +117,7 @@ test_completion_parameter_preserves_stack_state() (
     assert_contains "$overrides" " IntakeFunctionName=intake-existing "
     assert_contains "$overrides" " QueryFunctionName=query-existing "
     assert_contains "$overrides" " TigerBeetleProcessorName=tiger-beetle-existing "
+    assert_not_contains "$overrides" "ProcessorBatchSize="
     assert_contains "$overrides" " TigerBeetleCompletionProcessorName=completion-explicit "
     assert_contains "$overrides" " EnableWireGuardGateway=true "
     assert_contains "$overrides" " VpcId=vpc-00000001 "

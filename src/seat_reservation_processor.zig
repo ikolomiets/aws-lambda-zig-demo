@@ -20,7 +20,7 @@ else
     false;
 
 pub const Options = struct {
-    batch_size: u8,
+    batch_size: usize,
     logger: logging.Logger = .{},
     events_table: []const u8,
     completion_queue: []const u8,
@@ -121,7 +121,7 @@ fn uninstall_runtime_adapter() void {
 }
 
 const Runtime = struct {
-    batch_size: u8,
+    batch_size: usize,
     config: aws.Config,
     events: events.Persistence,
     sender: sqs_queue.Sender,
@@ -154,7 +154,7 @@ const Runtime = struct {
             process_init.gpa,
             process_init.io,
             process_init.environ_map,
-            sqs_queue.processor_aws_options(1),
+            sqs_queue.aws_options(1),
         );
         errdefer self.config.deinit();
         try self.init_events(process_init.gpa, process_init.environ_map);
@@ -337,7 +337,6 @@ pub fn handle_batch(
     comptime handle_record_fn: anytype,
 ) ![]const u8 {
     std.debug.assert(options.batch_size > 0);
-    std.debug.assert(options.batch_size <= sqs_queue.batch_size_max);
     var invocation = logging.Context.init(options.logger, batch_component);
     const records = sqs_queue.parse_event(arena, input) catch |err| {
         invocation.finish(.ERROR, "event_parse", "retry", @errorName(err));
@@ -972,6 +971,50 @@ test "submission reports the final SQS outcome after a rejected command is publi
     try std.testing.expectEqual(1, outcome.get("Records").?.integer);
 }
 
+test "fifty seat reservations fit the framed execution delivery" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const body = try seat.parse_value(arena,
+        \\{"command":"reserve_seats","event_id":"00000000-0000-0000-0000-000000000001","class":"a","quantity":1}
+    , messages.body_size_max);
+    const options: Options = .{
+        .events_table = "Events",
+        .account_lookup_queue = "lookup",
+        .native_queue = "native",
+        .batch_size = 8,
+        .completion_queue = "completion",
+    };
+    var reservations: [50][]const u8 = undefined;
+    for (&reservations, 1..) |*reservation, id| {
+        var backend: test_support.Backend = .{
+            .allocator = arena,
+            .event = try test_support.ready_event(arena),
+        };
+        const input = try messages.encode(arena, &.{
+            .operation_id = id,
+            .internal_ulid = test_support.test_internal_ulid + id,
+            .tenant = "tenant-a",
+            .body = body,
+            .context = .null,
+        });
+        const event = try test_support.sqs_event(arena, "reserve", input);
+        _ = try handle_invocation(arena, event, &options, &backend);
+        try std.testing.expectEqual(1, backend.effects.published);
+        try std.testing.expectEqualStrings("native", backend.outputs[0].queue);
+        reservation.* = backend.outputs[0].body;
+    }
+    const delivery = try @import("runtime_test_support").framed_batch_event(arena, &reservations);
+    try std.testing.expect(delivery.len <= 6 * 1024 * 1024);
+    const records = try sqs_queue.parse_event(arena, delivery);
+    try std.testing.expectEqual(50, records.len);
+    for (records, 1..) |*record, id| {
+        const queued = try messages.decode(arena, record.body);
+        try std.testing.expectEqual(id, queued.operation_id);
+        try std.testing.expectEqualStrings("completion", queued.result_queue.?);
+    }
+}
+
 test "reserve submission reuses its native transfer and Context on redelivery" {
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
@@ -1058,17 +1101,17 @@ test "confirmation rejects an Internal ULID that cannot be its posting ID" {
     }
 }
 
-test "seat submission acknowledges a batch at the configured maximum" {
+test "seat submission acknowledges a batch with 21 records" {
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
     const arena = storage.allocator();
     var backend: test_support.Backend = .{ .allocator = arena, .event = try test_support.ready_event(arena) };
-    var records: [sqs_queue.batch_size_max]test_support.SqsRecord = undefined;
+    var records: [21]test_support.SqsRecord = undefined;
     try test_support.batch_records(arena, .submission, &records);
     const input = try test_support.batch_event(arena, &records);
     const response = try handle_invocation(arena, input, &.{
         .events_table = "Events",
-        .batch_size = sqs_queue.batch_size_max,
+        .batch_size = records.len,
         .completion_queue = "completion",
         .account_lookup_queue = "lookup",
         .native_queue = "native",
@@ -1157,12 +1200,12 @@ test "seat batch retries deadline-stopped and deferred records in delivery order
     try std.testing.expectEqual(null, logs[2].sqs_first_received_ms);
 }
 
-test "seat submission defers a delivery beyond the compiled batch limit" {
+test "seat submission defers a delivery beyond the configured batch size" {
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
     const arena = storage.allocator();
     var backend: test_support.Backend = .{ .allocator = arena, .event = try test_support.ready_event(arena) };
-    var records: [sqs_queue.batch_size_max + 3]test_support.SqsRecord = undefined;
+    var records: [23]test_support.SqsRecord = undefined;
     try test_support.batch_records(arena, .submission, &records);
     records[2].body = "invalid deferred envelope";
     var observer = logging.TestObserver.init(arena);
@@ -1658,7 +1701,7 @@ test "runtime integration: fresh connections preserve single-attempt Event creat
 test "runtime integration: seat submission distinguishes stale reuse from idle retirement" {
     if (comptime !runtime_tests_enabled) return error.SkipZigTest;
     const reads = [_]StorageStep{ .warm, .terminal_readback };
-    const processor_limit = sqs_queue.processor_aws_options(1).max_connection_idle_ms;
+    const processor_limit = sqs_queue.aws_options(1).max_connection_idle_ms;
     for ([_]u64{ 59_999, 60_000, 60_001, 195_797 }) |gap| {
         for ([_]?u64{ null, 0, processor_limit }) |limit| {
             const reuse = if (limit) |ms| gap < ms else true;

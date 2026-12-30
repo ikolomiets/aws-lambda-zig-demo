@@ -72,6 +72,19 @@ pub fn sqs_event_with_metadata(
 
 /// Preserve source ordering and stable message IDs for partial-batch assertions.
 pub fn sqs_batch_event(allocator: std.mem.Allocator, bodies: []const []const u8) ![]u8 {
+    return write_batch_event(allocator, bodies, false);
+}
+
+/// Include variable-length SQS metadata when measuring the Lambda invocation payload.
+pub fn framed_batch_event(allocator: std.mem.Allocator, bodies: []const []const u8) ![]u8 {
+    return write_batch_event(allocator, bodies, true);
+}
+
+fn write_batch_event(
+    allocator: std.mem.Allocator,
+    bodies: []const []const u8,
+    include_metadata: bool,
+) ![]u8 {
     var output: std.Io.Writer.Allocating = .init(allocator);
     errdefer output.deinit();
     try output.writer.writeAll("{\"Records\":[");
@@ -82,6 +95,17 @@ pub fn sqs_batch_event(allocator: std.mem.Allocator, bodies: []const []const u8)
             .{ index, index },
         );
         try std.json.Stringify.value(body, .{}, &output.writer);
+        if (include_metadata) {
+            try output.writer.writeAll(
+                \\,"attributes":{"ApproximateReceiveCount":"1","SentTimestamp":"1700000000000",
+                \\"SenderId":"fixture","ApproximateFirstReceiveTimestamp":"1700000000010"},
+                \\"messageAttributes":{"origin":{"stringValue":"1700000000000","dataType":"String",
+                \\"stringListValues":[],"binaryListValues":[]}},"md5OfBody":"0123456789abcdef0123456789abcdef",
+                \\"eventSource":"aws:sqs","eventSourceARN":"arn:aws:sqs:ca-central-1:fixture:execution",
+                \\"awsRegion":"ca-central-1"}
+            );
+            continue;
+        }
         try output.writer.writeAll(
             ",\"attributes\":{},\"messageAttributes\":{}," ++
                 "\"eventSource\":\"aws:sqs\",\"eventSourceARN\":\"arn\"," ++

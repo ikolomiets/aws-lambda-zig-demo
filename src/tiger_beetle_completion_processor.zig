@@ -36,7 +36,7 @@ var runtime_invocation: ?RuntimeInvocation = null;
 
 const RuntimeInvocation = struct {
     persistence: CompletionPersistence,
-    batch_size: u8,
+    batch_size: usize,
 };
 
 pub fn main(init: std.process.Init) void {
@@ -74,7 +74,7 @@ fn handler(ctx: lambda.Context, event: []const u8) ![]const u8 {
 }
 
 const RuntimeResources = struct {
-    batch_size: u8,
+    batch_size: usize,
     config: aws.Config,
     persistence: operation_persistence.Persistence,
 
@@ -84,7 +84,7 @@ const RuntimeResources = struct {
             process_init.gpa,
             process_init.io,
             process_init.environ_map,
-            sqs_queue.processor_aws_options(null),
+            sqs_queue.aws_options(null),
         ) catch return error.AWSConfigurationFailure;
         errdefer resources.config.deinit();
 
@@ -239,11 +239,10 @@ fn handle_invocation_observed(
     event: []const u8,
     persistence: CompletionPersistence,
     clock: Clock,
-    batch_size: u8,
+    batch_size: usize,
     logger: logging.Logger,
 ) ![]const u8 {
     std.debug.assert(batch_size > 0);
-    std.debug.assert(batch_size <= sqs_queue.batch_size_max);
     var trace = logging.Context.init(logger, component);
     trace.record.stage = "event_parse";
     const records = sqs_queue.parse_event(allocator, event) catch |err| {
@@ -434,7 +433,7 @@ fn persistCompletion(
     return .acknowledged;
 }
 
-const test_call_count_max = sqs_queue.batch_size_max;
+const test_call_count_max = 21;
 const test_uuid = "00112233-4455-6677-8899-aabbccddeeff";
 const test_uuid_2 = "ffeeddcc-bbaa-9988-7766-554433221100";
 
@@ -649,13 +648,13 @@ test "completion retries failed writes and defers records beyond its configured 
     }
 }
 
-test "completion persists a batch at the configured maximum" {
+test "completion persists a batch with 21 records" {
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
     const arena = storage.allocator();
     const message = "{\"operation_id\":\"" ++ test_uuid ++ "\",\"tenant\":\"tenant-a\"," ++
         "\"context\":null,\"processor_grants\":null,\"body\":true}";
-    const bodies: [sqs_queue.batch_size_max][]const u8 = @splat(message);
+    const bodies: [21][]const u8 = @splat(message);
     const times: [bodies.len]operation.UnixSeconds = @splat(1);
     var clock = FakeClock.init(&times);
     var store: FakePersistence = .{};
