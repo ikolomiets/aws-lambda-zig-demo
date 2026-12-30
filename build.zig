@@ -195,6 +195,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .root_source_file = b.path("src/sqs_queue.zig"),
         .imports = &.{
+            .{ .name = "processor_message", .module = lambda_processor_message },
             .{ .name = "aws-lambda", .module = lambda_runtime },
             .{ .name = "aws", .module = lambda_aws },
             .{ .name = "sqs", .module = lambda_sqs },
@@ -229,6 +230,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .root_source_file = b.path("src/sqs_queue.zig"),
         .imports = &.{
+            .{ .name = "processor_message", .module = tiger_beetle_processor_message },
             .{ .name = "aws-lambda", .module = tiger_beetle_processor_runtime },
             .{ .name = "aws", .module = tiger_beetle_processor_aws },
             .{ .name = "sqs", .module = tiger_beetle_processor_sqs },
@@ -636,6 +638,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .root_source_file = b.path("src/sqs_queue.zig"),
         .imports = &.{
+            .{ .name = "processor_message", .module = host_processor_message },
             .{ .name = "aws-lambda", .module = test_runtime },
             .{ .name = "aws", .module = host_aws },
             .{ .name = "sqs", .module = host_sqs },

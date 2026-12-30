@@ -12,6 +12,21 @@ pub const Logger = struct {
     metrics: metrics.Sink = .{},
 };
 pub const NativeCount = struct { family: []const u8, code: u32, count: u32 };
+pub const SqsBatch = struct {
+    elapsed_ms: i64 = 0,
+    payload_bytes: usize,
+    requests: u8 = 0,
+    submitted: usize,
+    accepted: usize = 0,
+    failures: []const Failure = &.{},
+
+    pub const Failure = struct {
+        index: usize,
+        code: ?[]const u8,
+        sender_fault: bool,
+    };
+};
+
 pub const Record = struct {
     schema_version: u8 = 1,
     level: Level = .ERROR,
@@ -28,6 +43,7 @@ pub const Record = struct {
     failure_code: ?[]const u8 = null,
     result_type: ?[]const u8 = null,
     http_status: ?u16 = null,
+    sqs_batch: ?SqsBatch = null,
     service_operation: ?[]const u8 = null,
     service_code: ?[]const u8 = null,
     service_http_status: ?u16 = null,
@@ -224,7 +240,7 @@ fn bounded(value: ?[]const u8, limit: usize) ?[]const u8 {
     return bytes[0..@min(bytes.len, limit)];
 }
 
-fn safe_code(value: []const u8) ?[]const u8 {
+pub fn safe_code(value: []const u8) ?[]const u8 {
     if (value.len == 0 or value.len > 128) return null;
     for (value) |byte| {
         if (!std.ascii.isAlphanumeric(byte) and byte != '_') return null;
