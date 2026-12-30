@@ -43,9 +43,9 @@ intake -> TigerBeetleQueue -> tiger-beetle-processor -> TigerBeetleCompletionQue
 A definite creation rejection or missing account produces FAILURE once all requested work is
 determined, including lookups after write rejection. Account rejection skips that Operation's
 transfers; successful earlier writes survive later failure. Native request uncertainty stops further
-native calls and retries unfinished Operations. Completion publication uncertainty retries the
-failed message's source records and later unpublished records; transient DynamoDB uncertainty
-retries the single Completion queue message.
+native calls and retries unfinished Operations. A mixed Completion reply retries failed entries
+and later unpublished work. An uncertain reply retries the whole request and unpublished work.
+A transient DynamoDB error retries the single Completion queue message.
 
 The maintained [TigerBeetle processor design](docs/TIGER_BEETLE_PROCESSOR.md) defines the
 Body schema, replay obligations, complete Results and retry behavior; use it for the current
@@ -562,12 +562,15 @@ across all writers, with every actual native code retained. Lookups run after kn
 
 A native error or malformed reply stops subsequent native calls. Earlier trustworthy facts survive;
 fully determined Operations publish while unfinished Operations retry without a synthetic FAILURE.
-Invalid envelopes acknowledge without Completion. Publication collects terminal Results in received
-order, skips unfinished records and sends individual messages serially. A failed or ambiguous
-send retries its source and the unpublished suffix. Earlier successful sends remain eligible
-for acknowledgement. A full batch admits up to 3,200 commands and needs at most three native
-calls and 50 sends. The processor reuses one 96 KiB Result buffer and one 115,328-byte
-Completion buffer. It stops starting sends when one second remains to report retries.
+Invalid envelopes acknowledge without Completion. The executor skips unfinished records
+and packs consecutive terminal Results for the same queue into synchronous
+`SendMessageBatch` requests. Each message carries one Operation. A valid reply acknowledges
+every successful entry, including successes after a failure. Publication continues only
+after an entirely successful request, even across queue changes.
+A full delivery admits up to 3,200 commands and needs at most three native calls.
+Fifty small outputs for one queue take five requests. Alternating queues take 50.
+The executor reuses 96 KiB of Result scratch and up to 1 MiB of Completion storage.
+It reserves the last second before the Lambda deadline for reporting retries.
 Use 20 for the baseline and rollback. See the
 [Execution rollout](docs/DEPLOY_AWS_LAMBDA_WITH_SAM.md#execution-batch-rollout).
 

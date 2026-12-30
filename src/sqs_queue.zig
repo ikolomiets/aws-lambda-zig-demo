@@ -12,7 +12,7 @@ pub const queue_url_size_max = 2048;
 const message_size_max = 1024 * 1024;
 const receipt_handle_size_max = 64 * 1024;
 const attribute_count_max = 64;
-const attribute_name_size_max = 256;
+pub const attribute_name_size_max = 256;
 const attribute_value_size_max = 256 * 1024;
 const receive_message_count_max: i32 = 1;
 const receive_wait_time_seconds: i32 = 20;
@@ -86,6 +86,8 @@ pub const Batch = struct {
     payload_bytes: usize = 0,
     generation: u64 = 0,
     pending: bool = false,
+    origin_name: [attribute_name_size_max]u8 = undefined,
+    origin_len: usize = 0,
 
     pub const capacity: usize = 10;
     // Ten result records fit comfortably in 64 KiB. Limit the wire bytes before
@@ -165,6 +167,20 @@ pub const Batch = struct {
         const slots_needed: usize = @min(processed, capacity);
         const bytes = @min(message_size_max, slots_needed * envelope_size);
         self.* = .{ .allocator = allocator, .bodies = try allocator.alloc(u8, bytes) };
+    }
+
+    /// A producer uses one timing attribute name across destinations and resets.
+    pub fn set_origin(self: *Batch, name: []const u8) !void {
+        std.debug.assert(self.count == 0);
+        std.debug.assert(!self.pending);
+        if (name.len == 0 or name.len > attribute_name_size_max) return error.InvalidAttribute;
+        @memcpy(self.origin_name[0..name.len], name);
+        self.origin_len = name.len;
+    }
+
+    pub fn origin_key(self: *const Batch) []const u8 {
+        if (self.origin_len == 0) return origin;
+        return self.origin_name[0..self.origin_len];
     }
 
     pub fn deinit(self: *Batch) void {
@@ -294,7 +310,7 @@ pub const Batch = struct {
         var offset: usize = 0;
         for (self.slots[0..self.count], 0..) |*slot, index| {
             const attribute: ?Attribute = if (slot.timestamp_len > 0)
-                .{ .key = origin, .value = slot.timestamp[0..slot.timestamp_len] }
+                .{ .key = self.origin_key(), .value = slot.timestamp[0..slot.timestamp_len] }
             else
                 null;
             request.entries[index] = .{
@@ -323,7 +339,8 @@ pub const Batch = struct {
         allocator: Allocator,
         input_value: *const sqs.SendMessageBatchInput,
     ) !std.ArrayList(u8) {
-        const bytes = 2 * self.body_bytes + 6 * self.url_len + 256 * self.count + 32;
+        const extra = 6 * (self.origin_key().len -| origin.len);
+        const bytes = 2 * self.body_bytes + 6 * self.url_len + (256 + extra) * self.count + 32;
         var buffer = try std.ArrayList(u8).initCapacity(allocator, bytes);
         errdefer buffer.deinit(allocator);
         try aws.json.writeValue(sqs.SendMessageBatchInput, input_value.*, allocator, &buffer);
@@ -336,7 +353,7 @@ pub const Batch = struct {
         try validate_queue_url(candidate.queue_url);
         const sent_ms = candidate.sent_ms;
         const digits = if (sent_ms > 0) std.fmt.count("{d}", .{sent_ms}) else 0;
-        const overhead = if (digits > 0) origin.len + "String".len + digits else 0;
+        const overhead = if (digits > 0) self.origin_key().len + "String".len + digits else 0;
         const limit = @min(message_size_max, candidate.limit);
         if (overhead >= limit or self.bodies.len == 0) return error.MessageTooLarge;
         const standalone = @min(envelope_size, limit - overhead);
@@ -1150,6 +1167,28 @@ test "SDK and conversion allocation errors preserve only OutOfMemory" {
             .{ .attributes = &sdk_attributes },
         ),
     );
+}
+
+test "batch preserves a configured origin key and charges its actual length" {
+    var batch: Batch = undefined;
+    try batch.init(std.testing.allocator, 1);
+    defer batch.deinit();
+    var name = "origin_ms".*;
+    try batch.set_origin(&name);
+    @memset(&name, 'x');
+    const slot = (try batch.reserve(&.{
+        .source = 0,
+        .queue_url = test_queue_url,
+        .sent_ms = 123,
+        .limit = 20,
+    })).reserved;
+    try std.testing.expectEqual(2, slot.buffer.len);
+    @memcpy(slot.buffer, "{}");
+    try std.testing.expectEqual(.added, try slot.commit(2));
+    try std.testing.expectEqual(20, batch.payload_bytes);
+    var request: Batch.Request = undefined;
+    const entry = batch.input(&request).entries[0];
+    try std.testing.expectEqualStrings("origin_ms", entry.message_attributes.?[0].key);
 }
 
 test "batch preserves timing at the exact destination limit" {

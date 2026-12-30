@@ -48,10 +48,13 @@ delivered records in order before body decoding. Records beyond the limit are de
 The partial response combines ordinary retries and deferred records by original SQS
 message ID in delivery order.
 
-Each Operation output occupies one SQS message. TigerBeetle Execution makes at most one
-serial send per processed record. It publishes in source order, skips unfinished work, and stops
-at the first failed or uncertain send. Only successfully published sources acknowledge,
-including when destinations differ. TigerBeetle Completion handles up to its configured
+Each Operation output occupies one SQS message. TigerBeetle Execution and Lookup
+publish determined outputs in source order, skipping unfinished work. Consecutive outputs
+for one destination can share a synchronous request. The stopping point is the request
+boundary across all destinations. Another request starts only after every entry succeeds.
+A valid reply acknowledges each confirmed success, including successes after a failed
+entry. An uncertain reply leaves the entire request retryable. Unpublished work retries
+with the failed or uncertain entries. TigerBeetle Completion handles up to its configured
 batch size and retries transient write failures by SQS message ID.
 
 Both Seat Reservation processors handle up to their configured batch sizes sequentially

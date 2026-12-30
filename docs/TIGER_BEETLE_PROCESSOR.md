@@ -217,8 +217,10 @@ send time. The producer owns eligibility, deadlines and the decision to continue
 `Batch.reserve` checks the URL, count, destination and timing cost before
 offering a writable slice of the unused body buffer. The batch owns the exact
 URL bytes and formats a positive timestamp in its own slot.
-A missing or nonpositive timestamp contributes zero bytes. A positive one adds
-19 bytes for `seat_origin_sent_ms`, six for `String` and the decimal digit count.
+A positive timestamp adds the UTF-8 byte count of the configured
+`ORIGIN_TIMESTAMP_ATTRIBUTE` name (19 for `seat_origin_sent_ms`), six bytes for
+`String` and the decimal digit count. The default name applies to Seat Submission.
+The executor relays the configured name. Missing or invalid timestamps cost zero.
 The entire UTF-8 envelope counts, including JSON escapes. Both the entry and
 the request allow exactly 1,048,576 bytes. A lower destination limit applies
 to each entry. Each reservation also respects the 115,328-byte envelope bound.
@@ -267,11 +269,12 @@ transport, allocation and protocol errors leave every submitted source uncertain
 Before effects the producer reserves the smaller of 1 MiB and 115,328 bytes
 times the processed record count capped at ten. The staging buffer lives off
 the stack and is reused across synchronous calls. Ten fixed slots and one
-2,048-byte URL buffer own the remaining entry data. The SDK JSON wrapper
-has a separate reservation of twice the body bytes plus six times the URL
-bytes, 256 bytes per entry and 32 fixed bytes. This allows 2,112,032 bytes
-at the maximum sizes. Signing, HTTP and response decoding use additional
-storage. For batch calls the sender limits the response body to 64 KiB or the
+2,048-byte URL buffer hold routing and entry data. The batch owns up to 256 bytes
+for the configured timestamp key. The SDK wrapper reserves twice the Body bytes,
+six times the URL bytes, 256 bytes per entry and 32 fixed bytes. For each entry
+allow six additional bytes per key byte beyond the default length. The default
+reservation allows 2,112,032 bytes at maximum sizes. Signing, HTTP and response decoding
+use additional storage. For batch calls the sender limits the response body to 64 KiB or the
 client's configured limit, whichever is smaller. An oversized reply produces
 a protocol error before JSON decoding. The sender copies source positions,
 fault flags and bounded codes before releasing call storage.
@@ -336,11 +339,22 @@ lookup to be found. Any definite creation rejection or missing account gives FAI
 work is determined. Retain found data and surviving earlier effects. Failure does not imply rollback,
 unused transfer IDs or absence of earlier effects. Unfinished work has no terminal Result.
 
-Publish fully determined bodies in received order, skipping unfinished work. Frame each with its
-Operation UUID and send serially to that input's override or the default queue. A successful send
-makes exactly that source eligible for acknowledgement. Stop at the first failed or uncertain send;
-retry its source and every later unpublished source, together with unfinished work. Earlier successful
-sends stay acknowledged. The [completion mapping](DEPLOY_AWS_LAMBDA_WITH_SAM.md#sqs-queue-settings-and-retention)
+Execution and Lookup publish fully determined outputs, including diagnostics, in delivery
+order. They skip unfinished work. Each input selects its own `result_queue` or the configured
+Completion queue. Only consecutive eligible outputs with the same resolved URL share an
+`SQS.SendMessageBatch` request. A, B, A therefore needs three requests. Each entry has its
+own Operation UUID, Internal ULID, tenant, Body and Context, null Processor Grants and no
+outgoing route. The sender owns the validated origin timestamp through the call.
+
+A valid mixed response acknowledges every success by original delivery position. If entries
+3 and 8 fail in the first ten, the executor acknowledges 9 and 10. Both failed entries and
+all later unpublished sources retry. An uncertain response retries the entire request.
+Only complete success allows another request, even for a different destination. A
+framing error leaves a committed prefix eligible for a final flush. Its actual outcomes
+determine the prefix retries. The failed source and unpublished suffix retry. The executor
+makes no immediate retry. SDK retries still apply.
+
+The [completion mapping](DEPLOY_AWS_LAMBDA_WITH_SAM.md#sqs-queue-settings-and-retention)
 delivers one record per invocation. The processor finalizes it with a conditional completion
 write. A transient failure retries that message.
 
@@ -372,12 +386,13 @@ of publication. Native chain rejections are WARN. Admission diagnostics use safe
 `diagnostic_code` values without logging caller fields, aliases or resource IDs.
 The executor does not interpret terminal Results for logging.
 
-The final executor summary is `published` only after a successful SQS send, and
-its `result_type` is always null. Publication establishes delivery to the next
-processor, not terminal Operation success. Unfinished work logs `retry` with a
-native-stage reason; allocation failure logs the admission or scratch stage. A
-failed publication logs its error and stage, while later unpublished sources log
-`BlockedByEarlierPublication`. Successfully published sources remain acknowledged.
+Each processed source has one final summary with null `result_type`. A confirmed
+entry logs `published`. A valid failed entry logs `EntryFailed`, an uncertain request logs
+`UncertainPublication` for every submitted source, and later blocked outputs log
+`BlockedByEarlierPublication`. A deadline stop logs `PublicationDeadline` for the pending
+request. Envelope failures log the encoding error at `publication_encode`. Unfinished work
+retains its native retry reason. Count requests and accepted messages from the shared
+`sqs_batch` diagnostics independently of these summaries.
 Invalid envelopes log `acknowledged_invalid` at ERROR without native execution or
 a Result; allocation failures retry.
 
@@ -408,6 +423,11 @@ namespace with unit `Count` and the dimensions `StackName` and
   It emits immediately before submission, including attempts that fail.
   `CommandFamily` is `create_accounts`, `create_transfers`, or
   `lookup_accounts`. Skipped commands and empty families add no samples.
+
+Outbound request counts and accepted messages come from the sender's `sqs_batch`
+summaries. Seat Completion measures `QueueToResultMs` per confirmed Operation
+write using that message's `seat_origin_sent_ms` attribute. A conditional winner
+read does not emit another finalization sample.
 
 The metrics use the existing Embedded Metric Format log emitter. Emission
 failures leave execution, publication, and acknowledgements unaffected.
@@ -464,12 +484,15 @@ finite client wait timeout or cancellation mechanism is introduced.
 Invocation-owned Completion fields, aliases, commands, outcomes and source dispositions remain alive
 through Result publication and handler response construction. Allocate native input/output and
 correlation storage before effects, bounded by admitted commands and packet capability. Reuse off-stack
-storage, including one 96 KiB Result scratch buffer and one bounded Completion buffer; do not accumulate
-arena allocations per packet/send. Copy validated outcomes before reuse and pair ownership cleanup.
-Do not free, move or reuse borrowed request/input/output memory until the native call returns.
-The synchronous publisher borrows Completion bytes until its send returns. Source dispositions and
-response construction retain their invocation lifetime; response-allocation failure after effects
-can still cause whole-invocation redelivery.
+storage for one 96 KiB Result and the shared batch. Frame directly in the reserved slice.
+Commit the written length before reusing the Result. On writer overflow, release the
+reservation and flush a constraining prefix. Keep the Result intact for one retry after
+a successful flush with time remaining. Cancel other framing errors. A standalone size
+failure stops framing. Copy validated native outcomes before reusing buffered replies.
+Keep native request and response storage stable until the native call returns. The
+synchronous publisher holds all committed bytes through response validation. Source
+dispositions survive response construction. A response allocation failure after
+effects can cause whole-invocation redelivery.
 
 The shared `processor_message` codec scans already encoded Results for nesting depth, then copies
 the Body bytes directly into the envelope with a bounded writer. Consumers parse structured values
@@ -480,27 +503,35 @@ The executor sizes record observations and plan storage for the configured prefi
 and retry flags and failure response storage for the full delivery. At 50 records, 64 commands
 per Operation permit 3,200 commands. Each family fits in one 8,189-event Native Request.
 The mixed maximum makes three requests for 50 accounts, 50 transfers and 3,100 lookups.
-Publication takes up to 50 serial sends. With a Lambda deadline, the executor stops starting
-sends in the last second and reports the unpublished suffix for retry. A send already in
-flight can outlive Lambda termination.
+Fifty small outputs to one queue take five requests. Fifty synthetic 115,328-byte
+envelopes with 19-digit timing take six requests of 9, 9, 9, 9, 9 and 5. Fifty alternating
+queues require 50 requests. The executor checks for more than one second remaining before
+each flush, including a queue change, a size boundary and a final prefix. A request already
+in flight can outlive the handler.
 
 The executor decodes and validates one Processor Message at a time. A reusable arena
 backed by the runtime allocator holds each JSON tree through admission. The invocation
 arena retains typed plans, command or diagnostic aliases, tenant, result route and Context
-through serial publication. Even a rejected Body can contain thousands of objects.
+through batch publication. Even a rejected Body can contain thousands of objects.
 The decoder releases its storage before native execution starts.
 
 The invocation arena holds plans, outcomes and native buffers. At 3,200 commands the three
 arrays of 128-byte accounts, transfers and returned accounts occupy 1,228,800 bytes in total.
 IDs add 51,200 bytes, plus statuses, positions, lookup targets and up to 50 chain ranges.
-The executor reuses 98,304 Result bytes and 115,328 Completion bytes across all records.
+The executor allocates 98,304 Result bytes and a reusable off-stack envelope buffer of
+`min(1,048,576, min(processed, 10) × 115,328)` bytes. One record reserves 115,328 bytes.
 Duplicate validation reuses stack space for 9,830 ID and index pairs across records.
 
-Local handler tests count backing allocations for both arenas, including unused capacity.
-The mixed fixture checks 16 MiB and the full-width lookup fixture checks 24 MiB, including
-50 replies retained by the fake publisher. Each requires fewer than 128 backing allocations.
-A separate 32 MiB budget covers 50 envelopes with 6,800 distinct lookup commands apiece.
-Each produces a command-limit diagnostic after validation. These budgets exclude fixture
+Host fixtures measure backing allocations for both arenas, including spare capacity and
+50 retained envelopes. All three deliveries use five synchronous requests.
+
+| 50-record fixture | Allocated bytes | Allocations | Test budget |
+| --- | ---: | ---: | ---: |
+| Mixed execution | 5,612,858 | 12 | 16 MiB |
+| Full-width lookup | 15,736,998 | 13 | 24 MiB |
+| 6,800 distinct lookups per rejected Body | 19,457,212 | 21 | 32 MiB |
+
+These local measurements depend on the host allocator and exclude fixture
 construction, the live SDK, native client and Lambda runtime. See the
 [Execution rollout](DEPLOY_AWS_LAMBDA_WITH_SAM.md#execution-batch-rollout) for load checks.
 
@@ -518,12 +549,14 @@ for socket-free and runtime tests, preserving source order and message IDs for
 partial-batch assertions. The composed
 test `authenticated pipeline retains Results through diagnostics duplicates and failed sends`
 in [the processor source](../src/tiger_beetle_processor.zig) exercises authenticated
-intake → native execution adapter → Completion → authenticated query, including
-diagnostics, duplicate delivery, and failed or uncertain sends. `FakeExecution`
-supplies native replies and `SerialPublisher` captures sends; this test uses no
-live TigerBeetle or AWS service.
+intake → native execution adapter → Completion → authenticated query. `FakeExecution`
+supplies native replies and `FakePublisher` captures requests and individual envelopes.
+The runtime suite uses the production sender against a loopback peer that reads
+the full batch before dropping the reply. Redelivery exercises conditional writes and
+authenticated queries. Seat tests replay the same native IDs and verify conditional
+winner reads and one timing sample per confirmed write.
 
-Its `test_pipeline_submit`, `test_pipeline_query`, and `test_pipeline_redelivery`
+The pipeline’s `test_pipeline_submit`, `test_pipeline_query`, and `test_pipeline_redelivery`
 helpers call `test_support.submit` in [intake](../src/intake_lambda.zig),
 `test_support.invoke` in [Completion](../src/tiger_beetle_completion_processor.zig),
 and `test_support.query` in [query](../src/query_lambda.zig).

@@ -1324,13 +1324,18 @@ const SeatObservation = struct {
         return self.client.lookupAccounts(input, output);
     }
 
-    pub fn sendCompletion(
+    pub fn send_completions(
         self: *SeatObservation,
         arena: std.mem.Allocator,
-        _: ?[]const u8,
-        body: []const u8,
+        batch: *native.test_support.CompletionBatch,
+        _: native.test_support.Logger,
+        result: *native.test_support.CompletionBatch.Result,
     ) !void {
-        self.output = try arena.dupe(u8, body);
+        try std.testing.expectEqual(1, batch.count);
+        self.output = try arena.dupe(u8, batch.bodies[0..batch.body_bytes]);
+        result.* = .{ .count = 1, .accepted = 1 };
+        result.entries[0] = .{ .source = batch.slots[0].source, .accepted = true };
+        batch.reset();
     }
 };
 

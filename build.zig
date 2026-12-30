@@ -1275,6 +1275,9 @@ pub fn build(b: *std.Build) void {
     });
     seat_submission_mod.addImport("seat_test_support", seat_test_support);
     seat_completion_mod.addImport("seat_test_support", seat_test_support);
+    tiger_beetle_processor_test_mod.addImport("seat_test_support", seat_test_support);
+    tiger_beetle_processor_test_mod.addImport("seat_submission", seat_submission_mod);
+    tiger_beetle_processor_test_mod.addImport("seat_completion", seat_completion_mod);
     for (runtime_test_modules) |source| {
         source.addImport("runtime_test_options", ordinary_test_options_module);
         source.addImport("runtime_test_support", runtime_test_support);

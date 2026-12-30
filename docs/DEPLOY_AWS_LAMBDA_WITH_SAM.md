@@ -583,12 +583,13 @@ eligible transfer creations, and lookups. It retains native statuses and observa
 its outgoing `body`, without a `type`/`payload` wrapper. See the maintained
 [processor contract](TIGER_BEETLE_PROCESSOR.md) for replay and admission rules.
 
-Each fully determined output is one SQS message. The input route overrides `COMPLETION_QUEUE_URL`;
-TigerBeetle chooses no outgoing route. Sends are serial; the first failed or ambiguous send stops
-publication and retries its source and every unpublished source. Successful earlier sends stay
-acknowledged. A full invocation can send up to 50 individual results. The executor
-reserves the final second of the Lambda deadline for reporting retries. A send
-already in flight can still consume that margin.
+Each fully determined output occupies one SQS message. The input Result Queue overrides
+`COMPLETION_QUEUE_URL`. The executor omits the outgoing route. It groups consecutive
+outputs to one queue into synchronous requests of up to ten messages and 1 MiB.
+Each confirmed success acknowledges its source. A mixed reply retries the failed entries,
+and an uncertain reply retries every entry in that request. Either condition stops later
+requests across destinations. The executor retries unpublished work and stops starting
+requests when one second remains. An in-flight request can consume that margin.
 
 TigerBeetleCompletionProcessor uses a batch size of one, with zero batching delay and
 `ReportBatchItemFailures`. Its mapping sets `ScalingConfig.MaximumConcurrency`
@@ -617,9 +618,8 @@ Per-message routing uses the executor's existing send grants on
 `TigerBeetleCompletionQueue` and `SeatReservationCompletionQueue`. Adding an
 internal processor destination requires an explicit send grant and appropriate
 queue policy. An unauthorized override fails publication and follows normal retries.
-No arbitrary queue access or chain orchestration is introduced. Individual publication increases
-SQS send requests and final Lambda invocations to one per operation; measure the added cost/latency
-before changing invocation timeouts or queue visibility settings.
+Each entry still feeds a separate Completion invocation. Count logical outbound requests
+and accepted entries independently when comparing cost and latency.
 
 `OPERATIONS_TABLE_NAME` contains the CloudFormation-generated physical table
 name. Intake, query, and the Completion processor initialize the Operation persistence
@@ -648,9 +648,10 @@ and returned by intake as a sanitized HTTP 500. A query DynamoDB request or
 service failure returns a sanitized HTTP 503, while a malformed stored item or
 unexpected failure returns HTTP 500. A missing queue, insufficient
 `SendMessage` permission, or another SQS send failure is returned as a
-sanitized HTTP 503. TigerBeetle processor discovers a missing Completion queue, insufficient
-`SendMessage` permission, or another Completion queue send failure while
-publishing an individual message and retries its source and all later unpublished records.
+sanitized HTTP 503. The executor uses `SendMessageBatch` under the destination's
+`sqs:SendMessage` permission. A missing queue, denied request or lost response keeps
+the entire affected request and the unpublished suffix retryable. Confirmed successes
+in earlier requests or a valid mixed reply stay acknowledged.
 Completion discovers a missing table, insufficient `UpdateItem` permission,
 or another DynamoDB service failure while processing an entry and retries the
 single Completion message.
@@ -2000,8 +2001,8 @@ Use two deployments for an existing stack serving traffic.
 2. **Raise Execution to 50.** Restore both literals to 50 and run
    [`./deploy.sh --sam`](#sam-template-updates) to reuse the verified packages.
    Verify `SQS_BATCH_SIZE=50`, Execution at 50/1 s, Lookup at 10/0 s, both
-   concurrency caps at two and partial failure reporting enabled. Check serial
-   publication of up to 50 results and
+   concurrency caps at two and partial failure reporting enabled. Verify five outbound
+   calls for 50 small outputs to one queue. Confirm per-entry retry IDs and check
    [processor scratch usage](TIGER_BEETLE_PROCESSOR.md#interfaces-and-memory-ownership).
 
 Use a test stack and a fresh Event with 5,000 seats for each authorized load run.
@@ -2015,10 +2016,11 @@ with `./deploy.sh --sam` and verifying both values after each update.
    200,000-attempt ceiling. Compare low traffic, seconds 60–135 under load and
    whole-run outcomes separately. Group records by request ID and command because
    `SqsBatchMessages` includes Lookup. Count a message once per request and flag IDs
-   seen in multiple requests. Match Completion sends by Operation UUID. Measure queue wait
-   from SQS send to first receive and dispatch delay from send to Lambda `START`.
-   Compare actual batch fill, queue delay,
-   serial send time, Lambda duration and maximum memory, duplicate IDs, partial retries,
+   seen in multiple requests. Match Completion outcomes by Operation UUID. Sum
+   `sqs_batch.requests` and `sqs_batch.accepted` separately and compare calls per
+   accepted message. Measure queue wait from SQS send to first receive and dispatch
+   delay from send to Lambda `START`. Compare actual batch fill, queue delay,
+   batch SDK time, Lambda duration and maximum memory, duplicate IDs, partial retries,
    dead letters and downstream queue growth.
 2. At comparable arrival rates, require a median of at least 98 publications/s over
    seconds 60–135, a median peak visible backlog under 300 and a median whole-run
@@ -4004,9 +4006,10 @@ HTTP 503. A malformed stored item returns a sanitized HTTP 500.
 The TigerBeetle processor requires `COMPLETION_QUEUE_URL`,
 `TIGERBEETLE_CLUSTER_ID`, and `TIGERBEETLE_ADDRESSES`. Missing or invalid
 settings exit during TigerBeetle processor INIT. A syntactically valid but nonexistent
-Completion queue, missing `SendMessage` permission, or SQS service failure is
-discovered when TigerBeetle processor publishes its individual result message. TigerBeetle processor logs that
-failure and retries that source and every later unpublished source.
+Completion queue, missing `SendMessage` permission or SQS service failure surfaces
+during batch publication. Check the `SQS.SendMessageBatch` summary for accepted
+entries, failure codes and sender faults. An uncertain response retries the whole
+request. Failed entries and uncertain requests also stop later publication.
 
 The Completion processor requires only `OPERATIONS_TABLE_NAME`. A missing or
 invalid table-name setting exits during Completion processor INIT. A nonexistent table,

@@ -274,14 +274,16 @@ buffers after results are copied. A request error or malformed reply stops subse
 earlier facts survive and fully determined Operations remain publishable. An invocation
 of up to 50 records admits at most 3,200 commands. Even if one family occupies all
 50 × 64 slots, it fits in a single 8,189-event request. The executor needs at most
-three native calls and 50 serial Completion sends. The account, transfer and lookup
-reply buffers scale with admitted commands. The 96 KiB Result buffer and 115,328-byte
-Completion buffer are reused across sends.
+three native calls. The account, transfer and lookup reply buffers scale with admitted
+commands. The processor allocates 96 KiB for one Result and up to 1 MiB for staged
+Completion envelopes before native effects. It commits each framed message before
+reusing Result scratch and reuses staging after each synchronous SQS batch call.
 
 After execution finishes or stops, publication skips unfinished Operations and sends terminal
-Results in received order. Each successful serial send clears the retry for its source
-record. The first failed or ambiguous send stops publication and leaves that message and
-later work retryable.
+Results in received order. Fifty small messages for one destination take five requests.
+Alternating destinations take 50. Each confirmed success clears its own source's retry.
+A failed entry or uncertain request stops further requests across all queues. The retry
+list includes failed entries, every source in an uncertain request and all unpublished work.
 Redelivery rebuilds from the unchanged Body, with original chains, IDs, timeout intervals and
 inheritance sentinels. It retains no observation or native progress journal. Fresh observations
 and rejection reasons may differ; the first conditional Completion persistence wins. Unresolved
