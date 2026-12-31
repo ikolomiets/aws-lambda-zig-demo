@@ -96,6 +96,7 @@ pub const EffectCounts = struct {
     event_queries: usize = 0,
     operation_reads: usize = 0,
     generated: usize = 0,
+    batch_requests: usize = 0,
     send_attempts: usize = 0,
     published: usize = 0,
     update_attempts: usize = 0,
@@ -137,6 +138,13 @@ pub const Backend = struct {
     fail_next_send: ?anyerror = null,
     fail_next_update: ?anyerror = null,
     send_failures: u32 = 0,
+    message_attempts: usize = 0,
+    uncertain_batches: u32 = 0,
+    malformed_batches: u32 = 0,
+    batches_at_query: usize = 0,
+    batches_at_last_read: usize = 0,
+    batch_sizes: [capacity]usize = undefined,
+    origins: [capacity]?i64 = undefined,
     batch_updates: ?struct {
         failures: u32 = 0,
         lost_responses: u32 = 0,
@@ -180,6 +188,7 @@ pub const Backend = struct {
         };
         const expected = try events.read_request(arena, "Events", &key);
         try std.testing.expectEqualDeep(expected.key, request.key);
+        self.batches_at_last_read = self.effects.batch_requests;
         self.effects.event_reads += 1;
         if (self.read_error) |err| return err;
         if (key.event_id != self.event.event_id) return null;
@@ -208,6 +217,7 @@ pub const Backend = struct {
         try std.testing.expectEqualStrings(self.query_tenant, request.expression_attribute_values.?[0].value.s.?);
         try std.testing.expect(request.consistent_read.? and request.scan_index_forward.?);
         try std.testing.expectEqual(seat.events_count_max, request.limit.?);
+        self.batches_at_query = self.effects.batch_requests;
         const index = self.effects.event_queries;
         self.effects.event_queries += 1;
         const page = if (self.query_pages.len > 0) self.query_pages[index] else QueryPage{};
@@ -233,10 +243,49 @@ pub const Backend = struct {
         return .{ .items = items, .last_evaluated_key = next_key };
     }
 
+    pub fn send_batch(self: *Backend, batch: anytype, _: logging.Logger, result: anytype) void {
+        defer batch.reset();
+        const request = self.effects.batch_requests;
+        std.debug.assert(request < self.batch_sizes.len);
+        self.batch_sizes[request] = batch.count;
+        self.effects.batch_requests += 1;
+        const mask = @as(u32, 1) << @intCast(request);
+        result.* = .{ .count = batch.count };
+        var offset: usize = 0;
+        for (batch.slots[0..batch.count], 0..) |slot, index| {
+            const body = batch.bodies[offset..][0..slot.size];
+            offset += slot.size;
+            const entry = &result.entries[index];
+            entry.* = .{ .source = slot.source };
+            self.publish(batch.url[0..batch.url_len], body) catch |err| {
+                if (err == error.OutOfMemory) result.uncertainty = .allocation;
+                continue;
+            };
+            self.origins[self.effects.published - 1] = if (slot.timestamp_len > 0)
+                std.fmt.parseInt(i64, slot.timestamp[0..slot.timestamp_len], 10) catch unreachable
+            else
+                null;
+            entry.accepted = true;
+            result.accepted += 1;
+        }
+        if (self.uncertain_batches & mask != 0) result.uncertainty = .transport;
+        if (self.malformed_batches & mask != 0) result.uncertainty = .protocol;
+        // Messages may have reached SQS even though the sender can confirm none.
+        if (result.uncertainty != null) {
+            result.accepted = 0;
+            for (result.entries[0..result.count]) |*entry| entry.accepted = false;
+        }
+    }
+
     pub fn send(self: *Backend, _: Allocator, queue: []const u8, body: []const u8) !void {
-        std.debug.assert(self.effects.send_attempts < capacity);
-        const attempt = @as(u32, 1) << @intCast(self.effects.send_attempts);
         self.effects.send_attempts += 1;
+        try self.publish(queue, body);
+    }
+
+    fn publish(self: *Backend, queue: []const u8, body: []const u8) !void {
+        std.debug.assert(self.message_attempts < capacity);
+        const attempt = @as(u32, 1) << @intCast(self.message_attempts);
+        self.message_attempts += 1;
         if (self.send_failures & attempt != 0) return error.SendFailed;
         if (self.fail_next_send) |err| {
             self.fail_next_send = null;

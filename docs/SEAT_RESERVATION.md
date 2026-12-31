@@ -125,6 +125,11 @@ There is one final summary per request or SQS message. Submission emits
 `dispatched` after native publication or successful Event details publication and
 `rejected` after local-failure publication. Event details publication uses stage
 `local_success_publish` and Result type `SUCCESS`.
+For local publication, Submission waits for a confirmed entry before reporting
+either outcome. A failed entry in a valid response gets `retry` with `EntryFailed`.
+An uncertain response gives each submitted source `retry` with `UncertainPublication`.
+A deadline stop uses `batch_deadline` and `BatchDeadline`. The record summary retains
+the original SQS and Operation IDs even when a later record triggers the send.
 An already terminal creation Event uses `dispatched` at stage `event_terminal`
 with reason `EventAlreadyTerminal`, without sending more native work. Otherwise,
 `retry` identifies the failed stage and safe internal error name. Local rejection
@@ -151,6 +156,9 @@ Seat Submission identifies the SDK call in `service_operation` and its purpose i
 
 The shared SQS sender labels individual publishes with `SQS.SendMessage` and reports
 `SQS.SendMessageBatch` once per [batch call](TIGER_BEETLE_PROCESSOR.md#shared-sqs-batch-transport).
+The batch record summarizes the call across Operations. It omits individual message
+IDs, message bodies and the queue URL.
+
 Seat Completion labels its Event and winner reads with `DynamoDB.GetItem`, conditional writes with
 `DynamoDB.UpdateItem`, and creation writes and readbacks with
 `DynamoDB.TransactWriteItems` and `DynamoDB.TransactGetItems`.
@@ -208,10 +216,15 @@ as `winner_observed` in the shared processing metrics.
 Seat Submission formats a positive SQS `SentTimestamp` from the runtime's `sent_ms`
 as decimal text in the `seat_origin_sent_ms` String attribute on local completions
 and native work. Missing, zero and negative values omit the attribute.
+Each local entry carries its own timestamp. Count outbound batch requests with
+`sqs_batch.requests` and confirmed messages with `sqs_batch.accepted`. A mixed
+response can confirm several messages in one call. An uncertain response confirms
+zero. TigerBeetle Execution reports its own inbound record count as `SqsBatchMessages`.
 TigerBeetle Execution relays valid timing text on native completions.
 When Seat Completion observes a successful new write, it measures milliseconds
-from that delivery's first enqueue. Missing, malformed or future custom origin
-values increment the missing-timing count. Only String attributes, including
+from that delivery's first enqueue. Each new Result with a valid origin supplies one
+`QueueToResultMs` observation, even if several entries shared a publication call.
+Missing, malformed or future custom origin values increment the missing-timing count. Only String attributes, including
 custom String types, supply timing. Processing and acknowledgment proceed
 independently of metric delivery. See the [dashboard and triage guide](DEPLOY_AWS_LAMBDA_WITH_SAM.md#monitor-operations).
 
@@ -310,9 +323,24 @@ its own scratch space, diagnostics, metrics and origin timestamp. The invocation
 reuses AWS clients and the warm ready-Event cache. With one second or less remaining
 before the Lambda deadline, the processor stops starting records to leave time for its response.
 
-Submission acknowledges after successful publication, including publication of a
-business rejection. Completion acknowledges after durable finalization or
-validated winner readback. A lost send response can produce duplicate completions.
+Submission groups local `get_event` and `get_events` successes and business rejections
+for Seat Completion. Each entry keeps the original command as Context. Rejections
+carry only the failure code in the Body. Submission flushes at ten entries, before
+exceeding the byte budget and at delivery end, even for one remaining entry.
+It also flushes before the first Query of a paginated listing and before admitted
+native dispatch, including the initial creation read. Native work uses individual
+`SendMessage` calls to Execution or Lookup.
+
+Submission checks the one-second margin before every flush and before resuming work.
+It acknowledges exactly the confirmed successes in a valid response. Failed entries,
+including sender faults, retry. A missing, malformed or lost response leaves every
+entry in that request eligible for redelivery. While time permits, Submission continues
+with independent work after either kind of failure. When the margin expires, pending
+entries and unstarted records retry alongside ordinary failures. Earlier confirmed
+entries retain their acknowledgements. The next delivery can repeat a send whose
+response was lost.
+
+Completion acknowledges after durable finalization or validated winner readback.
 A lost write response can resolve through readback. Authenticated query exposes
 the code-only `FAILURE` Result only to the owning tenant. An earlier query can
 still observe `SUBMITTED`.

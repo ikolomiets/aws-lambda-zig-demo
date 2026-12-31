@@ -235,7 +235,43 @@ pub fn handle_invocation(
     options: *const Options,
     backend: anytype,
 ) ![]const u8 {
-    return submission.handle_batch(arena, input, component, options, backend, handle_record);
+    return submission.handle_batch(arena, input, component, options, backend, complete_records);
+}
+
+fn complete_records(
+    arena: Allocator,
+    records: []const lambda.sqs.Message,
+    failures: [][]const u8,
+    options: *const Options,
+    backend: anytype,
+) !usize {
+    var failure_count: usize = 0;
+    var deadline_reached = false;
+    for (records) |*record| {
+        if (!deadline_reached) {
+            if (options.deadline) |deadline| deadline_reached = deadline.reached();
+        }
+        var scratch = std.heap.ArenaAllocator.init(options.scratch_allocator orelse arena);
+        defer scratch.deinit();
+        var trace = logging.Context.init(options.logger, component);
+        sqs_queue.set_log_metadata(&trace, record);
+        const result: anyerror!void = if (deadline_reached) error.BatchDeadline else handle_record(
+            scratch.allocator(),
+            record,
+            options,
+            &trace,
+            backend,
+        );
+        result catch |err| {
+            if (deadline_reached) trace.record.stage = "batch_deadline";
+            trace.finish(.ERROR, trace.record.stage, "retry", @errorName(err));
+            failures[failure_count] = record.id;
+            failure_count += 1;
+        };
+        trace.emit();
+        trace.emit_record_outcome();
+    }
+    return failure_count;
 }
 
 fn handle_record(
@@ -816,7 +852,7 @@ test "confirmation schema rejects unknown fields before metadata reads or native
     try std.testing.expectEqualStrings("completion", backend.outputs[0].queue);
     try std.testing.expect(dispatched.processor_grants == .null);
     try std.testing.expectEqual(seat.FailureCode.invalid_request, try seat.local_failure(&dispatched.body));
-    try backend.expect_effects(.{ .send_attempts = 1, .published = 1 });
+    try backend.expect_effects(.{ .batch_requests = 1, .published = 1 });
 }
 
 const get_event_id = "00000000-0000-0000-0000-000000000002";
@@ -853,6 +889,94 @@ fn submit_test_get_event(
     );
 }
 
+test "local batch replay preserves the first Result and records each original queue latency once" {
+    for ([_]bool{ false, true }) |lose_response| {
+        var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer storage.deinit();
+        const arena = storage.allocator();
+        var backend: test_support.Backend = .{
+            .allocator = arena,
+            .event = try test_support.ready_event(arena),
+            .uncertain_batches = @intFromBool(!lose_response),
+            .batch_updates = .{},
+        };
+        backend.event.event_id = 2;
+        backend.event.state = .creating;
+        var records: [2]test_support.SqsRecord = undefined;
+        try test_support.batch_records(arena, .submission, &records);
+        records[0].body = try test_support.submission_message(arena, 1, get_event_body);
+        records[1].body = try test_support.submission_message(arena, 2, "{}");
+        records[0].attributes.SentTimestamp = "1700000000000";
+        records[1].attributes.SentTimestamp = "1700000001234";
+        const request = try test_support.batch_event(arena, &records);
+        var options = get_event_submission_options;
+        var failing = std.testing.FailingAllocator.init(
+            std.testing.allocator,
+            .{ .fail_index = 0 },
+        );
+        if (lose_response) options.response_allocator = failing.allocator();
+        const first = submission.handle_invocation(arena, request, &options, &backend);
+        if (lose_response) {
+            try std.testing.expectError(error.WriteFailed, first);
+        } else {
+            try test_support.expect_failures(arena, try first, &records);
+        }
+        var metrics: logging.metrics.TestObserver = .{ .arena = arena };
+        var completion = get_event_completion_options;
+        completion.logger.metrics = metrics.sink();
+        for (0..2) |delivery| {
+            if (delivery == 1) {
+                backend.event.state = .ready;
+                try std.testing.expectEqualStrings(seat_ack, try submission.handle_invocation(
+                    arena,
+                    request,
+                    &get_event_submission_options,
+                    &backend,
+                ));
+            }
+            for (&records, delivery * 2..) |*record, index| {
+                record.body = backend.outputs[index].body;
+                record.messageAttributes.seat_origin_sent_ms = .{
+                    .stringValue = try std.fmt.allocPrint(
+                        arena,
+                        "{d}",
+                        .{backend.origins[index].?},
+                    ),
+                };
+            }
+            const input = try test_support.batch_event(arena, &records);
+            const response = try handle_invocation(arena, input, &completion, &backend);
+            try std.testing.expectEqualStrings(seat_ack, response);
+        }
+        try expect_local_winners(&backend, &metrics);
+    }
+}
+
+fn expect_local_winners(
+    backend: *const test_support.Backend,
+    metrics: *const logging.metrics.TestObserver,
+) !void {
+    try std.testing.expectEqual(2, backend.effects.batch_requests);
+    try std.testing.expectEqual(4, backend.effects.published);
+    try std.testing.expectEqual(2, backend.effects.completed);
+    try std.testing.expectEqual(2, backend.effects.operation_reads);
+    try std.testing.expect(
+        std.mem.containsAtLeast(u8, backend.writes[0].result, 1, "\"state\":\"creating\""),
+    );
+    try std.testing.expect(
+        std.mem.containsAtLeast(u8, backend.outputs[2].body, 1, "\"state\":\"ready\""),
+    );
+    try std.testing.expectEqual(6, metrics.records.items.len);
+    for ([_]i64{ 1700000000000, 1700000001234 }, 0..) |sent, index| {
+        const observation = metrics.records.items[index * 2];
+        const now = observation.get("_aws").?.object.get("Timestamp").?.integer;
+        try std.testing.expectEqual(now - sent, observation.get("QueueToResultMs").?.integer);
+        const replay = metrics.records.items[4 + index];
+        try std.testing.expectEqualStrings("winner_observed", replay.get("Outcome").?.string);
+        try std.testing.expect(!replay.contains("QueueToResultMs"));
+    }
+}
+
 test "get_events completes an empty tenant list" {
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
@@ -881,7 +1005,7 @@ test "get_events completes an empty tenant list" {
     );
     try backend.expect_effects(.{
         .event_queries = 1,
-        .send_attempts = 1,
+        .batch_requests = 1,
         .published = 1,
         .update_attempts = 1,
         .completed = 1,
@@ -942,7 +1066,7 @@ test "get_events selects 100 by descending ledger and UUID across DynamoDB pages
     }
     try backend.expect_effects(.{
         .event_queries = 2,
-        .send_attempts = 1,
+        .batch_requests = 1,
         .published = 1,
         .update_attempts = 1,
         .completed = 1,
@@ -1018,7 +1142,7 @@ test "get_events retries incomplete queries and sends and preserves the first sa
     try std.testing.expectEqualStrings("SUCCESS", observer.records.items[0].result_type.?);
     try backend.expect_effects(.{
         .event_queries = 5,
-        .send_attempts = 3,
+        .batch_requests = 3,
         .published = 2,
         .update_attempts = 2,
         .completed = 1,
@@ -1060,7 +1184,7 @@ test "get_events rejects filters and Event-scoped grants before querying" {
         const output = try messages.decode(arena, backend.outputs[index].body);
         try std.testing.expectEqual(.invalid_request, try seat.local_failure(&output.body));
     }
-    try backend.expect_effects(.{ .send_attempts = 3, .published = 3 });
+    try backend.expect_effects(.{ .batch_requests = 3, .published = 3 });
 }
 
 test "get_events discards a foreign query row and a cursor that fails to advance" {
@@ -1166,7 +1290,7 @@ test "get_event returns only public metadata for every owned Event state" {
         try std.testing.expectEqualStrings(expected, backend.writes[0].result);
         try backend.expect_effects(.{
             .event_reads = 1,
-            .send_attempts = 1,
+            .batch_requests = 1,
             .published = 1,
             .update_attempts = 1,
             .completed = 1,
@@ -1197,7 +1321,7 @@ test "get_event distinguishes neither a foreign cached Event nor a missing Event
         &options,
         &backend,
     ));
-    try backend.expect_effects(.{ .send_attempts = 1, .published = 1 });
+    try backend.expect_effects(.{ .batch_requests = 1, .published = 1 });
     backend.event_read_key = .{ .tenant = "tenant-b", .event_id = 2 };
     try std.testing.expectEqualStrings(seat_ack, try submit_test_get_event(
         arena,
@@ -1224,7 +1348,7 @@ test "get_event distinguishes neither a foreign cached Event nor a missing Event
         try std.testing.expectEqualStrings("tenant-b", completion.tenant);
         try std.testing.expectEqual(.event_unavailable, try seat.local_failure(&completion.body));
     }
-    try backend.expect_effects(.{ .event_reads = 2, .send_attempts = 3, .published = 3 });
+    try backend.expect_effects(.{ .event_reads = 2, .batch_requests = 3, .published = 3 });
 }
 
 test "invalid get_event fields are rejected before Event lookup" {
@@ -1254,7 +1378,7 @@ test "invalid get_event fields are rejected before Event lookup" {
         const rejection = try messages.decode(arena, output.body);
         try std.testing.expectEqual(.invalid_request, try seat.local_failure(&rejection.body));
     }
-    try backend.expect_effects(.{ .send_attempts = bodies.len, .published = bodies.len });
+    try backend.expect_effects(.{ .batch_requests = bodies.len, .published = bodies.len });
 }
 
 test "get_event completion rejects malformed metadata and mismatched Context" {
@@ -1379,7 +1503,7 @@ test "get_event retries effects and preserves a creating Result after readiness 
     try std.testing.expectEqualStrings("winner_observed", observer.records.items[0].outcome);
     try backend.expect_effects(.{
         .event_reads = 4,
-        .send_attempts = 3,
+        .batch_requests = 3,
         .published = 2,
         .update_attempts = 3,
         .completed = 1,
@@ -1549,7 +1673,8 @@ test "seat submission enforces Processor Grants before tenant-scoped Event looku
         try std.testing.expectEqualStrings("{\"batchItemFailures\":[]}", response);
         try backend.expect_effects(.{
             .event_reads = case.event_reads,
-            .send_attempts = 1,
+            .batch_requests = @intFromBool(case.native_command == null),
+            .send_attempts = @intFromBool(case.native_command != null),
             .published = 1,
         });
         const output = backend.outputs[0];
@@ -1794,7 +1919,7 @@ test "confirmation schema errors log safe reasons and public codes only after pu
             try std.testing.expect(record.reason != null);
             try std.testing.expectEqualStrings("rejection_publish", record.stage);
             try backend.expect_effects(.{
-                .send_attempts = 1,
+                .batch_requests = 1,
                 .published = @intFromBool(!fail_send),
             });
         }

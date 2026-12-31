@@ -24,6 +24,8 @@ pub const Options = struct {
     logger: logging.Logger = .{},
     events_table: []const u8,
     completion_queue: []const u8,
+    // The shared sender also enforces the SQS ceiling and counts the timing attribute.
+    completion_message_limit: usize = std.math.maxInt(usize),
     account_lookup_queue: []const u8,
     native_queue: []const u8 = "",
     response_allocator: ?Allocator = null,
@@ -37,7 +39,7 @@ pub const BatchDeadline = struct {
     io: std.Io,
     timestamp_ms: u64,
 
-    fn reached(self: BatchDeadline) bool {
+    pub fn reached(self: BatchDeadline) bool {
         if (self.timestamp_ms == 0) return false;
         const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
         const response_margin_ms = 1000;
@@ -275,6 +277,15 @@ const RuntimeEffects = struct {
             return self.request_failed(&call, err, &diagnostic);
     }
 
+    fn send_batch(
+        self: *RuntimeEffects,
+        batch: *Batch,
+        logger: logging.Logger,
+        result: *Batch.Result,
+    ) void {
+        self.resources.sender.send_batch(batch, logger, result);
+    }
+
     pub fn send(self: *RuntimeEffects, arena: Allocator, queue: []const u8, body: []const u8) !void {
         return self.resources.sender.send_observed_with_attribute(arena, queue, body, self.origin, self.trace);
     }
@@ -325,7 +336,7 @@ pub fn handle_invocation(
     options: *const Options,
     backend: anytype,
 ) ![]const u8 {
-    return handle_batch(arena, input, component, options, backend, handle_record);
+    return handle_batch(arena, input, component, options, backend, submit_records);
 }
 
 pub fn handle_batch(
@@ -334,7 +345,7 @@ pub fn handle_batch(
     batch_component: []const u8,
     options: anytype,
     backend: anytype,
-    comptime handle_record_fn: anytype,
+    comptime process_records_fn: anytype,
 ) ![]const u8 {
     std.debug.assert(options.batch_size > 0);
     var invocation = logging.Context.init(options.logger, batch_component);
@@ -346,29 +357,13 @@ pub fn handle_batch(
     const record_count = @min(records.len, options.batch_size);
     const failures = try arena.alloc([]const u8, records.len);
     defer arena.free(failures);
-    var failure_count: usize = 0;
-    var deadline_reached = false;
-    for (records[0..record_count]) |*record| {
-        if (!deadline_reached) {
-            if (options.deadline) |deadline| deadline_reached = deadline.reached();
-        }
-        var scratch = std.heap.ArenaAllocator.init(options.scratch_allocator orelse arena);
-        defer scratch.deinit();
-        var trace = logging.Context.init(options.logger, batch_component);
-        sqs_queue.set_log_metadata(&trace, record);
-        const result: anyerror!void = if (deadline_reached) retry: {
-            trace.record.stage = "batch_deadline";
-            break :retry error.BatchDeadline;
-        } else handle_record_fn(scratch.allocator(), record, options, &trace, backend);
-        result catch |err| {
-            trace.finish(.ERROR, trace.record.stage, "retry", @errorName(err));
-            std.debug.assert(failure_count < failures.len);
-            failures[failure_count] = record.id;
-            failure_count += 1;
-        };
-        trace.emit();
-        trace.emit_record_outcome();
-    }
+    var failure_count = try process_records_fn(
+        arena,
+        records[0..record_count],
+        failures,
+        options,
+        backend,
+    );
     std.debug.assert(failure_count <= record_count);
     for (records[record_count..]) |*record| {
         failures[failure_count] = record.id;
@@ -385,15 +380,177 @@ pub fn handle_batch(
     };
 }
 
+fn submit_records(
+    arena: Allocator,
+    records: []const lambda.sqs.Message,
+    failures: [][]const u8,
+    options: *const Options,
+    backend: anytype,
+) !usize {
+    const retries = try arena.alloc(bool, records.len);
+    defer arena.free(retries);
+    @memset(retries, false);
+    var local: LocalCompletions = .{ .batch = undefined, .options = options, .retries = retries };
+    try local.batch.init(arena, records.len);
+    defer local.batch.deinit();
+    try local.batch.set_origin(seat_metrics.origin_attribute);
+    local.process(arena, records, backend);
+
+    var count: usize = 0;
+    for (records, retries) |*record, retry| {
+        if (!retry) continue;
+        failures[count] = record.id;
+        count += 1;
+    }
+    return count;
+}
+
+const Batch = sqs_queue.Batch;
+
+const LocalCompletions = struct {
+    batch: Batch,
+    options: *const Options,
+    // UUID slices refer to their own Context. One extra stable slot lets the
+    // current record outlive a prefix flush without moving any pending trace.
+    traces: [Batch.capacity + 1]logging.Context = undefined,
+    pending: [Batch.capacity]*logging.Context = undefined,
+    cursor: usize = 0,
+    retries: []bool,
+    index: usize = 0,
+    stopped: bool = false,
+    enqueued: bool = false,
+
+    fn process(
+        self: *LocalCompletions,
+        arena: Allocator,
+        records: []const lambda.sqs.Message,
+        backend: anytype,
+    ) void {
+        const options = self.options;
+        for (records, 0..) |*record, index| {
+            self.index = index;
+            self.enqueued = false;
+            var scratch = std.heap.ArenaAllocator.init(options.scratch_allocator orelse arena);
+            defer scratch.deinit();
+            const trace = &self.traces[self.cursor];
+            trace.* = logging.Context.init(options.logger, component);
+            sqs_queue.set_log_metadata(trace, record);
+            handle_record(scratch.allocator(), record, options, trace, backend, self) catch |err| {
+                if (err == error.BatchDeadline) {
+                    self.stopped = true;
+                    trace.record.stage = "batch_deadline";
+                }
+                trace.finish(.ERROR, trace.record.stage, "retry", @errorName(err));
+                self.retries[index] = true;
+            };
+            if (!self.enqueued) {
+                trace.emit();
+                trace.emit_record_outcome();
+            }
+        }
+        self.flush(backend);
+    }
+
+    fn check_time(self: *LocalCompletions) !void {
+        if (!self.stopped) {
+            if (self.options.deadline) |deadline| self.stopped = deadline.reached();
+        }
+        if (self.stopped) return error.BatchDeadline;
+    }
+
+    fn flush(self: *LocalCompletions, backend: anytype) void {
+        const batch = &self.batch;
+        if (batch.count == 0) return;
+        self.check_time() catch {
+            for (self.pending[0..batch.count]) |trace| {
+                trace.finish(.ERROR, "batch_deadline", "retry", "BatchDeadline");
+                trace.emit();
+                trace.emit_record_outcome();
+            }
+            batch.reset();
+            return;
+        };
+        var result: Batch.Result = undefined;
+        const submitted = batch.count;
+        const sender = if (comptime @TypeOf(backend) == *Runtime) &backend.sender else backend;
+        sender.send_batch(batch, self.options.logger, &result);
+        std.debug.assert(batch.count == 0);
+        std.debug.assert(result.count == submitted);
+        for (result.entries[0..result.count], self.pending[0..result.count]) |*entry, trace| {
+            if (result.uncertainty != null) {
+                trace.finish(.ERROR, trace.record.stage, "retry", "UncertainPublication");
+            } else if (!entry.accepted) {
+                trace.finish(.ERROR, trace.record.stage, "retry", "EntryFailed");
+            } else {
+                self.retries[entry.source] = false;
+                if (trace.record.failure_code != null) {
+                    trace.finish(.WARN, "rejection_publish", "rejected", trace.record.reason);
+                } else {
+                    trace.record.result_type = "SUCCESS";
+                    trace.finish(.INFO, "local_success_publish", "dispatched", null);
+                }
+            }
+            trace.emit();
+            trace.emit_record_outcome();
+        }
+    }
+
+    fn before_work(self: *LocalCompletions, backend: anytype) !void {
+        self.flush(backend);
+        try self.check_time();
+    }
+
+    fn encode_entry(self: *LocalCompletions, output: *const messages.Message) !Batch.Action {
+        const reservation = switch (try self.batch.reserve(&.{
+            .source = self.index,
+            .queue_url = self.options.completion_queue,
+            .limit = self.options.completion_message_limit,
+            .sent_ms = self.traces[self.cursor].record.sqs_sent_ms orelse 0,
+        })) {
+            .reserved => |reservation| reservation,
+            .flush_first => return .flush_first,
+        };
+        const encoded = messages.encode_into(reservation.buffer, output) catch |err| {
+            if (err == error.WriteFailed) return reservation.overflow();
+            try reservation.cancel();
+            return err;
+        };
+        return reservation.commit(encoded.len);
+    }
+
+    fn enqueue(self: *LocalCompletions, output: *const messages.Message, backend: anytype) !void {
+        const trace = &self.traces[self.cursor];
+        var action = try self.encode_entry(output);
+        if (action == .flush_first) {
+            try self.before_work(backend);
+            action = try self.encode_entry(output);
+            std.debug.assert(action != .flush_first);
+        }
+        trace.record.stage = if (trace.record.failure_code != null)
+            "rejection_publish"
+        else
+            "local_success_publish";
+        std.debug.assert(self.batch.count > 0);
+        std.debug.assert(!self.batch.pending);
+        self.pending[self.batch.count - 1] = trace;
+        self.cursor = (self.cursor + 1) % self.traces.len;
+        self.enqueued = true;
+        self.retries[self.index] = true;
+        if (action == .full) self.flush(backend);
+    }
+};
+
 fn handle_record(
     arena: Allocator,
     record: *const lambda.sqs.Message,
     options: *const Options,
     trace: *logging.Context,
     backend: anytype,
+    local: *LocalCompletions,
 ) !void {
+    try local.check_time();
     if (comptime @TypeOf(backend) != *Runtime) {
-        return process_record(arena, record.id, record.body, options, trace, backend);
+        return process_record(arena, record.id, record.body, options, trace, backend, local);
     }
     var timestamp: [std.fmt.count("{d}", .{std.math.maxInt(i64)})]u8 = undefined;
     const origin: ?sqs_queue.Attribute = if (record.sent_ms > 0)
@@ -409,7 +566,7 @@ fn handle_record(
         .origin = origin,
         .deadline = options.deadline,
     };
-    return process_record(arena, record.id, record.body, options, trace, &effects);
+    return process_record(arena, record.id, record.body, options, trace, &effects, local);
 }
 
 fn process_record(
@@ -419,6 +576,7 @@ fn process_record(
     options: *const Options,
     trace: *logging.Context,
     backend: anytype,
+    local: *LocalCompletions,
 ) anyerror!void {
     trace.record.stage = "envelope_decode";
     const message = messages.decode(arena, input) catch |err| {
@@ -446,10 +604,18 @@ fn process_record(
     const rejection = switch (decision) {
         .rejected => |rejection| rejection,
         .get_event => |*event| {
-            try publish_local_success(arena, &message, &.{ .get_event = event }, options, trace, backend);
+            try publish_local_success(
+                arena,
+                &message,
+                &.{ .get_event = event },
+                trace,
+                backend,
+                local,
+            );
             return;
         },
         .get_events => {
+            try local.before_work(backend);
             trace.record.stage = "events_query";
             const entries = try events.list_events(
                 arena,
@@ -458,10 +624,18 @@ fn process_record(
                 message.tenant,
                 backend,
             );
-            try publish_local_success(arena, &message, &.{ .get_events = entries }, options, trace, backend);
+            try publish_local_success(
+                arena,
+                &message,
+                &.{ .get_events = entries },
+                trace,
+                backend,
+                local,
+            );
             return;
         },
         .accepted => |*accepted| {
+            try local.before_work(backend);
             trace.record.stage = "dispatch";
             const dispatch = switch (accepted.command) {
                 .create_event => create_event(arena, &message, &accepted.command, options, trace, backend),
@@ -491,7 +665,7 @@ fn process_record(
             return;
         },
     };
-    try publish_rejection(arena, sqs_id, input, &message, rejection, options, trace, backend);
+    try publish_rejection(arena, sqs_id, input, &message, rejection, trace, backend, local);
 }
 
 fn publish_rejection(
@@ -500,55 +674,48 @@ fn publish_rejection(
     input: []const u8,
     message: *const messages.Message,
     rejection: Rejection,
-    options: *const Options,
     trace: *logging.Context,
     backend: anytype,
+    local: *LocalCompletions,
 ) !void {
     trace.record.failure_code = @tagName(rejection.code);
     trace.record.reason = rejection.reason;
     trace.record.stage = "rejection_encode";
     var body: std.json.ObjectMap = .empty;
     try body.put(arena, "code", .{ .string = @tagName(rejection.code) });
-    const output = messages.encode(arena, &.{
+    local.enqueue(&.{
         .operation_id = message.operation_id,
         .internal_ulid = message.internal_ulid,
         .tenant = message.tenant,
         .body = .{ .object = body },
         .context = message.body,
         .processor_grants = .null,
-    }) catch |err| {
-        if (err == error.OutOfMemory) return err;
+    }, backend) catch |err| {
+        if (err != error.ContextTooLarge) return err;
         trace.finish(.ERROR, trace.record.stage, "acknowledged_invalid", @errorName(err));
         diagnose(arena, .submission, @errorName(err), sqs_id, input, message, backend);
         return;
     };
-    trace.record.stage = "rejection_publish";
-    try backend.send(arena, options.completion_queue, output);
-    trace.finish(.WARN, "rejection_publish", "rejected", rejection.reason);
 }
 
 fn publish_local_success(
     arena: Allocator,
     message: *const messages.Message,
     success: *const seat.Success,
-    options: *const Options,
     trace: *logging.Context,
     backend: anytype,
+    local: *LocalCompletions,
 ) !void {
     trace.record.stage = "result_encode";
     const result = try seat.encode_result(arena, &.{ .success = success.* });
-    const output = try messages.encode(arena, &.{
+    try local.enqueue(&.{
         .operation_id = message.operation_id,
         .internal_ulid = message.internal_ulid,
         .tenant = message.tenant,
         .body = try seat.parse_value(arena, result, messages.body_size_max),
         .context = message.body,
         .processor_grants = .null,
-    });
-    trace.record.stage = "local_success_publish";
-    try backend.send(arena, options.completion_queue, output);
-    trace.record.result_type = "SUCCESS";
-    trace.finish(.INFO, "local_success_publish", "dispatched", null);
+    }, backend);
 }
 
 fn create_event(
@@ -624,6 +791,9 @@ fn dispatch_native(
         .create_event, .reserve_seats, .confirm_seats => options.native_queue,
         .get_event, .get_events => unreachable,
     };
+    if (options.deadline) |deadline| {
+        if (deadline.reached()) return error.BatchDeadline;
+    }
     try backend.send(arena, queue, output);
     return true;
 }
@@ -963,6 +1133,7 @@ test "submission reports the final SQS outcome after a rejected command is publi
     }, &backend);
     try std.testing.expectEqualStrings("{\"batchItemFailures\":[]}", response);
     try std.testing.expectEqual(1, backend.effects.published);
+    try std.testing.expectEqual(1, backend.effects.batch_requests);
     try std.testing.expectEqualStrings(completion_queue, backend.outputs[0].queue);
     try std.testing.expectEqual(1, observer.records.items.len);
     const outcome = observer.records.items[0];
@@ -1094,18 +1265,406 @@ test "confirmation rejects an Internal ULID that cannot be its posting ID" {
             &backend,
         );
         try std.testing.expectEqualStrings("{\"batchItemFailures\":[]}", response);
-        try backend.expect_effects(.{ .event_reads = 1, .send_attempts = 1, .published = 1 });
+        try backend.expect_effects(.{ .event_reads = 1, .batch_requests = 1, .published = 1 });
         try std.testing.expectEqualStrings("completion", backend.outputs[0].queue);
         const rejected = try messages.decode(arena, backend.outputs[0].body);
         try std.testing.expectEqual(seat.FailureCode.invalid_request, try seat.local_failure(&rejected.body));
     }
 }
 
+const local_options: Options = .{
+    .events_table = "Events",
+    .batch_size = 20,
+    .completion_queue = "completion",
+    .account_lookup_queue = "lookup",
+    .native_queue = "native",
+    .scratch_allocator = std.testing.allocator,
+};
+
+const read_event =
+    \\{"command":"get_event","event_id":"00000000-0000-0000-0000-000000000001"}
+;
+
+fn expect_local_entry(
+    arena: Allocator,
+    backend: *const test_support.Backend,
+    published: usize,
+    body: []const u8,
+    id: usize,
+) !void {
+    const output = try messages.decode(arena, backend.outputs[published].body);
+    try std.testing.expectEqual(id, output.operation_id);
+    try std.testing.expectEqual(test_support.test_internal_ulid + id, output.internal_ulid);
+    try std.testing.expectEqualStrings("tenant-a", output.tenant);
+    try std.testing.expect(
+        output.processor_grants == .null and output.result_queue == null,
+    );
+    const input = try messages.decode(arena, body);
+    try std.testing.expectEqualStrings(
+        try seat.encode_bounded(arena, input.body, 4096),
+        try seat.encode_bounded(arena, output.context, 4096),
+    );
+    try std.testing.expectEqual(
+        @as(i64, @intCast(1700000000000 + id)),
+        backend.origins[published].?,
+    );
+}
+
+fn mixed_delivery(arena: Allocator, records: []test_support.SqsRecord) !void {
+    try test_support.batch_records(arena, .submission, records);
+    const limit = records.len - 1;
+    const check =
+        \\{"command":"check_seats","event_id":"00000000-0000-0000-0000-000000000001"}
+    ;
+    const reserve =
+        \\{"command":"reserve_seats","event_id":"00000000-0000-0000-0000-000000000001",
+        \\"class":"a","quantity":1}
+    ;
+    const bodies = [_][]const u8{
+        read_event, "{}",  "{\"command\":\"get_events\"}", storage_command,
+        "{}",       check, read_event,                     reserve,
+        "{}",       "{}",
+    };
+    for (records[0..limit], 0..) |*record, index| {
+        const body = bodies[index % bodies.len];
+        record.body = try test_support.submission_message(
+            arena,
+            if (index % 10 == 3) 1 else index + 11,
+            body,
+        );
+    }
+    records[8].body = "{";
+    if (limit == 20) records[18].body = "{";
+    records[limit].body = "{";
+}
+
+test "twenty local submissions continue after mixed, lost and malformed batch replies" {
+    const Reply = enum { mixed, lost, malformed };
+    for (std.enums.values(Reply)) |script| {
+        var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer storage.deinit();
+        const arena = storage.allocator();
+        var backend: test_support.Backend = .{
+            .allocator = arena,
+            .event = try test_support.ready_event(arena),
+            .send_failures = if (script == .mixed) (1 << 2) | (1 << 7) else 0,
+            .uncertain_batches = @intFromBool(script == .lost),
+            .malformed_batches = @intFromBool(script == .malformed),
+        };
+        var records: [20]test_support.SqsRecord = undefined;
+        try test_support.batch_records(arena, .submission, &records);
+        for (&records, 1..) |*record, id| {
+            record.body = try test_support.submission_message(
+                arena,
+                id,
+                if (id % 2 == 0) read_event else "{}",
+            );
+            record.attributes.SentTimestamp =
+                try std.fmt.allocPrint(arena, "{d}", .{1700000000000 + id});
+        }
+        var observer = logging.TestObserver.init(arena);
+        var options = local_options;
+        options.logger = observer.logger();
+        const delivery = try test_support.batch_event(arena, &records);
+        const response = try handle_invocation(arena, delivery, &options, &backend);
+        const failed = [_]test_support.SqsRecord{ records[2], records[7] };
+        try test_support.expect_failures(
+            arena,
+            response,
+            if (script == .mixed) &failed else records[0..10],
+        );
+        try std.testing.expectEqual(2, backend.effects.batch_requests);
+        try std.testing.expectEqualSlices(usize, &.{ 10, 10 }, backend.batch_sizes[0..2]);
+        try std.testing.expectEqual(
+            if (script == .mixed) @as(usize, 18) else 20,
+            backend.effects.published,
+        );
+        try std.testing.expectEqual(records.len, observer.records.items.len);
+        var published: usize = 0;
+        for (observer.records.items, records, 1..) |log, record, id| {
+            var expected = logging.Context.init(.{}, component);
+            expected.identify(id);
+            try std.testing.expectEqualStrings(expected.record.operation_id.?, log.operation_id.?);
+            try std.testing.expectEqualStrings(record.messageId, log.sqs_message_id.?);
+            const individual = script == .mixed and (id == 3 or id == 8);
+            if (individual or (script != .mixed and id <= 10)) {
+                try std.testing.expectEqualStrings("retry", log.outcome);
+                try std.testing.expectEqualStrings(
+                    if (individual) "EntryFailed" else "UncertainPublication",
+                    log.reason.?,
+                );
+                if (individual) continue;
+            } else {
+                try std.testing.expectEqualStrings(
+                    if (id % 2 == 0) "dispatched" else "rejected",
+                    log.outcome,
+                );
+            }
+            try expect_local_entry(arena, &backend, published, record.body, id);
+            published += 1;
+        }
+    }
+}
+
+test "ten and twenty mixed submissions flush before Query, creation, native and lookup work" {
+    for ([_]usize{ 10, 20 }) |limit| {
+        var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer storage.deinit();
+        const arena = storage.allocator();
+        var backend: test_support.Backend = .{
+            .allocator = arena,
+            .event = try test_support.ready_event(arena),
+            .send_failures = (1 << 1) | (1 << 4),
+        };
+        var delivery: [21]test_support.SqsRecord = undefined;
+        const records = delivery[0 .. limit + 1];
+        try mixed_delivery(arena, records);
+        var cache: events.ReadyCache = undefined;
+        try cache.init(arena, events.ReadyCache.budget_bytes_max);
+        defer cache.deinit();
+        var options = local_options;
+        options.ready_cache = &cache;
+        options.batch_size = limit;
+        var observer = logging.TestObserver.init(arena);
+        options.logger = observer.logger();
+        const input = try test_support.batch_event(arena, records);
+        const response = try handle_invocation(arena, input, &options, &backend);
+        try test_support.expect_failures(arena, response, &.{
+            records[1], records[5], records[limit],
+        });
+        const passes = limit / 10;
+        // The tenth record can share the next request with the eleventh and twelfth.
+        const prefix = (passes - 1) * 4;
+        try std.testing.expectEqual(passes, backend.effects.event_queries);
+        try std.testing.expectEqual(prefix + 1, backend.batches_at_query);
+        try std.testing.expectEqual(prefix + 2, backend.batches_at_last_read);
+        try std.testing.expectEqual(1, cache.count);
+        try std.testing.expectEqual(prefix + 5, backend.effects.batch_requests);
+        const sizes = [_]usize{ 2, 1, 1, 1, 1 };
+        const extended = [_]usize{ 2, 1, 1, 1, 3, 1, 1, 1, 1 };
+        const expected: []const usize = if (limit == 10) &sizes else &extended;
+        try std.testing.expectEqualSlices(usize, expected, backend.batch_sizes[0..expected.len]);
+        try std.testing.expectEqual(passes * 2, backend.effects.send_attempts);
+        try std.testing.expectEqual(passes * 8 - 2, backend.effects.published);
+        try std.testing.expectEqual(passes, backend.effects.reports);
+        try std.testing.expectEqualStrings("native", backend.outputs[4].queue);
+        try std.testing.expectEqualStrings("completion", backend.outputs[1].queue);
+        const listing = try messages.decode(arena, backend.outputs[1].body);
+        try std.testing.expectEqualStrings(
+            "get_events",
+            listing.context.object.get("command").?.string,
+        );
+        try std.testing.expectEqual(
+            0,
+            listing.body.object.get("payload").?.object.get("events").?.array.items.len,
+        );
+        try std.testing.expectEqual(limit, observer.records.items.len);
+        try std.testing.expectEqualStrings("event_terminal", observer.records.items[3].stage);
+        if (limit == 20) {
+            try std.testing.expectEqualStrings("lookup", backend.outputs[10].queue);
+            try std.testing.expectEqualStrings("native", backend.outputs[12].queue);
+            try std.testing.expectEqualStrings("event_terminal", observer.records.items[13].stage);
+        }
+    }
+}
+
+test "creation retries after a slow initial read consumes the native send margin" {
+    const Clock = struct {
+        fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            std.debug.assert(clock == .real);
+            const backend: *test_support.Backend = @ptrCast(@alignCast(userdata.?));
+            const ms: i96 = if (backend.effects.event_reads > 0) 9000 else 8999;
+            return .{ .nanoseconds = ms * std.time.ns_per_ms };
+        }
+    };
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var backend: test_support.Backend = .{
+        .allocator = arena,
+        .event = try test_support.ready_event(arena),
+    };
+    backend.event.state = .creating;
+    var records: [3]test_support.SqsRecord = undefined;
+    try test_support.batch_records(arena, .submission, &records);
+    records[0].body = try test_support.submission_message(arena, 3, "{}");
+    records[1].body = try test_support.submission_message(arena, 1, storage_command);
+    records[2].body = "{";
+    var options = local_options;
+    var vtable = std.testing.io.vtable.*;
+    vtable.now = Clock.now;
+    options.deadline = .{
+        .io = .{ .vtable = &vtable, .userdata = &backend },
+        .timestamp_ms = 10_000,
+    };
+    const request = try test_support.batch_event(arena, &records);
+    const response = try handle_invocation(arena, request, &options, &backend);
+    try test_support.expect_failures(arena, response, records[1..]);
+    try backend.expect_effects(.{ .batch_requests = 1, .published = 1, .event_reads = 1 });
+}
+
+test "one second remaining stops pending sends, Query, creation and deferred work" {
+    const Clock = struct {
+        permitted: usize,
+        fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            std.debug.assert(clock == .real);
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            if (self.permitted == 0) return .{ .nanoseconds = 9000 * std.time.ns_per_ms };
+            self.permitted -= 1;
+            return .{ .nanoseconds = 8999 * std.time.ns_per_ms };
+        }
+    };
+    for ([_][]const u8{ "{\"command\":\"get_events\"}", storage_command }) |barrier| {
+        for ([_]usize{ 2, 3 }) |permitted| {
+            var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer storage.deinit();
+            const arena = storage.allocator();
+            var backend: test_support.Backend = .{
+                .allocator = arena,
+                .event = try test_support.ready_event(arena),
+            };
+            var records: [4]test_support.SqsRecord = undefined;
+            try test_support.batch_records(arena, .submission, &records);
+            records[0].body = try test_support.submission_message(arena, 4, "{}");
+            records[1].body = try test_support.submission_message(arena, 1, barrier);
+            records[2].body = "{";
+            records[3].body = "{";
+            var clock = Clock{ .permitted = permitted };
+            var vtable = std.testing.io.vtable.*;
+            vtable.now = Clock.now;
+            var options = local_options;
+            options.batch_size = 3;
+            options.deadline = .{
+                .io = .{ .vtable = &vtable, .userdata = &clock },
+                .timestamp_ms = 10_000,
+            };
+            var observer = logging.TestObserver.init(arena);
+            options.logger = observer.logger();
+            const input = try test_support.batch_event(arena, &records);
+            const response = try handle_invocation(arena, input, &options, &backend);
+            const sent: usize = @intFromBool(permitted == 3);
+            try test_support.expect_failures(arena, response, records[sent..]);
+            try backend.expect_effects(.{ .batch_requests = sent, .published = sent });
+            try std.testing.expectEqual(3, observer.records.items.len);
+            for (observer.records.items[sent..]) |record| {
+                try std.testing.expectEqualStrings("BatchDeadline", record.reason.?);
+            }
+        }
+    }
+}
+
+test "a slow paginated listing preserves prefix outcomes and leaves its result and tail pending" {
+    const Clock = struct {
+        fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            std.debug.assert(clock == .real);
+            const backend: *test_support.Backend = @ptrCast(@alignCast(userdata.?));
+            const ms: i96 = if (backend.effects.event_queries >= 2) 9000 else 8999;
+            return .{ .nanoseconds = ms * std.time.ns_per_ms };
+        }
+    };
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var backend: test_support.Backend = .{
+        .allocator = arena,
+        .event = try test_support.ready_event(arena),
+        .query_pages = &.{ .{ .next_id = 1 }, .{ .start_id = 1 } },
+        .send_failures = 1,
+    };
+    var records: [4]test_support.SqsRecord = undefined;
+    try test_support.batch_records(arena, .submission, &records);
+    records[0].body = try test_support.submission_message(arena, 1, "{}");
+    records[1].body = try test_support.submission_message(arena, 2, read_event);
+    records[2].body = try test_support.submission_message(arena, 3, "{\"command\":\"get_events\"}");
+    records[3].body = "{";
+    var options = local_options;
+    var vtable = std.testing.io.vtable.*;
+    vtable.now = Clock.now;
+    options.deadline = .{
+        .io = .{ .vtable = &vtable, .userdata = &backend },
+        .timestamp_ms = 10_000,
+    };
+    const input = try test_support.batch_event(arena, &records);
+    const response = try handle_invocation(arena, input, &options, &backend);
+    try test_support.expect_failures(arena, response, &.{ records[0], records[2], records[3] });
+    try backend.expect_effects(.{
+        .event_reads = 1,
+        .event_queries = 2,
+        .batch_requests = 1,
+        .published = 1,
+    });
+    try std.testing.expectEqual(1, backend.batches_at_query);
+    try std.testing.expectEqual(2, backend.batch_sizes[0]);
+}
+
+test "a local message above the destination limit retries alone and preserves both neighbors" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var backend: test_support.Backend = .{
+        .allocator = arena,
+        .event = try test_support.ready_event(arena),
+    };
+    var records: [3]test_support.SqsRecord = undefined;
+    try test_support.batch_records(arena, .submission, &records);
+    for (&records, 1..) |*record, index| {
+        record.body = try test_support.submission_message(
+            arena,
+            index,
+            if (index == 2) read_event else "{}",
+        );
+    }
+    var options = local_options;
+    options.completion_message_limit = 300;
+    const input = try test_support.batch_event(arena, &records);
+    const response = try handle_invocation(arena, input, &options, &backend);
+    try test_support.expect_failures(arena, response, records[1..2]);
+    try std.testing.expectEqual(1, backend.effects.batch_requests);
+    try std.testing.expectEqual(2, backend.effects.published);
+    for (backend.outputs[0..2], [_]u128{ 1, 3 }) |output, id| {
+        const decoded = try messages.decode(arena, output.body);
+        try std.testing.expectEqual(id, decoded.operation_id);
+        try std.testing.expectEqual(.invalid_request, try seat.local_failure(&decoded.body));
+    }
+}
+
+test "local publication handles allocation failure before reads and after a prefix send" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var backend: test_support.Backend = .{
+        .allocator = arena,
+        .event = try test_support.ready_event(arena),
+    };
+    var records: [3]test_support.SqsRecord = undefined;
+    try test_support.batch_records(arena, .submission, &records);
+    records[0].body = try test_support.submission_message(arena, 1, read_event);
+    records[1].body = try test_support.submission_message(arena, 2, "{\"command\":\"get_events\"}");
+    records[2].body = try test_support.submission_message(arena, 3, "{}");
+    const input = try test_support.batch_event(arena, &records);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(
+        error.OutOfMemory,
+        handle_invocation(failing.allocator(), input, &local_options, &backend),
+    );
+    try backend.expect_effects(.{});
+    var options = local_options;
+    options.query_allocator = failing.allocator();
+    backend.query_pages = &.{.{ .items = &.{backend.event} }};
+    const response = try handle_invocation(arena, input, &options, &backend);
+    try test_support.expect_failures(arena, response, records[1..2]);
+    try std.testing.expectEqual(2, backend.effects.batch_requests);
+    try std.testing.expectEqual(2, backend.effects.published);
+}
+
 test "seat submission acknowledges a batch with 21 records" {
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
     const arena = storage.allocator();
-    var backend: test_support.Backend = .{ .allocator = arena, .event = try test_support.ready_event(arena) };
+    var backend: test_support.Backend = .{
+        .allocator = arena,
+        .event = try test_support.ready_event(arena),
+    };
     var records: [21]test_support.SqsRecord = undefined;
     try test_support.batch_records(arena, .submission, &records);
     const input = try test_support.batch_event(arena, &records);
@@ -1147,7 +1706,7 @@ test "seat batch retries deadline-stopped and deferred records in delivery order
             std.debug.assert(clock == .real);
             const calls: *u32 = @ptrCast(@alignCast(userdata.?));
             defer calls.* += 1;
-            const timestamp_ms: i96 = if (calls.* < 2) 8999 else 9000;
+            const timestamp_ms: i96 = if (calls.* < 6) 8999 else 9000;
             return .{ .nanoseconds = timestamp_ms * std.time.ns_per_ms };
         }
     };
@@ -1184,7 +1743,7 @@ test "seat batch retries deadline-stopped and deferred records in delivery order
     }, &backend);
     try test_support.expect_failures(arena, response, records[1..]);
     try backend.expect_effects(.{ .event_reads = 2, .send_attempts = 2, .published = 1 });
-    try std.testing.expectEqual(3, clock_calls);
+    try std.testing.expectEqual(7, clock_calls);
 
     const logs = observer.records.items;
     try std.testing.expectEqual(3, logs.len);
@@ -1204,7 +1763,10 @@ test "seat submission defers a delivery beyond the configured batch size" {
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
     const arena = storage.allocator();
-    var backend: test_support.Backend = .{ .allocator = arena, .event = try test_support.ready_event(arena) };
+    var backend: test_support.Backend = .{
+        .allocator = arena,
+        .event = try test_support.ready_event(arena),
+    };
     var records: [23]test_support.SqsRecord = undefined;
     try test_support.batch_records(arena, .submission, &records);
     records[2].body = "invalid deferred envelope";
@@ -1226,7 +1788,10 @@ test "seat submission rejects malformed SQS deliveries before effects" {
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
     const arena = storage.allocator();
-    var backend: test_support.Backend = .{ .allocator = arena, .event = try test_support.ready_event(arena) };
+    var backend: test_support.Backend = .{
+        .allocator = arena,
+        .event = try test_support.ready_event(arena),
+    };
     var records: [3]test_support.SqsRecord = undefined;
     try test_support.batch_records(arena, .submission, &records);
     const options: Options = .{
@@ -1258,7 +1823,10 @@ test "seat batch response encoding failure returns an invocation error after rec
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
     const arena = storage.allocator();
-    var backend: test_support.Backend = .{ .allocator = arena, .event = try test_support.ready_event(arena) };
+    var backend: test_support.Backend = .{
+        .allocator = arena,
+        .event = try test_support.ready_event(arena),
+    };
     var records: [2]test_support.SqsRecord = undefined;
     try test_support.batch_records(arena, .submission, &records);
     const input = try test_support.batch_event(arena, &records);
@@ -1340,7 +1908,8 @@ test "runtime integration: seat submission continues a batch and retries only fa
     try fixture.expect_batch_failures(1, &.{});
     try fixture.backend.expect_effects(.{
         .event_reads = 1,
-        .send_attempts = 11,
+        .batch_requests = 1,
+        .send_attempts = 10,
         .published = 9,
         .report_attempts = 1,
         .reports = 1,
@@ -2457,6 +3026,119 @@ fn serve_events_query(
                 .keep_alive = false,
                 .extra_headers = &.{.{ .name = "Content-Type", .value = "application/x-amz-json-1.0" }},
             });
+        }
+    }
+}
+
+test "runtime integration: local batches retry a lost pooled reply and recover on redelivery" {
+    if (comptime !runtime_tests_enabled) return error.SkipZigTest;
+    const io = std.testing.io;
+    const loopback: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try loopback.listen(io, .{ .mode = .stream });
+    defer listener.deinit(io);
+    var peer = try io.concurrent(serve_local_batches, .{ &listener, io });
+    defer peer.cancel(io) catch {};
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var environment = std.process.Environ.Map.init(arena);
+    defer environment.deinit();
+    var resources: Runtime = undefined;
+    try init_aws_test_runtime(&resources, arena, &environment, listener.socket.address, null);
+    defer resources.config.deinit();
+    defer resources.events.deinit();
+    resources.sender.init(std.testing.allocator, &resources.config);
+    defer resources.sender.deinit();
+    var records: [2]test_support.SqsRecord = undefined;
+    try test_support.batch_records(arena, .submission, &records);
+    for (&records, 1..) |*record, id| {
+        record.body = try test_support.submission_message(arena, id, "{}");
+        record.attributes.SentTimestamp =
+            try std.fmt.allocPrint(arena, "{d}", .{1700000000000 + id});
+    }
+    var observer = logging.TestObserver.init(arena);
+    var options = local_options;
+    options.logger = observer.logger();
+    options.completion_queue = batch_queue;
+    const event = try test_support.batch_event(arena, &records);
+    for (0..3) |index| {
+        const response = try handle_invocation(arena, event, &options, &resources);
+        try test_support.expect_failures(arena, response, if (index == 1) &records else &.{});
+    }
+    try peer.await(io);
+    var summaries: usize = 0;
+    var requests: usize = 0;
+    for (observer.records.items) |record| {
+        if (record.sqs_batch) |batch| {
+            if (requests == 1) try std.testing.expectEqualStrings("uncertain", record.outcome);
+            try std.testing.expectEqual(2, batch.submitted);
+            try std.testing.expectEqual(@as(usize, if (requests == 1) 0 else 2), batch.accepted);
+            requests += 1;
+        }
+        if (record.sqs_message_id != null) {
+            try std.testing.expectEqualStrings(
+                if (summaries / 2 == 1) "retry" else "rejected",
+                record.outcome,
+            );
+            summaries += 1;
+        }
+    }
+    try std.testing.expectEqual(3, requests);
+    try std.testing.expectEqual(6, summaries);
+}
+
+fn serve_local_batches(listener: *std.Io.net.Server, io: std.Io) !void {
+    const reply =
+        \\{"Successful":[
+        \\{"Id":"1","MessageId":"b","MD5OfMessageBody":"0123456789abcdef0123456789abcdef"},
+        \\{"Id":"0","MessageId":"a","MD5OfMessageBody":"0123456789abcdef0123456789abcdef"}]}
+    ;
+    for ([_]usize{ 2, 1 }) |calls| {
+        const connection = try listener.accept(io);
+        defer connection.close(io);
+        var input: [4096]u8 = undefined;
+        var output: [1024]u8 = undefined;
+        var reader = connection.reader(io, &input);
+        var writer = connection.writer(io, &output);
+        var server: std.http.Server = .init(&reader.interface, &writer.interface);
+        for (0..calls) |call| {
+            var request = try server.receiveHead();
+            var buffer: [4096]u8 = undefined;
+            const body = try read_aws_test_body(&request, "AmazonSQS.SendMessageBatch", &buffer);
+            const parsed = try std.json.parseFromSlice(
+                std.json.Value,
+                std.testing.allocator,
+                body,
+                .{},
+            );
+            defer parsed.deinit();
+            try std.testing.expectEqualStrings(
+                batch_queue,
+                parsed.value.object.get("QueueUrl").?.string,
+            );
+            const entries = parsed.value.object.get("Entries").?.array.items;
+            try std.testing.expectEqual(2, entries.len);
+            var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer storage.deinit();
+            for (entries, 1..) |entry, id| {
+                const message = try messages.decode(
+                    storage.allocator(),
+                    entry.object.get("MessageBody").?.string,
+                );
+                try std.testing.expectEqual(id, message.operation_id);
+                try std.testing.expectEqual(
+                    .invalid_request,
+                    try seat.local_failure(&message.body),
+                );
+                const attrs = entry.object.get("MessageAttributes").?;
+                const origin = attrs.object.get(seat_metrics.origin_attribute).?;
+                try std.testing.expectEqualStrings(
+                    if (id == 1) "1700000000001" else "1700000000002",
+                    origin.object.get("StringValue").?.string,
+                );
+            }
+            if (call == 1) break;
+            try request.respond(reply, .{ .keep_alive = calls == 2 });
         }
     }
 }

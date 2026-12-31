@@ -57,12 +57,18 @@ entry. An uncertain reply leaves the entire request retryable. Unpublished work 
 with the failed or uncertain entries. TigerBeetle Completion handles up to its configured
 batch size and retries transient write failures by SQS message ID.
 
-Both Seat Reservation processors handle up to their configured batch sizes sequentially
-and continue after individual failures. Submission publishes individual messages and Completion independently
-finalizes each Operation, using a transaction for Event creation. Retryable records are reported
-by their original SQS message IDs. The first valid terminal Result remains immutable under
-redelivery. These delivery rules preserve retry eligibility without a durable execution journal
-or publication outbox.
+Seat Submission processes records in delivery order. Local Event reads and business
+rejections share synchronous `SendMessageBatch` calls to Seat Completion. Submission
+flushes pending messages before a paginated listing, before admitted native dispatch
+(including Event creation), and at delivery end. Native dispatch uses individual
+`SendMessage` calls to Execution or Lookup. Submission acknowledges confirmed entries,
+retries each failed entry or the whole uncertain request by original SQS message ID,
+and continues independent work while the response margin permits.
+
+Seat Completion finalizes each Operation independently, using a transaction for Event
+creation. The first valid terminal Result remains immutable under redelivery. These
+delivery rules preserve retry eligibility without a durable execution journal or
+publication outbox.
 
 The codec accepts only the current envelope. The deployment guide describes
 [SQS batch sizes and retention](../DEPLOY_AWS_LAMBDA_WITH_SAM.md#sqs-queue-settings-and-retention).
