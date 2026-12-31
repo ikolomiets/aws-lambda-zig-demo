@@ -618,8 +618,11 @@ Per-message routing uses the executor's existing send grants on
 `TigerBeetleCompletionQueue` and `SeatReservationCompletionQueue`. Adding an
 internal processor destination requires an explicit send grant and appropriate
 queue policy. An unauthorized override fails publication and follows normal retries.
-Each entry still feeds a separate Completion invocation. Count logical outbound requests
-and accepted entries independently when comparing cost and latency.
+Each published entry is one SQS message. The destination queue's
+[event source mapping](#sqs-queue-settings-and-retention) delivers one record per
+TigerBeetle Completion invocation and up to ten per Seat Completion invocation.
+Count logical outbound requests and accepted entries independently when comparing
+cost and latency.
 
 `OPERATIONS_TABLE_NAME` contains the CloudFormation-generated physical table
 name. Intake, query, and the Completion processor initialize the Operation persistence

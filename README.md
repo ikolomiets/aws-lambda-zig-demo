@@ -851,12 +851,19 @@ concurrent `SUBMITTED` retries can produce duplicate messages, so consumers must
 use stable native Resource IDs for replay and the Operation UUID for correlation. Reusing the ID for different
 work or from a different verified subject still returns `409 Conflict`. The TigerBeetle processor
 replays complete creation chains under the caller obligations described above and obtains fresh
-requested lookups. It sends individual ID/body messages to the Completion queue. TigerBeetleCompletionProcessor
-conditionally updates only a stored `SUBMITTED` item; duplicate or stale entries cannot overwrite
-its first persisted Result. A native request error stops later native calls and retries every
-unfinished Operation, including those sharing the failed request. Completion publication uncertainty
-retries the failed message's source record and every later unpublished record; earlier successful
-sends remain acknowledgement-eligible. DynamoDB uncertainty replays the single Completion message.
+requested lookups. A native request error stops later native calls and retries every
+unfinished Operation, including those sharing the failed request.
+
+TigerBeetle Execution and Lookup can publish several outputs to one destination in a
+single SQS request. If a valid reply reports partial success, the executor acknowledges
+every confirmed success and retries only the source records for failed entries in that
+request. If the reply is lost or invalid, it retries every source record in the request.
+In either case, the executor stops publishing to all destinations for the rest of the
+invocation. All later unpublished records retry, and earlier acknowledgements stand.
+
+TigerBeetleCompletionProcessor conditionally updates only a stored `SUBMITTED` item.
+Duplicate or stale entries cannot overwrite its first persisted Result. DynamoDB
+uncertainty replays the single Completion message.
 
 The template exposes one public HTTP API with an AWS-generated hostname, a
 prefix-free `$default` stage. API Gateway invokes Intake and Query through

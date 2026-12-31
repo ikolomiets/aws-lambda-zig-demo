@@ -252,10 +252,11 @@ that request lifetime.
 
 The TigerBeetle processor owns one process-lived, pointer-stable client and retains
 `.single_threaded = false` for native callbacks. The other Lambda threading settings are unchanged.
-The execution adapter and its fake expose the same three borrowed batch methods. The processor
-validates the complete Body and original Operation hash before admission. Typed plans reserve
-commands and outcomes. The executor copies aliases into the invocation arena before
-reusing the decoder for the next record.
+The execution adapter and its fake expose the same three borrowed batch methods.
+Intake and persistence own the Operation Hash. The executor decodes each Processor Message
+and validates its complete Body before admission. Typed plans reserve commands and outcomes.
+The executor copies aliases into the invocation arena before reusing the decoder for the
+next record.
 
 Execution finishes the invocation's account phase before eligible transfers, then runs requested
 lookups. Each nonempty creation list is an intact independent chain. The executor packs whole lists
